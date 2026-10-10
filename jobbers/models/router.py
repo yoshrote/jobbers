@@ -8,6 +8,8 @@ nodes it may select from.
 
 - ``RouteTo`` — the value a router returns: a *selector* over those candidates.
 - ``RouterConfig`` — registry entry, mirroring ``TaskConfig``'s shape.
+- ``RouterMode`` — which of the two routing shapes a selection is part of.
+- ``RouterFailureReason`` — why a routing failed; a metric tag and a stored field.
 
 See ``docs/mermaid-dag-spec.md`` for the diagram syntax and
 ``docs/resource-management.md`` for the queue's capacity and rate controls.
@@ -15,9 +17,57 @@ See ``docs/mermaid-dag-spec.md`` for the diagram syntax and
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Annotated, Any
 
 from pydantic import BaseModel, PlainSerializer, WithJsonSchema
+
+
+class RouterMode(StrEnum):
+    """
+    Which of the two routing shapes a selection belongs to.
+
+    Fixed by the incoming diagram edge, not by the router function -- the same
+    ``@register_router`` function can be used either way. It decides what the router is
+    handed (the parent's whole ``results`` vs. one item of a list), and what a failure
+    costs: ``SIMPLE`` can fall back to a declared degraded node, ``PER_ITEM`` is
+    all-or-nothing and abandons the fan-out.
+
+    Travels further than a function argument: it is a ``router_decisions`` /
+    ``router_failures`` metric tag, and it is stored on a router placeholder so a resume
+    knows whether to re-run one selection or re-drive a whole fan-out. A ``StrEnum`` so
+    those three uses cannot drift from each other.
+    """
+
+    SIMPLE = "simple"
+    """Reached by ``parent --> R``. Routes the parent's results once."""
+
+    PER_ITEM = "per_item"
+    """Reached by ``parent -->> R``. Routes each item of a fan-out separately."""
+
+
+class RouterFailureReason(StrEnum):
+    """
+    Why a routing failed. Set per ``RouterError`` subclass; see ``jobbers/task_processor.py``.
+
+    Both a ``router_failures`` metric tag and a field stored on the placeholder, so an
+    operator can tell an unregistered-router spike during a rolling deploy from a real
+    logic bug. ``UNREGISTERED`` is the only transient one.
+    """
+
+    ROUTER_ERROR = "router_error"
+    """Base ``RouterError``; a subclass should normally say something more specific."""
+
+    UNREGISTERED = "unregistered"
+    RAISED = "raised"
+    NO_CANDIDATE = "no_candidate"
+    AMBIGUOUS = "ambiguous"
+    INVALID_RETURN = "invalid_return"
+
+
+# The `router_decisions` target tag for a router that declined to route. Not a task name,
+# so it is bracketed to stay distinguishable from one.
+ROUTER_TARGET_NONE = "<none>"
 
 SerializableRouter = Annotated[
     Callable[..., Any],

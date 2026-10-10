@@ -16,6 +16,7 @@ from opentelemetry import metrics
 from ulid import ULID
 
 from jobbers import registry
+from jobbers.constants import RERUN_ROUTER_TASK
 from jobbers.models.cron_dag import ConcurrencyPolicy
 from jobbers.models.dag import (
     DAGCancelResult,
@@ -71,15 +72,34 @@ CONFIG_POLL_INTERVAL = float(os.environ.get("CONFIG_POLL_INTERVAL", "5.0"))
 
 def _dag_run_uses_fan_in(tasks: list[Task]) -> bool:
     """
-    Whether any task in a DAG run registers a fan-in edge.
+    Whether any task in a DAG run has fan-in tracking that should already exist.
 
     Used by StateManager.can_resume_dag_run to decide whether a missing
     DAG_RUN_FANIN tracking hash is actually a problem -- a run built entirely from
     SimpleCallback chains never calls init_fan_in, so it never had one to expire.
+    EXISTS cannot tell "expired" from "never created", so the question has to be asked
+    of the callbacks instead.
+
+    A ``DynamicFanOutCallback`` whose per-item router was abandoned is excluded. That
+    fan-out initialised nothing before it gave up -- no arm, no collector, no fan-in set
+    -- so there is no tracking to have expired and the run is safely resumable; the
+    re-driven fan-out mints its own sets. The placeholder's *own* presence is the signal:
+    it carries the router node's id and is only ever written on a routing failure.
+
+    A dispatcher that is itself still stuck has likewise never dispatched, and the same
+    reasoning would apply; that case is left as-is here because it predates this one and
+    nothing has asked for it.
     """
-    return any(
-        isinstance(cb, (FanInCallback, DynamicFanOutCallback)) for t in tasks for cb in t.dag_callbacks
-    )
+    abandoned_routers = {t.id for t in tasks if t.name == RERUN_ROUTER_TASK}
+    for t in tasks:
+        for cb in t.dag_callbacks:
+            if isinstance(cb, FanInCallback):
+                return True
+            if isinstance(cb, DynamicFanOutCallback):
+                if cb.arm_router is not None and cb.arm_router.id in abandoned_routers:
+                    continue
+                return True
+    return False
 
 
 @dataclass
@@ -183,6 +203,7 @@ class StateManager:
         from jobbers.protocols import (  # local import avoids circular at module level
             AtomicCronDAGSchedulerProtocol,
             AtomicDagRunProtocol,
+            AtomicDagRunTerminalProtocol,
             AtomicDeadQueueProtocol,
             AtomicTaskSchedulerProtocol,
             AtomicTaskStateProtocol,
@@ -224,6 +245,14 @@ class StateManager:
         self._atomic_dag_run: AtomicDagRunProtocol | None = (
             self._atomic_state
             if (not force_saga and isinstance(self._atomic_state, AtomicDagRunProtocol))
+            else None
+        )
+        # The narrower "stage the terminal counter write" capability, which SQL has and
+        # the wide AtomicDagRunProtocol above needs more than. Used by
+        # record_terminal_task to get its whole write set into one transaction.
+        self._atomic_dag_run_terminal: AtomicDagRunTerminalProtocol | None = (
+            self._atomic_state
+            if (not force_saga and isinstance(self._atomic_state, AtomicDagRunTerminalProtocol))
             else None
         )
 
@@ -1110,16 +1139,25 @@ class StateManager:
         """
         Publish a local config change, and adopt the version it wrote.
 
-        Checking for staleness first is not redundant with the caller's own targeted
-        invalidation: a concurrent writer may have changed a *different* document that
-        this process still has cached, and adopting our own version below would hide it.
+        Order matters. Writing first and *then* clearing means a concurrent writer's
+        change cannot be lost: either its `SET` came before ours (and the clear below
+        drops whatever we cached of it) or after (and our adopted ULID no longer matches
+        the key, so the next poll clears again). Checking for staleness before the write
+        instead -- as this used to -- leaves a window where the other writer's `SET` lands
+        between the check and ours, after which we hold our own ULID and never notice it.
 
-        Recording the version we wrote is what stops a writer from clearing its whole
-        cache on its next poll -- and counting a `config_refreshes` -- purely because it
-        was the process that moved the key.
+        The clear is unconditional rather than targeted. The caller has already
+        invalidated the document it touched, but it cannot know what else moved, and a
+        writer re-reading its own config docs costs one lazy refill per queue name --
+        exactly what every other replica already pays on its next poll.
+
+        Recording the version we wrote is what stops a writer from counting a
+        `config_refreshes` on its next poll purely because it was the process that moved
+        the key.
         """
-        await self.refresh_config_if_stale(0)
-        self._config_version = await self.routing_notifications.bump_config_version()
+        version = await self.routing_notifications.bump_config_version()
+        self.invalidate_all_queue_config()
+        self._config_version = version
 
     async def refresh_config_if_stale(self, min_interval: float | None = None) -> bool:
         """
@@ -1206,8 +1244,13 @@ class StateManager:
         return created
 
     async def delete_queue(self, queue_name: str) -> None:
-        self.invalidate_queue_config(queue_name)
+        # Invalidate *after* the delete, not before: a concurrent `get_queue_config` on
+        # this replica between a pre-delete invalidation and the delete itself would
+        # re-cache the doomed queue, and nothing afterwards would evict it. The
+        # `bump_config_version` clear below is what actually guarantees eviction here;
+        # the targeted call is kept so the local cache is correct even if the bump fails.
         affected_roles = await self.routing.delete_queue(queue_name)
+        self.invalidate_queue_config(queue_name)
         await self.bump_config_version()
         for role in affected_roles:
             await self.routing_notifications.bump_refresh_tag(role)
@@ -1389,17 +1432,71 @@ class StateManager:
         already closed. Note the caller is responsible for ordering: closing a task can
         drive the run's pending count to zero and sweep it, so anything that must already
         be pending has to be submitted first.
+
+        **One pipeline on an atomic backend.** The four writes here (blob, DLQ entry, run
+        membership, terminal counters) are not independent: a blob without the membership
+        write is the invisible-to-``can_resume_dag_run`` task this method exists to avoid,
+        and membership without the counter write leaves the run reporting ``running`` with
+        a stuck task sitting in it. Sequentially they were four chances to stop half way.
+        Saga mode keeps the sequential path, in the saga order -- blob first, since it is
+        the source of truth the Cleaner reconciles the rest against.
         """
         stuck = task.status in TaskStatus.stuck_statuses()
-        await self.task_state.save_task(task)
-        if stuck and task.task_config and task.task_config.dead_letter_policy == DeadLetterPolicy.SAVE:
-            await self.dead_queue.add_to_dlq(task, task.completed_at or dt.datetime.now(dt.UTC))
-            tasks_dead_lettered.add(1, {"queue": task.queue, "task": task.name, "version": task.version})
-        if task.dag_run_id is None:
-            return
-        await self.task_state.register_dag_run_task(task.dag_run_id, task.id, closed=not stuck)
+        now = task.completed_at or dt.datetime.now(dt.UTC)
+        needs_dlq = bool(
+            stuck and task.task_config and task.task_config.dead_letter_policy == DeadLetterPolicy.SAVE
+        )
         resolved: DagRunOutcome = outcome if outcome is not None else ("failed" if stuck else "completed")
-        await self.task_state.record_dag_run_task_terminal(task.dag_run_id, resolved)
+
+        if self._atomic_state is not None and (self._atomic_dlq is not None or not needs_dlq):
+            await self._record_terminal_task_atomic(task, resolved, stuck=stuck, needs_dlq=needs_dlq, now=now)
+        else:
+            await self.task_state.save_task(task)
+            if needs_dlq:
+                await self.dead_queue.add_to_dlq(task, now)
+            if task.dag_run_id is not None:
+                await self.task_state.register_dag_run_task(task.dag_run_id, task.id, closed=not stuck)
+                await self.task_state.record_dag_run_task_terminal(task.dag_run_id, resolved)
+
+        if needs_dlq:
+            logger.info("Task %s sent to dead letter queue.", task.id)
+            tasks_dead_lettered.add(1, {"queue": task.queue, "task": task.name, "version": task.version})
+
+    async def _record_terminal_task_atomic(
+        self,
+        task: Task,
+        outcome: DagRunOutcome,
+        *,
+        stuck: bool,
+        needs_dlq: bool,
+        now: dt.datetime,
+    ) -> None:
+        """
+        Stage every write ``record_terminal_task`` makes onto one transaction and commit it.
+
+        The counter write folds in only when the adapter implements
+        ``AtomicDagRunTerminalProtocol`` -- all three backends do, so in practice this is
+        a single round trip everywhere. It is checked rather than assumed because
+        ``AtomicTaskStateProtocol`` does not imply it, and a future adapter satisfying one
+        without the other should degrade to a follow-up call, not fail.
+        """
+        assert self._atomic_state is not None  # noqa: S101
+        pipe = self._atomic_state.pipeline(transaction=True)
+        self._atomic_state.stage_save(pipe, task)
+        if needs_dlq:
+            assert self._atomic_dlq is not None  # noqa: S101 -- caller's guard is exactly this
+            self._atomic_dlq.stage_add(pipe, task, now)
+        folded_counters = False
+        if task.dag_run_id is not None:
+            self._atomic_state.stage_register_dag_run_task(pipe, task.dag_run_id, task.id, closed=not stuck)
+            if self._atomic_dag_run_terminal is not None:
+                await self._atomic_dag_run_terminal.stage_record_dag_run_task_terminal(
+                    pipe, task.dag_run_id, outcome
+                )
+                folded_counters = True
+        await pipe.execute()
+        if task.dag_run_id is not None and not folded_counters:
+            await self.task_state.record_dag_run_task_terminal(task.dag_run_id, outcome)
 
     async def record_dag_run_task_terminal(self, task: Task) -> None:
         """

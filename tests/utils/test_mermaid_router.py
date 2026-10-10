@@ -103,10 +103,12 @@ def test_parse_router_unquoted_label() -> None:
     assert cb.router.parameters == {}
 
 
-def test_parse_router_error_edge_becomes_router_error_callback() -> None:
+def test_parse_router_error_edge_becomes_router_degraded_callback() -> None:
     cb = _router_cb(SIMPLE_ROUTER + '    R -.-> err["notify_bad_route"]\n')
-    assert cb.error_callback is not None
-    assert cb.error_callback.name == "notify_bad_route"
+    assert cb.degraded_callback is not None
+    assert cb.degraded_callback.name == "notify_bad_route"
+    # The rhombus's own edge is the degraded path, not the parent's error handler.
+    assert cb.error_callback is None
 
 
 def test_parse_router_candidates_may_share_a_task_name_across_queues() -> None:
@@ -397,12 +399,12 @@ def test_round_trip_simple_router_preserves_candidates() -> None:
     ]
 
 
-def test_round_trip_router_error_callback() -> None:
+def test_round_trip_router_degraded_callback() -> None:
     spec = parse_mermaid_dag(SIMPLE_ROUTER + '    R -.-> err["notify_bad_route"]\n')[0].to_spec()
     reparsed = parse_mermaid_dag(dag_spec_to_mermaid(spec))[0].to_spec()
     cb = next(c for c in reparsed.dag_callbacks if isinstance(c, RouterCallback))
-    assert cb.error_callback is not None
-    assert cb.error_callback.name == "notify_bad_route"
+    assert cb.degraded_callback is not None
+    assert cb.degraded_callback.name == "notify_bad_route"
 
 
 def test_round_trip_converging_router_stays_non_fan_in() -> None:
@@ -481,3 +483,112 @@ def test_router_node_with_a_status_still_round_trips() -> None:
     assert reparsed_cb.router.router == cb.router.router
     assert reparsed_cb.router.parameters == cb.router.parameters
     assert [c.name for c in reparsed_cb.router.candidates] == [c.name for c in cb.router.candidates]
+
+
+NESTED_ROUTER = """
+flowchart TD
+    A["classify_order"]
+    R{"route_by_tier"}
+    B["fulfil_order"]
+    C["reject_order"]
+    R2{"route_by_region"}
+    US["ship_order:us"]
+    EU["ship_order:eu"]
+
+    A --> R
+    R --> B
+    R --> C
+    B --> R2
+    R2 --> US
+    R2 --> EU
+"""
+
+
+def test_a_router_on_a_candidate_survives_the_outer_routers_snapshot() -> None:
+    """
+    A router nested in a candidate branch must reach the submitted spec.
+
+    `_router_spec` snapshots candidates with `to_spec()`, so wiring in edge order captured
+    `fulfil_order` before its own router was attached and the inner rhombus disappeared
+    from the spec silently -- no parse error, just a branch that stopped at the candidate.
+    """
+    spec = parse_mermaid_dag(NESTED_ROUTER)[0].to_spec()
+    outer = next(c for c in spec.dag_callbacks if isinstance(c, RouterCallback))
+    candidate = next(c for c in outer.router.candidates if c.name == "fulfil_order")
+
+    inner = next(c for c in candidate.dag_callbacks if isinstance(c, RouterCallback))
+    assert inner.router.router == "route_by_region"
+    assert sorted((c.name, c.queue) for c in inner.router.candidates) == [
+        ("ship_order", "eu"),
+        ("ship_order", "us"),
+    ]
+
+
+def test_a_doubly_nested_router_survives_too() -> None:
+    """Depth is counted transitively, so a router two branches deep is wired first."""
+    diagram = (
+        NESTED_ROUTER
+        + """
+    R3{"route_by_speed"}
+    F["fast_ship"]
+    S["slow_ship"]
+
+    US --> R3
+    R3 --> F
+    R3 --> S
+"""
+    )
+    spec = parse_mermaid_dag(diagram)[0].to_spec()
+    outer = next(c for c in spec.dag_callbacks if isinstance(c, RouterCallback))
+    candidate = next(c for c in outer.router.candidates if c.name == "fulfil_order")
+    mid = next(c for c in candidate.dag_callbacks if isinstance(c, RouterCallback))
+    us = next(c for c in mid.router.candidates if c.queue == "us")
+    innermost = next(c for c in us.dag_callbacks if isinstance(c, RouterCallback))
+    assert innermost.router.router == "route_by_speed"
+
+
+def test_round_trip_nested_router() -> None:
+    """The nested rhombus survives emit-and-reparse, which it cannot do if it was dropped."""
+    spec = parse_mermaid_dag(NESTED_ROUTER)[0].to_spec()
+    diagram = dag_spec_to_mermaid(spec)
+    reparsed = parse_mermaid_dag(diagram)[0].to_spec()
+
+    outer = next(c for c in reparsed.dag_callbacks if isinstance(c, RouterCallback))
+    candidate = next(c for c in outer.router.candidates if c.name == "fulfil_order")
+    inner = next(c for c in candidate.dag_callbacks if isinstance(c, RouterCallback))
+    assert inner.router.router == "route_by_region"
+
+
+def test_parent_error_edge_coexists_with_a_router_error_edge() -> None:
+    """`A --> R; A -.-> E; R -.-> D` declares two different handlers, and keeps both."""
+    diagram = """
+    flowchart TD
+        A["measure_payload"]
+        R{"route_by_size"}
+        B["fast_path"]
+        C["slow_path"]
+        E["notify_failed"]
+        D["degraded_path"]
+
+        A --> R
+        R --> B
+        R --> C
+        A -.-> E
+        R -.-> D
+    """
+    cb = _router_cb(diagram)
+    assert cb.error_callback is not None
+    assert cb.error_callback.name == "notify_failed"
+    assert cb.degraded_callback is not None
+    assert cb.degraded_callback.name == "degraded_path"
+
+    # Both edges come back from the emitter, hanging off the right source node.
+    spec = parse_mermaid_dag(diagram)[0].to_spec()
+    rendered = dag_spec_to_mermaid(spec)
+    again = next(
+        c for c in parse_mermaid_dag(rendered)[0].to_spec().dag_callbacks if isinstance(c, RouterCallback)
+    )
+    assert again.error_callback is not None
+    assert again.error_callback.name == "notify_failed"
+    assert again.degraded_callback is not None
+    assert again.degraded_callback.name == "degraded_path"

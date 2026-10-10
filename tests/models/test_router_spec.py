@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from pydantic import ValidationError
+from ulid import ULID
 
 from jobbers.models.dag import (
     DAGNode,
@@ -11,10 +12,12 @@ from jobbers.models.dag import (
     DynamicFanOutCallback,
     FanInCallback,
     RouterCallback,
+    RouterPlaceholderParams,
     RouterSpec,
     SimpleCallback,
     collect_fan_in_keys,
 )
+from jobbers.models.router import RouterFailureReason, RouterMode
 
 
 def _router_tree() -> DAGTaskSpec:
@@ -22,13 +25,15 @@ def _router_tree() -> DAGTaskSpec:
     tail = DAGTaskSpec(name="tail")
     fast = DAGTaskSpec(name="fast_path", dag_callbacks=[SimpleCallback(task=tail)])
     slow = DAGTaskSpec(name="slow_path", queue="heavy")
-    err = DAGTaskSpec(name="notify_bad_route")
+    degraded = DAGTaskSpec(name="notify_bad_route")
+    parent_err = DAGTaskSpec(name="notify_root_failed")
     return DAGTaskSpec(
         name="root",
         dag_callbacks=[
             RouterCallback(
                 router=RouterSpec(router="route", parameters={"threshold": 5}, candidates=[fast, slow]),
-                error_callback=err,
+                error_callback=parent_err,
+                degraded_callback=degraded,
             )
         ],
     )
@@ -76,6 +81,8 @@ def test_fresh_copy_remaps_candidate_subtrees_and_error_callback():
 
     assert copied.error_callback is not None
     assert copied.error_callback.id != original.error_callback.id
+    assert copied.degraded_callback is not None
+    assert copied.degraded_callback.id != original.degraded_callback.id
 
 
 def test_fresh_copy_shares_no_ids_with_the_original():
@@ -219,4 +226,101 @@ def test_router_callback_round_trips_through_the_union_discriminator():
     assert cb.type == "router"
     assert cb.router.router == "route"
     assert cb.error_callback is not None
-    assert cb.error_callback.name == "notify_bad_route"
+    assert cb.error_callback.name == "notify_root_failed"
+    assert cb.degraded_callback is not None
+    assert cb.degraded_callback.name == "notify_bad_route"
+
+
+# ── RouterPlaceholderParams ───────────────────────────────────────────────────
+
+
+def _params(**overrides) -> RouterPlaceholderParams:
+    kwargs = {
+        "router_spec": RouterSpec(router="route", candidates=[DAGTaskSpec(name="fast_path")]),
+        "parent_id": ULID(),
+        "reason": RouterFailureReason.RAISED,
+        "retryable": False,
+    }
+    kwargs.update(overrides)
+    return RouterPlaceholderParams(**kwargs)
+
+
+def test_placeholder_params_survive_the_storage_round_trip():
+    """
+    Dumped to JSON primitives and read back as typed objects.
+
+    This is the actual path: the dump becomes ``Task.parameters``, is stored, and is read
+    back by ``jobbers__rerun_router`` -- possibly in another process on another deploy.
+    """
+    original = _params(mode=RouterMode.SIMPLE)
+    dumped = original.model_dump(mode="json")
+
+    # Everything stored must be a JSON primitive, or the task blob cannot hold it.
+    assert isinstance(dumped["parent_id"], str)
+    assert isinstance(dumped["reason"], str)
+    assert isinstance(dumped["mode"], str)
+
+    restored = RouterPlaceholderParams.model_validate(dumped)
+    assert restored.parent_id == original.parent_id
+    assert restored.router_spec.router == "route"
+    assert restored.reason is RouterFailureReason.RAISED
+    assert restored.mode is RouterMode.SIMPLE
+
+
+def test_placeholder_params_default_to_simple_mode():
+    """An older placeholder stored before `mode` existed reads as the simple shape."""
+    dumped = _params().model_dump(mode="json")
+    del dumped["mode"]
+
+    assert RouterPlaceholderParams.model_validate(dumped).mode is RouterMode.SIMPLE
+
+
+def test_per_item_params_require_the_fanout_callback():
+    """PER_ITEM without the callback to re-drive is unusable, so it is rejected at the boundary."""
+    with pytest.raises(ValidationError, match="fanout_callback"):
+        _params(mode=RouterMode.PER_ITEM)
+
+
+def test_simple_params_reject_a_fanout_callback():
+    """The converse: a callback in simple mode means the two fields disagree about the shape."""
+    fanout = DynamicFanOutCallback(
+        arm_root=DAGTaskSpec(name="arm"),
+        collector=DAGTaskSpec(name="collect"),
+        items_key="items",
+    )
+    with pytest.raises(ValidationError, match="fanout_callback"):
+        _params(mode=RouterMode.SIMPLE, fanout_callback=fanout)
+
+
+def test_per_item_params_round_trip_the_fanout_callback():
+    """The callback is what a per-item resume re-drives, so it has to survive storage intact."""
+    fanout = DynamicFanOutCallback(
+        arm_root=DAGTaskSpec(name="arm"),
+        collector=DAGTaskSpec(name="collect"),
+        items_key="records",
+    )
+    dumped = _params(mode=RouterMode.PER_ITEM, fanout_callback=fanout).model_dump(mode="json")
+
+    restored = RouterPlaceholderParams.model_validate(dumped)
+    assert restored.mode is RouterMode.PER_ITEM
+    assert restored.fanout_callback is not None
+    assert restored.fanout_callback.items_key == "records"
+    assert restored.fanout_callback.collector.name == "collect"
+
+
+def test_router_mode_values_are_the_stored_strings():
+    """The enum's values are the wire format; changing one is a stored-data migration."""
+    assert RouterMode.SIMPLE == "simple"
+    assert RouterMode.PER_ITEM == "per_item"
+
+
+def test_router_failure_reason_values_are_the_metric_tags():
+    """These are documented in CLAUDE.md as `router_failures` tag values."""
+    assert {r.value for r in RouterFailureReason} == {
+        "router_error",
+        "unregistered",
+        "raised",
+        "no_candidate",
+        "ambiguous",
+        "invalid_return",
+    }

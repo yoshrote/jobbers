@@ -290,6 +290,12 @@ class AtomicDummyTaskState(DummyTaskState):
     ) -> None:
         pass
 
+    def stage_register_dag_run_task(
+        self, pipe: object, dag_run_id: ULID, task_id: ULID, *, closed: bool
+    ) -> None:
+        """Record membership as the unstaged call does, so either mode is assertable the same way."""
+        self.registered_dag_run_tasks.append((dag_run_id, task_id, closed))
+
     async def delegate_fan_in(
         self, dag_run_id: ULID, fan_in_key: str, old_id: object, new_id: object
     ) -> None:

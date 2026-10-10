@@ -219,12 +219,25 @@ class Task(BaseModel):
 
         For each `dag_callback` that has an `error_callback` spec, a task is
         created with `parent_ids=[self.id]`.  No Redis I/O is required.
+
+        Deduplicated by spec id. One `-.->` edge is attached to *every* callback the
+        source node has, so a node with two successors and one error edge carries the
+        same error spec twice -- and because the spec's ULID is pre-assigned, submitting
+        both would enqueue one task id twice and run it twice.
+
+        A `RouterCallback`'s `error_callback` participates here like any other, and its
+        `degraded_callback` deliberately does not: that one belongs to a failed
+        *routing*, which is `TaskProcessor._handle_router_failure`'s business and comes
+        with fan-in delegation and `degraded` run accounting this path has no part in.
         """
-        return [
-            self._build_callback_task(cb.error_callback, [self.id])
-            for cb in self.dag_callbacks
-            if cb.error_callback is not None
-        ]
+        seen: set[ULID] = set()
+        callbacks: list[Self] = []
+        for cb in self.dag_callbacks:
+            if cb.error_callback is None or cb.error_callback.id in seen:
+                continue
+            seen.add(cb.error_callback.id)
+            callbacks.append(self._build_callback_task(cb.error_callback, [self.id]))
+        return callbacks
 
     async def generate_callbacks(
         self,

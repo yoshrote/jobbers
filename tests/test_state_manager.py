@@ -17,6 +17,7 @@ from jobbers.adapters.redis import (
     RedisTaskScheduler,
 )
 from jobbers.adapters.sql import SQLQueueConfigAdapter, SQLRoutingBackend
+from jobbers.constants import RERUN_ROUTER_TASK
 from jobbers.models.cron_dag import ConcurrencyPolicy, CronDAGEntry
 from jobbers.models.dag import DAGNode, DagRunStatus, DAGTaskSpec, FanInCallback
 from jobbers.models.queue_config import QueueConfig, RatePeriod
@@ -2925,3 +2926,183 @@ async def test_queue_config_change_reaches_a_second_process(redis, session_facto
     updated = await reader.get_queue_config("q1")
     assert updated is not None
     assert updated.max_concurrent == 50
+
+
+@pytest.mark.asyncio
+async def test_a_concurrent_writers_change_survives_our_own_bump(redis, session_factory, dummy_task_adapter):
+    """
+    A write landing between our staleness check and our own SET must not be lost.
+
+    bump_config_version used to check for staleness *before* writing and then adopt the
+    ULID it wrote. Another replica's SET arriving in that window left this process holding
+    its own, newer ULID: the key matched on every later poll, so the other replica's change
+    was never noticed and this process served the stale document until restart.
+    """
+    writer, other = _sm_pair(redis, session_factory, dummy_task_adapter)
+
+    # Both processes are up to date and `writer` has shared_q cached, which is what makes
+    # a missed invalidation observable at all.
+    await other.save_queue_config(QueueConfig(name="shared_q", max_concurrent=1))
+    await writer.save_queue_config(QueueConfig(name="writer_warmup", max_concurrent=1))
+    assert (await writer.get_queue_config("shared_q")).max_concurrent == 1
+
+    # `other` changes shared_q at exactly the moment `writer` is bumping for an unrelated
+    # queue of its own.
+    real_bump = writer.routing_notifications.bump_config_version
+
+    async def bump_with_interleaved_write():
+        await other.save_queue_config(QueueConfig(name="shared_q", max_concurrent=7))
+        return await real_bump()
+
+    writer.routing_notifications.bump_config_version = bump_with_interleaved_write
+    await writer.save_queue_config(QueueConfig(name="writer_q", max_concurrent=3))
+
+    assert (await writer.get_queue_config("shared_q")).max_concurrent == 7, (
+        "the interleaved write must not be hidden by adopting our own version"
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_queue_does_not_leave_a_concurrently_recached_config(
+    redis, session_factory, dummy_task_adapter
+):
+    """
+    A read racing a delete must not re-cache the doomed queue for good.
+
+    delete_queue used to invalidate before deleting, so a get_queue_config landing in
+    between re-cached a config whose row was about to disappear -- and nothing afterwards
+    evicted it, leaving that replica accepting submissions to a queue that no longer
+    exists.
+    """
+    sm, _ = _sm_pair(redis, session_factory, dummy_task_adapter)
+    await sm.create_queue_config(QueueConfig(name="doomed_q", max_concurrent=2))
+
+    real_delete = sm.routing.delete_queue
+
+    async def delete_with_concurrent_read(name):
+        # A reader that got in just before the row went away.
+        await sm.get_queue_config(name)
+        return await real_delete(name)
+
+    sm.routing.delete_queue = delete_with_concurrent_read
+    await sm.delete_queue("doomed_q")
+
+    assert await sm.get_queue_config("doomed_q") is None, (
+        "a deleted queue must not survive in the cache of the replica that deleted it"
+    )
+
+
+# ── record_terminal_task: one transaction ─────────────────────────────────────
+
+
+def _placeholder_task(dag_run_id: ULID, status: TaskStatus = TaskStatus.FAILED) -> Task:
+    """Build a task that is already terminal and was never submitted, as a placeholder is."""
+    task = Task(id=ULID2, name=RERUN_ROUTER_TASK, queue="default", status=status)
+    task.dag_run_id = dag_run_id
+    task.task_config = make_task_config(DeadLetterPolicy.SAVE)
+    return task
+
+
+@pytest.mark.asyncio
+async def test_record_terminal_task_writes_everything_in_one_transaction(state_manager_real_ta):
+    """
+    Blob, DLQ entry, run membership and terminal counters all land from one call.
+
+    Real-backend test: the point is the actual writes, not that four adapter methods were
+    invoked. A stub would show the calls and tell us nothing about what is in the store.
+    """
+    dag_run_id = ULID1
+    anchor = Task(id=ULID.from_str("01JQC31AJP7TSA9X8AEP64XG09"), name="my_task", queue="default")
+    anchor.dag_run_id = dag_run_id
+    await state_manager_real_ta.submit_tasks_batch([anchor])
+
+    placeholder = _placeholder_task(dag_run_id)
+    await state_manager_real_ta.record_terminal_task(placeholder)
+
+    saved = await state_manager_real_ta.task_state.get_task(placeholder.id)
+    assert saved is not None
+    assert saved.status == TaskStatus.FAILED
+
+    detail = await state_manager_real_ta.task_state.get_dag_run(dag_run_id)
+    assert detail is not None
+    assert placeholder.id in detail.task_ids, "membership comes from enqueueing, so it must be explicit"
+    assert detail.status == DagRunStatus.FAILED, "the terminal outcome must have posted too"
+
+    dlq = await state_manager_real_ta.dead_queue.get_by_ids([str(placeholder.id)])
+    assert len(dlq) == 1
+
+
+@pytest.mark.asyncio
+async def test_record_terminal_task_writes_nothing_when_the_transaction_fails(state_manager_real_ta):
+    """
+    A failed commit leaves no partial placeholder behind.
+
+    This is what folding the four writes into one pipeline buys. Sequentially, a failure
+    after the blob save left a task invisible to can_resume_dag_run -- precisely the state
+    record_terminal_task exists to prevent -- or a run reporting `running` with a stuck
+    task in it.
+
+    Real-backend test by nature: it asserts on store contents after a rolled-back
+    MULTI/EXEC.
+    """
+    dag_run_id = ULID1
+    anchor = Task(id=ULID.from_str("01JQC31AJP7TSA9X8AEP64XG09"), name="my_task", queue="default")
+    anchor.dag_run_id = dag_run_id
+    await state_manager_real_ta.submit_tasks_batch([anchor])
+
+    real_pipeline = state_manager_real_ta.task_state.pipeline
+
+    def failing_pipeline(transaction: bool = True):
+        pipe = real_pipeline(transaction=transaction)
+
+        async def _boom():
+            raise RuntimeError("commit failed")
+
+        pipe.execute = _boom
+        return pipe
+
+    placeholder = _placeholder_task(dag_run_id)
+    with patch.object(state_manager_real_ta.task_state, "pipeline", failing_pipeline):
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await state_manager_real_ta.record_terminal_task(placeholder)
+
+    assert await state_manager_real_ta.task_state.get_task(placeholder.id) is None
+    detail = await state_manager_real_ta.task_state.get_dag_run(dag_run_id)
+    assert detail is not None
+    assert placeholder.id not in detail.task_ids
+    assert detail.status == DagRunStatus.RUNNING, "no outcome may have posted either"
+    assert await state_manager_real_ta.dead_queue.get_by_ids([str(placeholder.id)]) == []
+
+
+@pytest.mark.asyncio
+async def test_record_terminal_task_degraded_outcome_is_registered_closed(state_manager_real_ta):
+    """A non-stuck placeholder registers already closed and reports the outcome it was given."""
+    dag_run_id = ULID1
+    anchor = Task(id=ULID.from_str("01JQC31AJP7TSA9X8AEP64XG09"), name="my_task", queue="default")
+    anchor.dag_run_id = dag_run_id
+    await state_manager_real_ta.submit_tasks_batch([anchor])
+
+    placeholder = _placeholder_task(dag_run_id, status=TaskStatus.COMPLETED)
+    await state_manager_real_ta.record_terminal_task(placeholder, outcome="degraded")
+
+    detail = await state_manager_real_ta.task_state.get_dag_run(dag_run_id)
+    assert detail is not None
+    assert detail.status == DagRunStatus.DEGRADED
+    # Registered closed, so there is nothing pending left to move.
+    assert await state_manager_real_ta.task_state.close_dag_run_task(dag_run_id, placeholder.id) == -1
+    # COMPLETED is not stuck, so no DLQ entry regardless of the SAVE policy.
+    assert await state_manager_real_ta.dead_queue.get_by_ids([str(placeholder.id)]) == []
+
+
+@pytest.mark.asyncio
+async def test_record_terminal_task_saga_mode_still_records_everything(saga_state_manager):
+    """Without an atomic adapter the same four writes happen sequentially, blob first."""
+    dag_run_id = ULID1
+    placeholder = _placeholder_task(dag_run_id)
+
+    await saga_state_manager.record_terminal_task(placeholder)
+
+    assert await saga_state_manager.task_state.get_task(placeholder.id) is not None
+    assert saga_state_manager.task_state.registered_dag_run_tasks == [(dag_run_id, placeholder.id, False)]
+    dlq = await saga_state_manager.dead_queue.get_by_ids([str(placeholder.id)])
+    assert len(dlq) == 1

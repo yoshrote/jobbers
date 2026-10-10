@@ -1364,7 +1364,7 @@ async def test_handle_declarative_fanout_arm_with_internal_fan_in_inits_both_fan
     state_manager.get_queue_config = AsyncMock(return_value=None)
 
     processor = TaskProcessor(state_manager)
-    await processor._handle_declarative_fanout(parent, fanout_cb)
+    await processor._handle_declarative_fanout(parent, fanout_cb, [])
 
     # Two fan-in sets initialised: the arm-internal diamond (arm_merge) and the
     # outer collector waiting on the arm's terminal (arm_terminal).
@@ -1567,7 +1567,7 @@ async def test_handle_declarative_fanout_preserves_nested_dispatch_on_arm_task()
     state_manager.get_queue_config = AsyncMock(return_value=None)
 
     processor = TaskProcessor(state_manager)
-    await processor._handle_declarative_fanout(parent, outer_cb)
+    await processor._handle_declarative_fanout(parent, outer_cb, [])
 
     state_manager.submit_tasks_batch.assert_awaited_once()
     submitted_arms = state_manager.submit_tasks_batch.call_args[0][0]
@@ -1865,9 +1865,13 @@ async def test_post_process_declarative_fanout_skips_delegated_outer_fan_in():
 
     processor = TaskProcessor(state_manager)
     with patch.object(processor, "_handle_declarative_fanout", new_callable=AsyncMock) as mock_declarative:
+        mock_declarative.return_value = {outer_fan_in_key}
         await processor.post_process(parent)
 
-    mock_declarative.assert_awaited_once_with(parent, inner_fanout_cb)
+    # post_process hands the handler the obligations still unclaimed and takes back the
+    # ones it actually claimed; a declarative fan-out with propagate_fan_in claims all of
+    # them via its collector.
+    mock_declarative.assert_awaited_once_with(parent, inner_fanout_cb, [outer_fan_in_cb])
     # The outer FanInCallback's key must be skipped here -- _handle_declarative_fanout
     # (mocked above, but exercised for real in test_handle_declarative_fanout_*) is
     # responsible for delegating it via delegate_fan_in instead.

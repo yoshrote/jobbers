@@ -113,6 +113,14 @@ Routers must be plain `def` (enforced at registration) — they run inline on th
 
 Serialised as `RouterCallback` (simple mode, `parent --> R`) or `DynamicFanOutCallback.arm_router` (per-item mode, `parent -->> R`), both in `jobbers/models/dag.py`. Driven by `TaskProcessor._handle_router` / `_handle_declarative_fanout`. See [docs/mermaid-dag-spec.md](docs/mermaid-dag-spec.md#router-nodes).
 
+Three router types in `jobbers/models/router.py` and `models/dag.py` keep the closed sets closed — each value is a function argument, a metric tag **and** a stored field, so a loose string could drift between the three:
+
+- `RouterMode` (StrEnum: `SIMPLE`/`PER_ITEM`) — which routing shape a selection belongs to. Fixed by the incoming diagram edge, not the router function.
+- `RouterFailureReason` (StrEnum) — the `reason` on each `RouterError` subclass; also the `router_failures` tag values.
+- `RouterPlaceholderParams` — the `jobbers__rerun_router` placeholder's stored `parameters`, as a validated model rather than a bare dict. Its field names are a wire contract across a storage round trip, and `mode` defaulting to `SIMPLE` is what makes a placeholder written before the field existed still readable. A validator enforces that `fanout_callback` is present exactly when `mode is PER_ITEM`.
+
+`ROUTER_TARGET_NONE` (`"<none>"`) is the `router_decisions` target tag for a router that declined.
+
 ## Task Registration
 
 ```python
@@ -147,6 +155,7 @@ Queue names must match the identifier rule described under Queue & Role System, 
 - **Roles**: named sets of queues assigned to workers. Workers consume all queues in their role. Storage backend depends on `ROUTING_BACKEND`.
 - Workers detect role/queue *membership* changes via a `refresh_tag` stored per-role by the routing backend. `TaskGenerator.queues()` polls on every iteration; it also subscribes to the Redis pub/sub channel `queue-config-refresh:{role}` for immediate notification when a tag changes.
 - Cached queue-config documents are invalidated through a single Redis key, `config:version`, bumped by every queue-config write. Each process calls `StateManager.refresh_config_if_stale()` and drops its cache when the version moved. The call is throttled to `CONFIG_POLL_INTERVAL` seconds and sits on the paths that read config — `submit_task`, `validate_task`, `GET /queues/{name}/config` — plus an unthrottled call per `TaskGenerator` iteration. Without it a write only invalidated the cache of the process that served it. The sharp case: `get_queue_config` caches negative lookups, so a process that probed a queue name before the queue existed would reject every submission to it until restart.
+- `bump_config_version` writes the key **first**, then clears the whole local cache, then adopts the ULID it wrote. Checking for staleness before the write (as it once did) left a window in which another replica's `SET` landed between the check and ours — after which this process held its own newer ULID, matched the key on every later poll, and never noticed the other change. For the same reason `delete_queue` invalidates *after* the delete: a read racing in before the row disappeared would otherwise re-cache a doomed queue permanently.
 - The refresh tag is bumped automatically on `POST /queues/{role}` (set queues), `PUT /roles/{role_name}` (update role), `POST /roles` (create role), `PUT /queues/{queue_name}` (update queue config), and `DELETE /queues/{queue_name}` (delete queue). It can also be triggered manually via `POST /roles/{role_name}/refresh`.
 - `POST /queues/{role}`, `PUT /roles/{role_name}`, and `POST /roles` validate that all requested queue names exist before saving; unknown queues return 400.
 
@@ -164,7 +173,7 @@ All metrics use the OTLP exporter (configured in `jobbers/utils/otel.py`) and ar
 | `refresh_lag_ms` | Histogram | `ms` | `task_generator.py` | Lag between when the `refresh_tag` was bumped (ULID timestamp) and when the worker picked up the change (tagged with `role`) |
 | `config_refreshes` | Counter | `1` | `state_manager.py` | Times a process dropped its cached queue/routing config because `config:version` moved |
 | `router_decisions` | Counter | `1` | `task_processor.py` | Router selections (tagged with `router`, `target` as `name:queue` or `<none>`, `mode` as `simple`/`per_item`) |
-| `router_failures` | Counter | `1` | `task_processor.py` | Router failures (tagged with `router`, `reason` as `unregistered`/`raised`/`no_candidate`/`ambiguous`/`invalid_return`). Fires for both halt and fallback; deliberately not folded into `post_process_failures` |
+| `router_failures` | Counter | `1` | `task_processor.py` | Router failures (tagged with `router`, `reason` as `unregistered`/`raised`/`no_candidate`/`ambiguous`/`invalid_return`, and `mode` as `simple`/`per_item`). Fires for both halt and fallback; deliberately not folded into `post_process_failures` |
 | `router_fallbacks` | Counter | `1` | `task_processor.py` | Router failures absorbed by a declared `-.->` degraded path (tagged with `router`). `halted = router_failures - router_fallbacks` |
 
 ## System Tasks
@@ -175,16 +184,26 @@ Registration happens eagerly in two places: `_load_task_module` in the Worker an
 
 | Task | Role |
 | --- | --- |
-| `jobbers__rerun_router` | Stands in for a router node whose selection failed. Re-runs the router against the parent's stored results when resumed. See Router Failure Handling below. |
+| `jobbers__rerun_router` | Stands in for a router node whose selection failed. On resume, re-runs the router against the parent's stored results (`mode=simple`) or re-drives the whole abandoned fan-out (`mode=per_item`). See Router Failure Handling below. |
 
 ## Router Failure Handling
 
 A `RouterError` no longer escapes `post_process`. It becomes a **placeholder task** carrying the *router node's own pre-assigned id*, which is what lets the rhombus in a rendered diagram show the routing's state with no extra mapping, makes a repeat failure an overwrite rather than a duplicate, and puts the router node in the DAG run's task index so `can_resume_dag_run` can see it.
 
-The shape is derived from whether the diagram declared a `-.->` edge — there is no policy enum:
+The shape is derived from whether the diagram declared an `R -.->` edge **off the rhombus** — there is no policy enum:
 
-- **halt** (no `-.->`): placeholder is `FAILED`, inherits the parent's fan-in obligation via `delegate_fan_in`, lands in the DLQ, and the run is resumable with `POST /dags/{dag_run_id}/resume`.
-- **fall back** (`-.->` declared): the degraded node is submitted *first* (closing the placeholder can drive the run's pending count to zero and sweep it), inherits the fan-in obligation instead, and the placeholder is written `COMPLETED` reporting a `degraded` outcome. `COMPLETED` because `terminal_statuses() - stuck_statuses() == {COMPLETED}` — any other terminal status would claim the run needs operator intervention.
+- **halt** (no `R -.->`): placeholder is `FAILED`, inherits the parent's fan-in obligation via `delegate_fan_in`, lands in the DLQ, and the run is resumable with `POST /dags/{dag_run_id}/resume`.
+- **fall back** (`R -.->` declared): the degraded node is submitted *first* (closing the placeholder can drive the run's pending count to zero and sweep it), inherits the fan-in obligation instead, and the placeholder is written `COMPLETED` reporting a `degraded` outcome. `COMPLETED` because `terminal_statuses() - stuck_statuses() == {COMPLETED}` — any other terminal status would claim the run needs operator intervention.
+
+`RouterCallback` carries **two** separate specs, and conflating them was a bug: `degraded_callback` is the router's `R -.-> D` path (a failed *routing*), while `error_callback` keeps the meaning it has on every other callback — the parent failed permanently, from `A -.-> E`, in which case the routing never ran. One diagram may declare both (`A --> R; A -.-> E; R -.-> D`). `generate_error_callbacks` reads only `error_callback`, and dedupes by spec id, because a single `-.->` is attached to *every* callback its source node has and the spec's ULID is pre-assigned.
+
+**Per-item (`-->>`) routers are all-or-nothing.** The first unroutable item abandons the whole fan-out — no arm, no collector, no fan-in set initialised — and leaves a `FAILED` placeholder (`_handle_per_item_router_failure`) carrying the `DynamicFanOutCallback` itself, so a resume re-drives the entire fan-out with freshly minted ids. Nothing having been submitted is precisely what makes that safe. There is no degraded shape, so `R -.->` on a per-item router is a parse error.
+
+**Exactly one successor may claim each fan-in obligation.** `post_process` tracks what has been delegated and hands each handler only the *unclaimed* `FanInCallback`s. A second claim is silently broken rather than noisy: `delegate_fan_in`'s Lua script is a no-op once the parent's id is gone from the set, so the second successor would hold the callback without being a member and the collector would fire on incomplete `parent_ids`. Reachable with two failing routers on one parent, or a propagating fan-out plus a failing router.
+
+Routers are wired **innermost-first** by `parse_mermaid_dag` (nesting depth, same reasoning as `_topo_dispatchers`): `_router_spec` snapshots candidates with `to_spec()`, so a router hanging off a candidate (`R1 --> B; B --> R2`) must be attached before the enclosing router's snapshot. Wired in edge order, the nested router vanished from the submitted spec with no parse error.
+
+`_dag_run_uses_fan_in` excludes a `DynamicFanOutCallback` whose per-item router was abandoned: that fan-out initialised no tracking, so a missing `DAG_RUN_FANIN` key means "never created", not "expired", and the run stays resumable. (`EXISTS` cannot tell those apart, which is why the question is asked of the callbacks.)
 
 `StateManager.record_terminal_task` is what writes a task that is terminal before it exists: `save_task` alone is not enough, because DAG-run membership is a side effect of *enqueueing*, so it also calls `TaskStateProtocol.register_dag_run_task`. Full reasoning in [.claude/plans/router-failure-placeholder-design.md](.claude/plans/router-failure-placeholder-design.md).
 
@@ -241,7 +260,7 @@ Each protocol has an **Atomic sub-protocol** that extends it with pipeline-stagi
 
 | Atomic sub-protocol | Adds over base |
 | --- | --- |
-| `AtomicTaskStateProtocol` | `pipeline()`, `stage_save()`, `stage_requeue()`, `stage_submit_task()`, `stage_remove_from_queue()`, `stage_remove_heartbeat()`, `stage_init_fan_in()`, `read_for_watch()`, `atomic_dispatch_scheduled()` |
+| `AtomicTaskStateProtocol` | `pipeline()`, `stage_save()`, `stage_requeue()`, `stage_submit_task()`, `stage_remove_from_queue()`, `stage_remove_heartbeat()`, `stage_init_fan_in()`, `stage_register_dag_run_task()`, `read_for_watch()`, `atomic_dispatch_scheduled()` |
 | `AtomicTaskSchedulerProtocol` | `pipeline()`, `stage_add()`, `stage_remove()` |
 | `AtomicDeadQueueProtocol` | `backend_key`, `pipeline()` |
 | `AtomicCronDAGSchedulerProtocol` | `backend_key`, `pipeline()`, `stage_reschedule()`, `stage_set_active_run()`, `stage_clear_active_run()` |
@@ -251,6 +270,17 @@ Each protocol has an **Atomic sub-protocol** that extends it with pipeline-stagi
 `atomic_dispatch_scheduled(task, stage_extra)` encapsulates the atomic dispatch: read task (under WATCH for Redis, SELECT FOR UPDATE for SQL), check status, set SUBMITTED, stage requeue, call `stage_extra` for additional staged ops (e.g., scheduler removal), commit. Implemented by Redis adapters (WATCH/MULTI, retries on WatchError) and `SQLTaskState` (SELECT FOR UPDATE, no retry needed). `SQLTaskState` now implements the full `AtomicTaskStateProtocol`, enabling atomic pipeline mode for all-SQL deployments.
 
 `stage_remove_heartbeat(pipe, task)` stages a heartbeat removal onto an existing pipeline. For Redis, removes the entry from the heartbeat sorted set; for SQL, sets `heartbeat_at = NULL` in the tasks table.
+
+Two further additive sub-protocols cover DAG-run bookkeeping, split because they have different users:
+
+| Sub-protocol | Adds | Implemented by |
+| --- | --- | --- |
+| `AtomicDagRunTerminalProtocol` | `pipeline()`, `stage_record_dag_run_task_terminal()` | `RedisTaskState`, `RedisJSONTaskState`, `SQLTaskState` |
+| `AtomicDagRunProtocol` (extends it) | `stage_close_dag_run_task()` | `RedisTaskState`, `RedisJSONTaskState` |
+
+Staging the terminal *counter* write is about atomicity, not round trips — a task registered into its run's pending set whose outcome never posted leaves the run reporting `running` with a stuck task in it — so SQL implements it even though its `record_dag_run_task_terminal` is already a single UPDATE. Staging the pending→closed *move* is where the round-trip saving and the sweep semantics live; SQL's `close_dag_run_task` takes a row lock as a mutex and reports `-1` for a task that was not pending, so reproducing it as a staged op is a change to the run-completion path and has not been done. `finalize_dag_run_task` checks the wide protocol; `record_terminal_task` checks the narrow one.
+
+`record_terminal_task` puts all four of its writes — blob, DLQ entry, run membership, terminal counters — into **one** transaction on any atomic backend. They are not independent: a blob without the membership write is the task invisible to `can_resume_dag_run` that the method exists to avoid, and membership without the counter write misreports the run. Saga mode keeps the sequential path, blob first.
 
 `StateManager` holds `task_state: TaskStateProtocol` and `task_submit: TaskSubmitProtocol` as two separate constructor parameters. Each is now a distinct class: `RedisTaskState`/`RedisTaskSubmit` share the same Redis client but have separate responsibilities. Both are created by `create_redis_task_adapters()` in `db.py`. See [docs/datastore-architecture.md](docs/datastore-architecture.md) for a full treatment of consistency modes and what alternative datastores (SQL task state, RabbitMQ queuing) would require.
 

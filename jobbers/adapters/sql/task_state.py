@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
 
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+    from sqlalchemy.sql import Update
 
     from jobbers.models.dag import DagRunOutcome, DAGRunPagination
     from jobbers.protocols import TransactionHandle
@@ -686,6 +687,28 @@ class SQLTaskState:
                         # Already a member: idempotent, same as the Redis SADD.
                         await sp.rollback()
 
+    def stage_register_dag_run_task(
+        self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID, *, closed: bool
+    ) -> None:
+        """Stage register_dag_run_task's membership insert onto pipe (see AtomicTaskStateProtocol)."""
+        assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
+        dag_run_id_str = str(dag_run_id)
+        task_id_str = str(task_id)
+
+        async def _register(s: AsyncSession) -> None:
+            async with s.begin_nested() as sp:
+                try:
+                    await s.execute(
+                        insert(dag_run_pending).values(
+                            dag_run_id=dag_run_id_str, task_id=task_id_str, closed=closed
+                        )
+                    )
+                except IntegrityError:
+                    # Already a member: idempotent, same as the Redis SADD.
+                    await sp.rollback()
+
+        pipe.add_op(_register)
+
     async def close_dag_run_task(self, dag_run_id: ULID, task_id: ULID) -> int:
         """
         Mark task_id resolved in the DAG run's pending set and return the remaining count.
@@ -731,6 +754,50 @@ class SQLTaskState:
                 )
                 return count_result.scalar() or 0
 
+    def _dag_run_terminal_update(self, dag_run_id: ULID, outcome: DagRunOutcome) -> Update:
+        """Build the single UPDATE that increments the run's counters and recomputes status."""
+        new_completed = dag_runs.c.completed_count + (1 if outcome == "completed" else 0)
+        new_failed = dag_runs.c.failed_count + (1 if outcome == "failed" else 0)
+        new_degraded = dag_runs.c.degraded_count + (1 if outcome == "degraded" else 0)
+        return (
+            update(dag_runs)
+            .where(dag_runs.c.dag_run_id == str(dag_run_id))
+            .values(
+                completed_count=new_completed,
+                failed_count=new_failed,
+                degraded_count=new_degraded,
+                # failed > degraded > running. 'complete' is never written here.
+                status=case(
+                    (
+                        new_failed > 0,
+                        case(
+                            (new_completed > 0, DagRunStatus.PARTIAL_FAILURE.value),
+                            else_=DagRunStatus.FAILED.value,
+                        ),
+                    ),
+                    (new_degraded > 0, DagRunStatus.DEGRADED.value),
+                    else_=DagRunStatus.RUNNING.value,
+                ),
+            )
+        )
+
+    async def stage_record_dag_run_task_terminal(
+        self, pipe: TransactionHandle, dag_run_id: ULID, outcome: DagRunOutcome
+    ) -> None:
+        """
+        Stage the counter-increment + status recompute onto pipe (AtomicDagRunTerminalProtocol).
+
+        Async to match the protocol, which is shaped by redis-py's registered Lua scripts
+        being coroutines; nothing is awaited here.
+        """
+        assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
+        stmt = self._dag_run_terminal_update(dag_run_id, outcome)
+
+        async def _record(s: AsyncSession) -> None:
+            await s.execute(stmt)
+
+        pipe.add_op(_record)
+
     async def record_dag_run_task_terminal(self, dag_run_id: ULID, outcome: DagRunOutcome) -> None:
         """
         Atomically increment the run's completed/failed counters and recompute+persist status.
@@ -743,34 +810,14 @@ class SQLTaskState:
         each sees the other's committed increment, the same guarantee the previous
         explicit ``SELECT ... FOR UPDATE`` provided, without a separate round trip
         for it. No-op (matches 0 rows) if the run's record is missing.
+
+        Shares its statement with ``stage_record_dag_run_task_terminal`` via
+        ``_dag_run_terminal_update``; the only difference is whether it runs in a session
+        of its own or on a caller's batch.
         """
-        dag_run_id_str = str(dag_run_id)
-        new_completed = dag_runs.c.completed_count + (1 if outcome == "completed" else 0)
-        new_failed = dag_runs.c.failed_count + (1 if outcome == "failed" else 0)
-        new_degraded = dag_runs.c.degraded_count + (1 if outcome == "degraded" else 0)
         async with self._sf() as session:
             async with session.begin():
-                await session.execute(
-                    update(dag_runs)
-                    .where(dag_runs.c.dag_run_id == dag_run_id_str)
-                    .values(
-                        completed_count=new_completed,
-                        failed_count=new_failed,
-                        degraded_count=new_degraded,
-                        # failed > degraded > running. 'complete' is never written here.
-                        status=case(
-                            (
-                                new_failed > 0,
-                                case(
-                                    (new_completed > 0, DagRunStatus.PARTIAL_FAILURE.value),
-                                    else_=DagRunStatus.FAILED.value,
-                                ),
-                            ),
-                            (new_degraded > 0, DagRunStatus.DEGRADED.value),
-                            else_=DagRunStatus.RUNNING.value,
-                        ),
-                    )
-                )
+                await session.execute(self._dag_run_terminal_update(dag_run_id, outcome))
 
     async def reconcile_dag_run_task_retry(self, dag_run_id: ULID, count: int = 1) -> None:
         """

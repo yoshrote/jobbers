@@ -472,6 +472,9 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         predecessor_ids: set[ULID],
         ttl: int = 86400,
     ) -> None: ...
+    def stage_register_dag_run_task(
+        self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID, *, closed: bool
+    ) -> None: ...
     async def read_for_watch(self, pipe: TransactionHandle, task_id: ULID) -> Task | None: ...
 
     async def atomic_dispatch_scheduled(
@@ -530,18 +533,20 @@ class AtomicDeadQueueProtocol(DeadQueueProtocol, Protocol):  # pragma: no cover
 
 
 @runtime_checkable
-class AtomicDagRunProtocol(Protocol):  # pragma: no cover
+class AtomicDagRunTerminalProtocol(Protocol):  # pragma: no cover
     """
-    Optional additive capability, checked independently of AtomicTaskStateProtocol.
+    Staging for the run's terminal counter write alone. Implemented by all three backends.
 
-    Lets StateManager fold record_dag_run_task_terminal + close_dag_run_task into a
-    single pipelined round trip instead of two separate EVALSHA calls.
+    Split out from AtomicDagRunProtocol because the two have different users. Folding
+    *this* write into a caller's pipeline is about atomicity, not round trips: a
+    placeholder that is registered into its run's pending set but whose terminal outcome
+    never posted leaves the run reporting `running` with a stuck task in it. That matters
+    on SQL exactly as much as on Redis, even though SQL has no round trip to save here
+    (its record_dag_run_task_terminal is already a single UPDATE).
 
-    Not part of AtomicTaskStateProtocol itself -- an adapter can be atomic-pipeline-
-    eligible (stage_save, stage_requeue, etc.) without implementing this. SQL's
-    record_dag_run_task_terminal is already a single UPDATE with no separate round
-    trip to fold away, so SQLTaskState has no reason to implement it; only
-    RedisTaskState/RedisJSONTaskState do.
+    AtomicDagRunProtocol additionally stages the pending -> closed *move*, which is where
+    the round-trip saving and the sweep semantics live, and which only the Redis adapters
+    implement.
     """
 
     def pipeline(self, transaction: bool = True) -> TransactionHandle: ...
@@ -559,6 +564,23 @@ class AtomicDagRunProtocol(Protocol):  # pragma: no cover
         `await pipe.execute()`.
         """
         ...
+
+
+@runtime_checkable
+class AtomicDagRunProtocol(AtomicDagRunTerminalProtocol, Protocol):  # pragma: no cover
+    """
+    Optional additive capability, checked independently of AtomicTaskStateProtocol.
+
+    Lets StateManager fold record_dag_run_task_terminal + close_dag_run_task into a
+    single pipelined round trip instead of two separate EVALSHA calls.
+
+    Not part of AtomicTaskStateProtocol itself -- an adapter can be atomic-pipeline-
+    eligible (stage_save, stage_requeue, etc.) without implementing this. SQL's
+    close_dag_run_task takes a row lock as a mutex and reports -1 for a task that was
+    not pending; reproducing that as a staged op is a change to the run-completion and
+    sweep path, so SQLTaskState implements only the narrower
+    AtomicDagRunTerminalProtocol above.
+    """
 
     async def stage_close_dag_run_task(
         self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID

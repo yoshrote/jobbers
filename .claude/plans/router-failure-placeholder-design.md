@@ -226,6 +226,9 @@ role, which the static backend makes awkward.
 
 ### 5.5 Fan-in: one mechanism, "the branch successor inherits the obligation"
 
+> **Extended in §9.3.** Correct for one failing router per parent; two of them both
+> claimed the same obligation. `post_process` now owns the claim.
+
 The ask is "the placeholder should add itself to any fan-in of its parent to make sure
 we account for this pause in processing". The right primitive **already exists**:
 `delegate_fan_in(dag_run_id, fan_in_key, old_id, new_id)` (`protocols.py:281-287`)
@@ -307,6 +310,10 @@ apart. Recorded in the placeholder's `parameters` so the handler and the UI can 
 it.
 
 ### 5.7 What becomes of `R -.-> err`
+
+> **Reversed in §9.1.** The conclusion below — that `error_callback` can carry the policy
+> with no new field — was wrong, and shipped two bugs. `RouterCallback` now has a separate
+> `degraded_callback`.
 
 The placeholder takes over "the router's error handler", which frees the `-.->` edge to
 mean what it is actually useful for: **the degraded path**.
@@ -599,6 +606,9 @@ at 3am.
 
 ### 6.4 Simple mode only
 
+> **Reversed in §9.2.** Per-item mode does get a placeholder. One of the two reasons given
+> below turns out not to hold: no arm is dispatched before the failure.
+
 A `-->>` router failure fails the whole fan-out by design ("partial dispatch would be
 worse than none"). A placeholder there would have to re-run the router over *every* item
 and re-dispatch the arms — that is re-doing the fan-out, not re-doing the routing — and
@@ -614,12 +624,21 @@ Nothing here blocks starting implementation.
    `finalize_dag_run_task`, or establish membership first and then call it? The atomic
    backends would prefer one pipeline; the saga path does not care. Decide while writing
    it.
+
+   **Decided (§9.5): one pipeline.** Neither of the two options as posed — the answer is
+   that `finalize_dag_run_task` is not involved at all.
 2. **§5.10** — should `GET /dags` gain a `degraded` filter value, or is the badge enough?
    Depends on whether anyone wants to alert on it; the metric in §6.3 may cover that need
    already.
+
+   **Decided: the badge is enough for now.** No `degraded` filter value. `router_fallbacks`
+   (§6.3) is the alerting surface, and `degraded_count` is already on the run record if a
+   filter turns out to be wanted — adding one later is additive and costs nothing now.
 3. **§4.1** — `clean_terminal_tasks` DAG-run awareness: skip-if-run-has-stuck-task, or
    document the `completed_task_age` relationship and move on? Independent of this feature
    and can be decided separately.
+
+   Still open.
 
 ## 8. Implementation order
 
@@ -659,3 +678,149 @@ fan-in sizing — none of which `DummyTaskAdapter` replicates. Each needs at lea
 are real-backend-only by nature: step 9's premature-sweep hazard (§5.9), and step 8's
 `mark_dag_run_complete` gate (§5.10), which only misbehaves on a run's *last* close and so
 cannot be caught by a single-task test.
+
+## 9. Addendum — reversals from the code review
+
+Written after the first implementation landed and was reviewed. Three of the decisions
+above were reversed or extended; the sections they belong to are left as they were
+written, because the reasoning that produced them is the useful part of the record.
+
+### 9.1 §5.7 reversed: `error_callback` is not the right field
+
+§5.7 decided that `FALLBACK if cb.error_callback is not None else HALT` needed "no new
+field". That was wrong, and the way it was wrong is instructive: on *every other*
+callback, `error_callback` means "the parent failed permanently", and the mermaid parser
+fills it from the **source** node's `-.->` edge. Only the router branch filled it from the
+**router's** edge. Two consequences, both found in review:
+
+- `A --> R; A -.-> E` lost `E` entirely. A's only callback is the `RouterCallback`, whose
+  `error_callback` slot was taken by the router's degraded node, so the declared handler
+  was unreachable and `E` was excluded from roots too — a silently dead node.
+- `Task.generate_error_callbacks()` matches any `cb.error_callback`, so the router's
+  *degraded* node was submitted when the **parent** failed and the router never ran —
+  without the fan-in delegation or `degraded` run accounting the real fallback path does.
+
+**Decided: `RouterCallback` carries two specs.** `degraded_callback` is the router's
+`R -.-> D` path; `error_callback` keeps its universal meaning. One diagram can now declare
+both (`A --> R; A -.-> E; R -.-> D`), which is what a reader of the syntax would already
+expect. It is an additive wire-format change — old specs load with `degraded_callback`
+defaulting to `None` — and the cost §5.7 was trying to avoid (a field, a `_remap` line, an
+emitter line, a validation line) turns out to be about four lines.
+
+A related pre-existing bug surfaced while doing it: one `-.->` edge is attached to *every*
+callback its source node has, and the error spec's ULID is pre-assigned, so a node with
+two successors and one error edge produced the same error task **twice** — one task id,
+enqueued and run twice. `generate_error_callbacks` now dedupes by spec id.
+
+### 9.2 §6.4 reversed: `-->>` gets a placeholder after all
+
+§6.4 put per-item mode out of scope, on two grounds. The first — "a placeholder there
+would have to re-run the router over every item and re-dispatch the arms, that is re-doing
+the fan-out, not re-doing the routing" — is true and is simply accepted: the unit of
+failure in per-item mode *is* the fan-out, so the unit of retry should be too. The second —
+"the collector's fan-in may already be sized from arms spawned before the failing item" —
+does not apply, because arms are not spawned incrementally: `_handle_declarative_fanout`
+builds every arm node first and only then calls `_handle_dynamic_fanout`, so a failure
+during selection happens before any arm, any collector, or any fan-in set exists.
+
+That is what makes the retry clean, and it is worth stating as the invariant it is:
+**all-or-nothing is not a limitation here, it is the precondition for a safe re-run.** A
+partially dispatched fan-out would have to reconcile a collector's fan-in set against arms
+that already exist; nothing dispatched means a resume re-drives the callback from the top
+with freshly minted ids. The placeholder carries the `DynamicFanOutCallback` for exactly
+that, and `jobbers__rerun_router` gained a `mode` parameter (`simple` / `per_item`) rather
+than inferring which shape it is looking at.
+
+Without this, a per-item `RouterError` escaped `post_process` as a raw exception: no
+placeholder, no metric, no arms, no collector, the parent left `COMPLETED`, the run marked
+**complete**, and — with no stuck task — not even resumable.
+
+There is deliberately no fall-back shape in per-item mode: a degraded node would have to
+stand in for some items and not others, with no collector sizable for the mix. `R -.->` on
+a per-item router is now a parse error rather than silently ignored.
+
+One knock-on: `_dag_run_uses_fan_in` had to learn that an abandoned fan-out initialised no
+tracking. `dag_run_fan_in_alive` is an `EXISTS` check, which cannot tell "expired" from
+"never created", so a run holding a `DynamicFanOutCallback` and no `DAG_RUN_FANIN` key was
+reported `fan_in_tracking_expired` — non-resumable, defeating the placeholder entirely.
+The placeholder's own presence under the router node's id is the signal that the fan-out
+gave up before initialising anything. (The adjacent case — a dispatcher that is itself
+still stuck has likewise never dispatched — predates this and was left alone.)
+
+### 9.3 §5.5 extended: one claimant per fan-in obligation
+
+§5.5 settled on "the branch successor inherits the obligation" and implemented it by
+reading the parent's `FanInCallback`s at the point of failure. With one failing router per
+parent that is correct. With two — or a propagating fan-out plus a failing router — both
+successors read the same list and both tried to claim it.
+
+The second claim fails **silently**: `_DELEGATE_FAN_IN_HASH_SCRIPT` is guarded on
+`HEXISTS` of the *old* id, so once the parent is gone the script is a no-op, while the
+second successor still carries the `FanInCallback` — it decrements a set it never joined,
+and the collector fires on incomplete `parent_ids`.
+
+**Decided: `post_process` owns the claim.** It tracks what has been delegated and hands
+each handler only the still-unclaimed callbacks, taking back what each one actually
+claimed. The handlers no longer read `parent.dag_callbacks` for this. Stated as an
+invariant: *each fan-in obligation is claimed by exactly one successor, and the first
+claimant wins.*
+
+### 9.4 Unrelated bugs found on the way
+
+Two parser bugs with no connection to router failure, fixed because the review's findings
+could not be verified without them:
+
+- **Nested routers were dropped from the spec.** `_router_spec` snapshots candidates with
+  `to_spec()`, and routers were wired in edge order, so `A --> R1; R1 --> B; B --> R2`
+  captured `B` while it was still bare and `R2` vanished — no parse error, no rhombus,
+  just a branch that stopped at the candidate. Routers are now wired innermost-first by
+  nesting depth, the same ordering problem `_topo_dispatchers` already solved for
+  fan-outs. This is why finding (4) — a nested router's degraded task escaping registry
+  validation — could not be reproduced at first: the nested router was not in the spec to
+  validate.
+- **`parse_mermaid_dag` returned roots in a hash-dependent order.** `all_ids` was a `set`,
+  so a two-root diagram handed them back in an order that changed with `PYTHONHASHSEED`,
+  and anything taking `roots[0]` got a different task between runs. It is now insertion
+  ordered, which means declaration order. This was already live in the test suite as a
+  latent flake.
+
+### 9.5 §7.1 answered: one pipeline, and `finalize_dag_run_task` stays out of it
+
+§7.1 framed the choice as "fold the membership write into `finalize_dag_run_task`, or
+establish membership first and then call it". Both options assume `finalize_dag_run_task`
+is the thing doing the recording, and it should not be: it exists to own the ordering
+between `record_dag_run_task_terminal` and `close_dag_run_task_and_sweep` *for a task that
+was already submitted and is therefore already in `PENDING`* — which the placeholder never
+was. §5.9's own closing note says as much.
+
+**Decided: `record_terminal_task` stages its whole write set onto one transaction and
+commits it.** Four writes — blob, DLQ entry, run membership, terminal counters — in one
+`MULTI/EXEC` (or one SQL transaction batch). The reasoning is atomicity rather than round
+trips, and it is the same reasoning §5.9 used to argue the membership write was
+load-bearing in the first place: the two failure modes between those writes are
+
+- blob without membership — invisible to `get_dag_run`, so invisible to
+  `can_resume_dag_run`, so not resumable. Exactly the state §5.9 set out to prevent, just
+  reached by a crash instead of by using the wrong primitive.
+- membership without the terminal counters — the run reports `running` with a stuck task
+  sitting in it. Not as bad (the task survives, so a resume still works), but wrong, and
+  it needs `reconcile_dag_run_task_retry`-style repair to fix after the fact.
+
+Sequential calls were four chances to stop half way through. Saga mode keeps the
+sequential path, blob first, because that is the order the Cleaner reconciles against.
+
+**One protocol split was needed.** `stage_register_dag_run_task` went onto
+`AtomicTaskStateProtocol` (all three backends). The counter write already had
+`stage_record_dag_run_task_terminal`, but on `AtomicDagRunProtocol`, which also carries
+`stage_close_dag_run_task` — the pending→closed move, whose SQL implementation takes a row
+lock as a mutex and reports `-1` for a task that was not pending. Reproducing *that* as a
+staged op is a change to the run-completion and sweep path, and had no business riding
+along here. So `AtomicDagRunProtocol` was split: the narrow
+`AtomicDagRunTerminalProtocol` (counter write only) is implemented by all three backends
+and is what `record_terminal_task` checks; the wide one keeps the move and is still
+Redis-only, and `finalize_dag_run_task` still checks it. SQL therefore gets the same single
+transaction here without its run-completion path changing at all.
+
+The `isinstance` check against the narrow protocol is kept rather than assumed, so a future
+adapter that is atomic-pipeline-eligible without it degrades to a follow-up call instead of
+failing.

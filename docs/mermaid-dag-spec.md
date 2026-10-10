@@ -71,7 +71,7 @@ Edges involving a **router node** (`R{"..."}`) mean something different — see 
 | `A --> R` | The router runs **once** over `A`'s results and submits the one candidate it picks. A router takes exactly one incoming edge. |
 | `A -->> R` | The router runs **once per item** in `A.results[items_key]`; each item is routed independently. |
 | `R --> B` | `B` is a **candidate** the router may select. A router needs at least one. |
-| `R -.-> err` | The router's own error callback — fires when the router raises or resolves to no candidate. |
+| `R -.-> err` | The router's **degraded** path — fires when the router raises or resolves to no/several candidates. Distinct from the parent's own `A -.-> err`, which fires when `A` itself fails; one diagram may declare both, and `A --> R; A -.-> E` runs `E` on a failure of `A`. Not allowed on a per-item (`-->>`) router. |
 
 ---
 
@@ -467,10 +467,12 @@ parent task stays `COMPLETED` (it did its own work correctly) with its own `erro
 unrelated callbacks still fire. Returning `None` is *not* a failure: it is a deliberate decline, and
 how you drop an item in per-item mode.
 
-Which of two shapes you get depends on whether the router declares a `-.->` edge. There is no separate
-policy to set:
+Which of two shapes you get depends on whether the router declares a `-.->` edge **off the rhombus**
+(`R -.-> D`). An error edge off the *parent* (`A -.-> E`) is a different thing entirely — it fires when
+`A` fails, in which case the routing never ran at all — and does not make a router fall back. There is
+no separate policy to set:
 
-| | no `-.->` (**halt**) | `-.->` declared (**fall back**) |
+| | no `R -.->` (**halt**) | `R -.->` declared (**fall back**) |
 | --- | --- | --- |
 | Placeholder status | `FAILED` | `COMPLETED`, with the error in `errors` |
 | Branch | not run | the `-.->` node runs instead |
@@ -496,8 +498,14 @@ Metrics: `router_failures` (tagged `router`, and `reason` — `unregistered` / `
 `halted = router_failures - router_fallbacks`. An unregistered router is the one transient reason — a
 rolling deploy where some workers lack it — and is recorded as `retryable` on the placeholder.
 
-In per-item mode a router failure on any item fails the whole fan-out; partial dispatch would be worse
-than none. Per-item routers do not produce placeholders.
+**Per-item mode** is all-or-nothing: the first item the router cannot route abandons the *whole*
+fan-out — no arm, no collector, no fan-in set — and leaves a `FAILED` placeholder exactly as the halt
+shape above does. Partial dispatch would be worse than none: the collector's fan-in set would be sized
+for arms that exist alongside arms that never will. Because nothing was submitted, a resume simply
+re-drives the entire `DynamicFanOutCallback` (which the placeholder carries) with freshly minted arm
+and collector ids; there is no half-built fan-out to reconcile against. There is no fall-back shape,
+which is why `R -.->` on a per-item router is a parse error — a degraded node would have to stand in
+for some items and not others.
 
 ### Constraints
 
@@ -507,10 +515,14 @@ than none. Per-item routers do not produce placeholders.
   parent its own router node.
 - A candidate's only incoming edge is its router's. Another path into it (`A --> B`, `A -->> B`,
   `X --o B`, `X -.-> B` where `B` is a candidate) is a parse error for the same reason.
-- Candidates must be tasks: router chaining (`R1 --> R2`) is not supported.
+- Candidates must be tasks: router chaining (`R1 --> R2`) is not supported. A candidate may itself
+  feed a router (`R1 --> B; B --> R2`) — that is a task between the two, not chaining, and nests to
+  any depth.
 - Candidates must be distinguishable — no two may share the same `(name, version, queue)`.
 - A router cannot be a dispatcher (`R -->>`), an arm terminal (`R --o`), a collector (`X --o R`), or the
   target of an error edge (`X -.-> R`).
+- A **per-item** router (reached by `-->>`) cannot declare a degraded edge (`R -.-> D`); the fan-out is
+  all-or-nothing. Put the `-.->` on the dispatcher to handle the dispatcher's own failure.
 - `:queue` on a router label is a parse error; routers do not run on a queue.
 - A router selects at most one candidate. Conditional broadcast is not expressible.
 
@@ -528,6 +540,7 @@ than none. Per-item routers do not produce placeholders.
 | A router with two incoming edges | **Parse error.** Exactly one parent; one router node per parent. |
 | A candidate with an incoming edge besides its router's | **Parse error.** It would be submitted twice. |
 | A node fed by both a router branch and an unconditional edge | **Parse error.** The fan-in set cannot be sized. |
+| A degraded edge on a per-item router (`A -->> R; R -.-> D`) | **Parse error.** The fan-out is all-or-nothing; see Failure handling. |
 
 ---
 

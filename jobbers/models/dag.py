@@ -65,6 +65,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, get_args, get_o
 from pydantic import BaseModel, Field, field_serializer, model_validator
 from ulid import ULID
 
+from jobbers.models.router import RouterFailureReason, RouterMode
+
 # ---------------------------------------------------------------------------
 # Serialisable specs (stored inside Task.dag_callbacks in Redis)
 # ---------------------------------------------------------------------------
@@ -128,10 +130,12 @@ class DAGTaskSpec(BaseModel):
                 )
             elif isinstance(cb, RouterCallback):
                 new_err = cb.error_callback._remap(id_map) if cb.error_callback else None
+                new_degraded = cb.degraded_callback._remap(id_map) if cb.degraded_callback else None
                 new_callbacks.append(
                     RouterCallback(
                         router=cb.router._remap(id_map),
                         error_callback=new_err,
+                        degraded_callback=new_degraded,
                     )
                 )
             else:
@@ -267,7 +271,50 @@ class RouterCallback(BaseModel):
 
     type: Literal["router"] = "router"
     router: RouterSpec
-    error_callback: DAGTaskSpec | None = None  # Submit when the router raises or selects nothing
+    # Submit when the *parent* task fails permanently -- the same meaning this field has on
+    # every other callback, from a `parent -.-> E` edge. The routing never ran in that case.
+    error_callback: DAGTaskSpec | None = None
+    # Submit when the *routing* fails (the router raises, or matches no/ambiguous candidate),
+    # from an `R -.-> D` edge off the rhombus itself. The parent completed fine; this is the
+    # degraded path that absorbs a router failure. Keeping it distinct from `error_callback`
+    # is what lets one diagram declare both: `A --> R; A -.-> E; R -.-> D`.
+    degraded_callback: DAGTaskSpec | None = None
+
+
+class RouterPlaceholderParams(BaseModel):
+    """
+    The stored ``parameters`` of a ``jobbers__rerun_router`` placeholder.
+
+    A model rather than a bare dict because these keys are a contract across two modules
+    and a storage round trip: ``TaskProcessor`` writes them when a routing fails, and the
+    ``jobbers__rerun_router`` system task reads them back, possibly in a later process on
+    a different deploy. As loose dict keys, renaming one was a ``KeyError`` at best and a
+    silently wrong resume at worst -- a missing ``mode`` reads as ``SIMPLE`` and would
+    re-run one selection where the whole fan-out needed re-driving.
+
+    Typing the nested specs also means the round trip is validated at the boundary
+    instead of being re-parsed by hand at the read site.
+
+    ``fanout_callback`` is set only in ``PER_ITEM`` mode, where re-running means rebuilding
+    the entire fan-out rather than repeating one selection.
+    """
+
+    router_spec: RouterSpec
+    parent_id: ULID
+    reason: RouterFailureReason
+    retryable: bool
+    mode: RouterMode = RouterMode.SIMPLE
+    fanout_callback: DynamicFanOutCallback | None = None
+
+    @field_serializer("parent_id", when_used="json")
+    def serialize_parent_id(self, value: ULID) -> str:
+        return str(value)
+
+    @model_validator(mode="after")
+    def _check_fanout_matches_mode(self) -> Self:
+        if (self.mode is RouterMode.PER_ITEM) != (self.fanout_callback is not None):
+            raise ValueError("fanout_callback is required for PER_ITEM mode and only for that mode")
+        return self
 
 
 # Pydantic discriminated union – serialises/deserialises by the ``type`` field.
@@ -279,6 +326,7 @@ DAGCallback = Annotated[
 # Allow self-referential DAGTaskSpec.dag_callbacks and the forward ref to RouterSpec.
 DynamicFanOutCallback.model_rebuild()
 DAGTaskSpec.model_rebuild()
+RouterPlaceholderParams.model_rebuild()
 
 
 def collect_fan_in_keys(spec: DAGTaskSpec) -> dict[str, set[ULID]]:

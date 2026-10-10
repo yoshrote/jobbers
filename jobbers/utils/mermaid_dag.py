@@ -564,6 +564,19 @@ def _validate_router_edges(
                 "exactly one is allowed. A router routes one task's results -- give each "
                 "parent its own router node."
             )
+        # A degraded path is only meaningful for a router that decides once. A per-item
+        # router ('-->>') decides per item and the fan-out is all-or-nothing: the first
+        # item it cannot route abandons the whole fan-out for a placeholder, so there is
+        # no coherent per-item degraded node -- it would have to run for some arms and
+        # not others, with no collector sized for the mix. Rejected rather than silently
+        # ignored, which is what folding it into the dispatcher's error edge amounted to.
+        incoming_arrow = next(arrow for src, dst, arrow in all_edges if dst == rid)
+        if incoming_arrow == "-->>" and rid in {e.src for e in error_edges}:
+            raise MermaidParseError(
+                f"Per-item router '{rid}' has a '-.->' degraded edge. A '-->>' fan-out is "
+                "all-or-nothing: a routing failure abandons the whole fan-out. Put the "
+                "'-.->' on the dispatcher instead to handle the dispatcher's own failure."
+            )
         # Likewise a candidate is submitted only by its router, under an id the router
         # pre-assigns. Any other path into it would submit that same id a second time.
         for cid in candidates:
@@ -681,7 +694,14 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
 
     # Auto-register nodes that appear only in edges (no explicit label definition).
     # Router ids are excluded: a bare identifier in an edge is a task node.
-    all_ids: set[str] = set(node_labels)
+    #
+    # Insertion-ordered (a dict used as an ordered set) rather than a plain set: the
+    # returned root list is built by iterating this, so a set made root order depend on
+    # string hashing -- which is randomised per process. Diagrams with two roots handed
+    # them back in an order that changed between runs, and anything taking `roots[0]`
+    # got a different task depending on PYTHONHASHSEED. Declaration order is the one
+    # order a diagram's author can predict.
+    all_ids: dict[str, None] = dict.fromkeys(node_labels)
     for edge in (
         list(success_edges)
         + list(error_edges)
@@ -691,7 +711,7 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
         for nid in (edge.src, edge.dst):
             if nid not in all_ids and nid not in router_ids:
                 node_labels[nid] = nid  # label defaults to the node identifier
-                all_ids.add(nid)
+                all_ids[nid] = None
 
     # Parse each label → ParsedLabel(name, version, queue, params).
     parsed: dict[str, ParsedLabel] = {}
@@ -973,14 +993,58 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
     # Simple-mode routers: a plain '-->' into a rhombus node. A router takes exactly one
     # incoming edge (_validate_router_edges), so a '-->' into one is unambiguously simple
     # mode -- a per-item router is reached by '-->>' and handled as an arm router above.
-    for edge in success_edges:
-        if edge.dst not in router_ids:
-            continue
-        error_nid = error_map.get(edge.dst)
+    #
+    # The two '-.->' edges in play here are different obligations and both are carried:
+    # the parent's own ('A -.-> E') fires when A fails permanently, in which case the
+    # routing never ran at all; the router's ('R -.-> D') fires when the routing itself
+    # fails after A completed. Folding them into one field made 'A -.-> E' unreachable
+    # and made E stand in for a failed *routing*, which is not what the edge says.
+    simple_router_edges = [e for e in success_edges if e.dst in router_ids]
+
+    def _branch_nodes(nid: str, seen: set[str]) -> None:
+        """Collect every node reachable from *nid*, descending through nested routers."""
+        if nid in seen:
+            return
+        seen.add(nid)
+        if nid in router_ids:
+            for cid in router_candidates[nid]:
+                _branch_nodes(cid, seen)
+            return
+        for e in success_edges:
+            if e.src == nid:
+                _branch_nodes(e.dst, seen)
+
+    def _candidate_subtree(rid: str) -> set[str]:
+        seen: set[str] = set()
+        for cid in router_candidates[rid]:
+            _branch_nodes(cid, seen)
+        return seen
+
+    # Routers must be wired innermost-first, for the same reason dispatchers are
+    # (_topo_dispatchers): `_router_spec` snapshots each candidate with `to_spec()`, so a
+    # router hanging off a candidate has to be attached to that candidate's DAGNode
+    # *before* the enclosing router's snapshot is taken. Wired in edge order instead, an
+    # outer router declared first captured its candidates while they were still bare, and
+    # the nested router vanished from the submitted spec -- no parse error, no rhombus in
+    # the rendered diagram, just a branch that stopped at the candidate.
+    #
+    # Nesting depth is how many other routers' candidate subtrees a router's parent sits
+    # in; `_candidate_subtree` descends through nested routers, so a doubly-nested router
+    # counts both ancestors and still sorts ahead of its parent. The sort is stable, so
+    # siblings keep declaration order.
+    subtrees = {e.dst: _candidate_subtree(e.dst) for e in simple_router_edges}
+    nesting_depth = {
+        e.dst: sum(1 for rid, nodes in subtrees.items() if rid != e.dst and e.src in nodes)
+        for e in simple_router_edges
+    }
+    for edge in sorted(simple_router_edges, key=lambda e: -nesting_depth[e.dst]):
+        parent_error_nid = error_map.get(edge.src)
+        degraded_nid = error_map.get(edge.dst)
         dag_nodes[edge.src].add_router_callback(
             RouterCallback(
                 router=_router_spec(edge.dst),
-                error_callback=dag_nodes[error_nid].to_spec() if error_nid else None,
+                error_callback=dag_nodes[parent_error_nid].to_spec() if parent_error_nid else None,
+                degraded_callback=dag_nodes[degraded_nid].to_spec() if degraded_nid else None,
             )
         )
 
@@ -1180,9 +1244,15 @@ def dag_spec_to_mermaid(
         for cb in s.dag_callbacks:
             if isinstance(cb, RouterCallback):
                 _emit_router(sid, cb.router, "-->")
+                # Two distinct edges: the parent's own error edge hangs off the parent,
+                # the degraded path off the rhombus. _add_edge dedupes, so a parent with
+                # several callbacks sharing one error_callback still emits one edge.
                 if cb.error_callback is not None:
-                    _add_edge(str(cb.router.id), str(cb.error_callback.id), "-.->")
+                    _add_edge(sid, str(cb.error_callback.id), "-.->")
                     _walk(cb.error_callback)
+                if cb.degraded_callback is not None:
+                    _add_edge(str(cb.router.id), str(cb.degraded_callback.id), "-.->")
+                    _walk(cb.degraded_callback)
                 for candidate in cb.router.candidates:
                     _walk(candidate)
                 continue

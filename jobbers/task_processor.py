@@ -16,13 +16,14 @@ from jobbers.models.dag import (
     FanInCallback,
     FromParent,
     RouterCallback,
+    RouterPlaceholderParams,
     RouterSpec,
     SimpleCallback,
     TaskResult,
     collect_fan_in_keys,
     validate_fan_in_cardinality,
 )
-from jobbers.models.router import RouteTo
+from jobbers.models.router import ROUTER_TARGET_NONE, RouterFailureReason, RouterMode, RouteTo
 from jobbers.models.task import Task
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
 from jobbers.models.task_status import TaskStatus
@@ -125,39 +126,39 @@ class RouterError(Exception):
     from a real logic bug.
     """
 
-    reason = "router_error"
+    reason: RouterFailureReason = RouterFailureReason.ROUTER_ERROR
     retryable = False
 
 
 class UnknownRouterError(RouterError):
     """The router is not in this worker's registry -- possibly a rolling deploy in progress."""
 
-    reason = "unregistered"
+    reason = RouterFailureReason.UNREGISTERED
     retryable = True
 
 
 class RouterRaisedError(RouterError):
     """The router function itself raised."""
 
-    reason = "raised"
+    reason = RouterFailureReason.RAISED
 
 
 class NoCandidateMatchedError(RouterError):
     """The router's selection matched none of its declared candidates."""
 
-    reason = "no_candidate"
+    reason = RouterFailureReason.NO_CANDIDATE
 
 
 class AmbiguousSelectionError(RouterError):
     """The router's selection matched more than one candidate."""
 
-    reason = "ambiguous"
+    reason = RouterFailureReason.AMBIGUOUS
 
 
 class InvalidRouterReturnError(RouterError):
     """The router returned something that is not a task name, a RouteTo, or None."""
 
-    reason = "invalid_return"
+    reason = RouterFailureReason.INVALID_RETURN
 
 
 meter = metrics.get_meter(__name__)
@@ -182,7 +183,7 @@ def select_candidate(
     router: RouterSpec,
     results: dict[Any, Any],
     parent: Task,
-    mode: str,
+    mode: RouterMode,
 ) -> DAGTaskSpec | None:
     """
     Run *router* over *results* and return the candidate spec it selects.
@@ -209,7 +210,7 @@ def select_candidate(
         raise RouterRaisedError(f"Router '{router.router}' raised: {exc}") from exc
 
     if choice is None:
-        router_decisions.add(1, {"router": router.router, "target": "<none>", "mode": mode})
+        router_decisions.add(1, {"router": router.router, "target": ROUTER_TARGET_NONE, "mode": mode})
         logger.debug("Router %s on task %s selected nothing.", router.router, parent.id)
         return None
 
@@ -281,10 +282,11 @@ async def submit_router_choice(
 
 def build_router_placeholder(
     parent: Task,
-    cb: RouterCallback,
+    router: RouterSpec,
     exc: "RouterError",
     *,
     fell_back: bool,
+    fanout_callback: "DynamicFanOutCallback | None" = None,
 ) -> Task:
     """
     Build the task that stands in for a router node whose selection failed.
@@ -300,20 +302,28 @@ def build_router_placeholder(
     ``terminal_statuses() - stuck_statuses() == {COMPLETED}`` -- every other terminal
     status would claim the run needs operator intervention when it does not.
 
+    *fanout_callback* is set for a per-item router (``-->>``), whose re-run has to rebuild
+    the whole fan-out and not just one selection, so the placeholder carries the callback
+    it has to re-drive. ``mode`` records which of the two a resume is looking at rather
+    than making ``rerun_router`` infer it from which keys are present.
+
     Runs on the parent's queue: a router has no queue of its own (``:queue`` on a router
     label is a parse error), and the parent's is where the work already was.
     """
+    params = RouterPlaceholderParams(
+        router_spec=router,
+        parent_id=parent.id,
+        reason=exc.reason,
+        retryable=exc.retryable,
+        mode=RouterMode.PER_ITEM if fanout_callback is not None else RouterMode.SIMPLE,
+        fanout_callback=fanout_callback,
+    )
     placeholder = Task(
-        id=cb.router.id,
+        id=router.id,
         name=RERUN_ROUTER_TASK,
         version=0,
         queue=parent.queue,
-        parameters={
-            "router_spec": cb.router.model_dump(mode="json"),
-            "parent_id": str(parent.id),
-            "reason": exc.reason,
-            "retryable": exc.retryable,
-        },
+        parameters=params.model_dump(mode="json"),
         parent_ids=[parent.id],
         dag_run_id=parent.dag_run_id,
         dag_run_name=parent.dag_run_name,
@@ -577,48 +587,46 @@ class TaskProcessor:
             # bookkeeping (finalize_dag_run_task) still runs normally afterwards.
             return
 
-        # Detect outer fan-in callbacks that should be delegated to a grandcollector
-        # instead of being decremented by this task, from either fan-out mechanism:
-        # a declarative DynamicFanOutCallback in the spec (mermaid `-->>`), or a
-        # programmatic DynamicFanOut returned by the task function. Only applies
-        # when propagate_fan_in is True (the default). Keyed by fan_in_key so
-        # skip_fan_in_keys below reflects whichever mechanism actually delegated it
-        # — the declarative path performs its own delegation inside
-        # _handle_declarative_fanout, so it must still be reflected here or
-        # generate_callbacks would redundantly try to decrement an already-delegated key.
-        outer_fan_in_cbs_by_key: dict[str, FanInCallback] = {}
+        # Each of this task's fan-in obligations can be handed to exactly one successor,
+        # and `delegated` is the record of which have gone. A fan-out collector, a router
+        # placeholder and a degraded node all want to take one over, and more than one of
+        # them can occur on a single task -- two routers, or a fan-out plus a failing
+        # router. Letting a second successor claim a key already claimed is silently
+        # broken rather than noisy: `delegate_fan_in` is a no-op once the parent's id is
+        # gone from the set, so the second successor ends up holding the FanInCallback
+        # without being a member, and the collector fires early on an incomplete
+        # `parent_ids`. So every handler below is told what is still *unclaimed* and
+        # reports back what it took.
+        fan_in_cbs = [c for c in task.dag_callbacks if isinstance(c, FanInCallback)]
+        delegated: set[str] = set()
+
+        def unclaimed() -> list[FanInCallback]:
+            return [c for c in fan_in_cbs if c.fan_in_key not in delegated]
 
         # Handle declarative DynamicFanOutCallbacks embedded in the task spec.
         # These are produced by the mermaid parser; task functions that return
         # DynamicFanOut directly use the dynamic_fanout path below instead.
         for cb in task.dag_callbacks:
             if isinstance(cb, DynamicFanOutCallback):
-                await self._handle_declarative_fanout(task, cb)
-                if cb.propagate_fan_in:
-                    for fc in task.dag_callbacks:
-                        if isinstance(fc, FanInCallback):
-                            outer_fan_in_cbs_by_key[fc.fan_in_key] = fc
+                claimable = unclaimed() if cb.propagate_fan_in else []
+                delegated |= await self._handle_declarative_fanout(task, cb, claimable)
 
         if dynamic_fanout is not None:
-            if dynamic_fanout.propagate_fan_in:
-                for fc in task.dag_callbacks:
-                    if isinstance(fc, FanInCallback):
-                        outer_fan_in_cbs_by_key[fc.fan_in_key] = fc
-            await self._handle_dynamic_fanout(task, dynamic_fanout, list(outer_fan_in_cbs_by_key.values()))
+            claimable = unclaimed() if dynamic_fanout.propagate_fan_in else []
+            await self._handle_dynamic_fanout(task, dynamic_fanout, claimable)
+            delegated |= {c.fan_in_key for c in claimable}
 
         # Router callbacks: run the router and submit whichever candidate it picks. A
         # router that fails hands its branch to a placeholder or a degraded node, which
         # takes over this task's fan-in obligation -- those keys come back here so
         # generate_callbacks below doesn't also try to discharge them.
-        delegated_by_routers: set[str] = set()
         for cb in task.dag_callbacks:
             if isinstance(cb, RouterCallback):
-                delegated_by_routers |= await self._handle_router(task, cb)
+                delegated |= await self._handle_router(task, cb, unclaimed())
 
         if task.has_callbacks():
-            skip_keys = frozenset(outer_fan_in_cbs_by_key) | delegated_by_routers
             callbacks = await task.generate_callbacks(
-                self.state_manager.task_state, skip_fan_in_keys=skip_keys
+                self.state_manager.task_state, skip_fan_in_keys=frozenset(delegated)
             )
             await self.state_manager.submit_tasks_batch(callbacks)
 
@@ -649,14 +657,19 @@ class TaskProcessor:
         router: RouterSpec,
         results: dict[Any, Any],
         parent: Task,
-        mode: str,
+        mode: RouterMode,
     ) -> DAGTaskSpec | None:
         """Thin instance wrapper over :func:`select_candidate` (kept for call-site brevity)."""
         return select_candidate(router, results, parent, mode)
 
-    async def _handle_router(self, parent: Task, cb: RouterCallback) -> set[str]:
+    async def _handle_router(
+        self, parent: Task, cb: RouterCallback, fan_in_cbs: list[FanInCallback]
+    ) -> set[str]:
         """
         Run a router declared in a ``RouterCallback`` and submit the task it picks.
+
+        *fan_in_cbs* are the parent's fan-in obligations still unclaimed by an earlier
+        successor; only a failure uses them, to hand one branch's worth over.
 
         Returns the set of the parent's ``fan_in_key``s that this router delegated to a
         successor, which the caller must not then decrement itself.
@@ -666,18 +679,20 @@ class TaskProcessor:
         business, and letting the exception through would silently drop them.
         """
         try:
-            chosen = select_candidate(cb.router, parent.results, parent, mode="simple")
+            chosen = select_candidate(cb.router, parent.results, parent, mode=RouterMode.SIMPLE)
         except RouterError as exc:
-            return await self._handle_router_failure(parent, cb, exc)
+            return await self._handle_router_failure(parent, cb, exc, fan_in_cbs)
         if chosen is None:
             return set()
         try:
             await submit_router_choice(self.state_manager, parent, cb.router, chosen)
         except RouterError as exc:
-            return await self._handle_router_failure(parent, cb, exc)
+            return await self._handle_router_failure(parent, cb, exc, fan_in_cbs)
         return set()
 
-    async def _handle_router_failure(self, parent: Task, cb: RouterCallback, exc: RouterError) -> set[str]:
+    async def _handle_router_failure(
+        self, parent: Task, cb: RouterCallback, exc: RouterError, fan_in_cbs: list[FanInCallback]
+    ) -> set[str]:
         """
         Turn a router failure into a placeholder task, and optionally a degraded path.
 
@@ -687,25 +702,28 @@ class TaskProcessor:
         router's own pre-assigned id it *is* the router node as far as the diagram and the
         DAG-run index are concerned.
 
-        Two shapes, chosen by whether the diagram declared a ``-.->`` edge:
+        Two shapes, chosen by whether the diagram declared an ``R -.->`` edge off the
+        rhombus (``degraded_callback`` -- *not* the parent's own ``error_callback``, which
+        belongs to a parent that failed and so never routed at all):
 
-        - no ``-.->`` (**halt**) -- the placeholder is ``FAILED``, inherits the parent's
+        - no ``R -.->`` (**halt**) -- the placeholder is ``FAILED``, inherits the parent's
           fan-in obligation, and the run becomes resumable via ``POST /dags/{id}/resume``.
-        - ``-.->`` present (**fall back**) -- the degraded node is submitted and inherits
+        - ``R -.->`` present (**fall back**) -- the degraded node is submitted and inherits
           the obligation instead; the placeholder is written ``COMPLETED`` as an inert
           record, and the run reports ``degraded``.
 
         Returns the parent fan_in_keys delegated away, for the caller's skip set.
         """
-        router_failures.add(1, {"router": cb.router.router, "reason": exc.reason})
+        router_failures.add(1, {"router": cb.router.router, "reason": exc.reason, "mode": RouterMode.SIMPLE})
         logger.warning("Router '%s' on task %s failed (%s): %s", cb.router.router, parent.id, exc.reason, exc)
-        fell_back = cb.error_callback is not None
-        placeholder = build_router_placeholder(parent, cb, exc, fell_back=fell_back)
+        fell_back = cb.degraded_callback is not None
+        placeholder = build_router_placeholder(parent, cb.router, exc, fell_back=fell_back)
 
         # The successor that takes over the branch inherits the parent's fan-in obligation:
         # whoever stands in for the routing must be what the collector waits on, or the
         # collector either fires early (nothing waits) or never (parent already discharged).
-        fan_in_cbs = [c for c in parent.dag_callbacks if isinstance(c, FanInCallback)]
+        # *fan_in_cbs* is what the caller has left unclaimed, so a second failing router on
+        # the same parent takes over nothing and the first successor stays the sole member.
 
         if not fell_back:
             placeholder.dag_callbacks = list(fan_in_cbs)
@@ -714,8 +732,8 @@ class TaskProcessor:
             return {c.fan_in_key for c in fan_in_cbs}
 
         router_fallbacks.add(1, {"router": cb.router.router})
-        assert cb.error_callback is not None  # noqa: S101 — fell_back is exactly this check
-        fallback = parent._build_callback_task(cb.error_callback, [parent.id])
+        assert cb.degraded_callback is not None  # noqa: S101 — fell_back is exactly this check
+        fallback = parent._build_callback_task(cb.degraded_callback, [parent.id])
         fallback.dag_callbacks = list(fallback.dag_callbacks) + list(fan_in_cbs)
         # Submit the degraded path *before* closing the placeholder: closing it can drive
         # the run's pending count to zero, and a zero there marks the run complete and
@@ -740,7 +758,9 @@ class TaskProcessor:
             )
         )
 
-    async def _handle_declarative_fanout(self, parent: Task, cb: DynamicFanOutCallback) -> None:
+    async def _handle_declarative_fanout(
+        self, parent: Task, cb: DynamicFanOutCallback, fan_in_cbs: list[FanInCallback]
+    ) -> set[str]:
         """
         Drive a declarative fan-out declared in a ``DynamicFanOutCallback``.
 
@@ -751,6 +771,17 @@ class TaskProcessor:
         tasks on different queues. Either way the entry's params are
         shallow-merged into the chosen template (entry values win), and
         ``cb.collector`` is used as-is for the fan-in collector.
+
+        *fan_in_cbs* are the parent's still-unclaimed fan-in obligations, which the
+        collector (or, if the routing fails, the placeholder) takes over. Returns the
+        ``fan_in_key``s actually taken, for the caller's skip set.
+
+        A per-item routing failure abandons the **whole** fan-out -- no arms, no
+        collector -- and leaves a placeholder in its stead. All-or-nothing rather than
+        per-item salvage is what makes the re-run clean: a partially submitted fan-out
+        would need the collector's set resized against arms that already exist, while
+        nothing submitted means a resume just re-drives the callback from scratch. See
+        ``_handle_per_item_router_failure``.
 
         Delegates to ``_handle_dynamic_fanout`` so that all fan-in wiring,
         pre-save, and arm submission are handled identically to the programmatic
@@ -771,7 +802,12 @@ class TaskProcessor:
         for item_params in items:
             merge_from = item_params if isinstance(item_params, dict) else {}
             if cb.arm_router is not None:
-                template = self._select_candidate(cb.arm_router, merge_from, parent, mode="per_item")
+                try:
+                    template = self._select_candidate(
+                        cb.arm_router, merge_from, parent, mode=RouterMode.PER_ITEM
+                    )
+                except RouterError as exc:
+                    return await self._handle_per_item_router_failure(parent, cb, exc, fan_in_cbs)
                 if template is None:
                     continue  # router declined this item; it contributes no arm
             else:
@@ -785,18 +821,58 @@ class TaskProcessor:
 
         collector_node = _spec_to_dag_node(cb.collector.fresh_copy()[0])
 
-        outer_fan_in_cbs: list[FanInCallback] = (
-            [fc for fc in parent.dag_callbacks if isinstance(fc, FanInCallback)]
-            if cb.propagate_fan_in
-            else []
-        )
         fanout = DynamicFanOut(
             arms=arm_nodes,
             collector=collector_node,
             fan_in_ttl=cb.fan_in_ttl,
             propagate_fan_in=cb.propagate_fan_in,
         )
-        await self._handle_dynamic_fanout(parent, fanout, outer_fan_in_cbs)
+        await self._handle_dynamic_fanout(parent, fanout, fan_in_cbs)
+        return {c.fan_in_key for c in fan_in_cbs}
+
+    async def _handle_per_item_router_failure(
+        self,
+        parent: Task,
+        cb: DynamicFanOutCallback,
+        exc: RouterError,
+        fan_in_cbs: list[FanInCallback],
+    ) -> set[str]:
+        """
+        Abandon a per-item fan-out whose router failed, leaving a placeholder behind.
+
+        Always halts; there is no degraded shape here. A ``-.->`` off a per-item rhombus
+        is rejected at parse time (``_validate_router_edges``) because a degraded node
+        would have to stand in for *some* items and not others, with no collector sizable
+        for the mix.
+
+        Reached before anything has been submitted -- no arm, no collector, no fan-in set
+        initialised -- so the only state this leaves is the placeholder itself. That is
+        what lets a resume re-drive the callback from the top with freshly minted ids
+        instead of reconciling against a half-built fan-out.
+
+        The placeholder carries ``cb`` so ``jobbers__rerun_router`` can rebuild the whole
+        fan-out, not just one selection, and inherits the parent's unclaimed fan-in
+        obligations exactly as the simple-mode halt placeholder does.
+        """
+        assert cb.arm_router is not None  # noqa: S101 -- only the arm_router path raises
+        router_failures.add(
+            1,
+            {"router": cb.arm_router.router, "reason": exc.reason, "mode": RouterMode.PER_ITEM},
+        )
+        logger.warning(
+            "Per-item router '%s' on task %s failed (%s): %s; abandoning the fan-out.",
+            cb.arm_router.router,
+            parent.id,
+            exc.reason,
+            exc,
+        )
+        placeholder = build_router_placeholder(
+            parent, cb.arm_router, exc, fell_back=False, fanout_callback=cb
+        )
+        placeholder.dag_callbacks = list(fan_in_cbs)
+        await self.state_manager.record_terminal_task(placeholder)
+        await self._delegate_fan_ins(parent, placeholder.id, fan_in_cbs)
+        return {c.fan_in_key for c in fan_in_cbs}
 
     async def _delegate_outer_fan_in(
         self,

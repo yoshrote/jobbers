@@ -1929,3 +1929,80 @@ async def test_create_cron_dag_with_unregistered_router_returns_400():
 
     assert response.status_code == 400
     assert "pick_branch" in response.json()["detail"]
+
+
+# A router nested inside a candidate's subtree: `branch_one` is a candidate of the
+# top-level router and has a router of its own. Validation reaches these specs through
+# _validate_spec_against_registry rather than the top-level DAGNode walker.
+NESTED_ROUTER_DIAGRAM = """
+flowchart TD
+    A["router_root"]
+    R{"pick_branch"}
+    B["branch_one"]
+    C["branch_two:heavy"]
+    R2{"pick_branch"}
+    D["branch_one"]
+    E["branch_two"]
+
+    A --> R
+    R --> B
+    R --> C
+    B --> R2
+    R2 --> D
+    R2 --> E
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_dag_registry")
+async def test_submit_dag_with_unregistered_nested_router_degraded_task_returns_400():
+    """
+    A nested router's `-.->` degraded task is registry-checked like any other node.
+
+    This used to `continue` past the shared error-callback check, so a nested router's
+    degraded node could be unregistered, pass validation with a 201, and only surface as a
+    DROPPED task at runtime -- while a top-level router's was checked correctly.
+    """
+    diagram = NESTED_ROUTER_DIAGRAM + '    R2 -.-> X["totally_unregistered_xyz"]\n'
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/submit-dag", json={"diagram": diagram})
+
+    assert response.status_code == 400, response.json()
+    assert "totally_unregistered_xyz" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_dag_registry")
+async def test_submit_dag_with_unregistered_nested_parent_error_task_returns_400():
+    """
+    The same for the error node of a node whose only successor is a router.
+
+    `B -.-> X` is B's own handler, not the nested router's degraded path, and was skipped
+    by the same `continue`.
+    """
+    diagram = NESTED_ROUTER_DIAGRAM + '    B -.-> X["totally_unregistered_xyz"]\n'
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/submit-dag", json={"diagram": diagram})
+
+    assert response.status_code == 400, response.json()
+    assert "totally_unregistered_xyz" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_dag_registry")
+async def test_submit_dag_with_registered_nested_router_degraded_task_succeeds(state_manager):
+    """The same shape passes once the degraded task is registered."""
+    from jobbers.registry import register_task
+
+    @register_task(name="nested_degraded", version=0)
+    async def _task(**kwargs):  # pragma: no cover - never executed
+        return {}
+
+    diagram = NESTED_ROUTER_DIAGRAM + '    R2 -.-> X["nested_degraded"]\n'
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/submit-dag", json={"diagram": diagram})
+
+    assert response.status_code == 200, response.json()

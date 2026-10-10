@@ -436,10 +436,15 @@ def _validate_spec_against_registry(spec: DAGTaskSpec) -> None:
         seen.add(str(current.id))
         _require_registered_task(current.name, current.version)
         for cb in current.dag_callbacks:
+            # No `continue` in any branch: the shared error_callback check below applies
+            # to every callback kind. A nested router that skipped it could carry an
+            # unregistered degraded task past /submit-dag with a 201 and have it DROPPED
+            # at runtime, while a top-level router's was checked.
             if isinstance(cb, RouterCallback):
                 _validate_router_against_registry(cb.router)
-                continue
-            if isinstance(cb, DynamicFanOutCallback):
+                if cb.degraded_callback is not None:
+                    worklist.append(cb.degraded_callback)
+            elif isinstance(cb, DynamicFanOutCallback):
                 if cb.arm_router is not None:
                     _validate_router_against_registry(cb.arm_router)
                 elif cb.arm_root is not None:
@@ -492,6 +497,8 @@ def _validate_dag_against_registry(roots: list[Any]) -> None:
             _validate_router_against_registry(router_cb.router)
             if router_cb.error_callback is not None:
                 _validate_spec_against_registry(router_cb.error_callback)
+            if router_cb.degraded_callback is not None:
+                _validate_spec_against_registry(router_cb.degraded_callback)
 
 
 async def _require_role(role_name: str, sm: StateManager) -> None:

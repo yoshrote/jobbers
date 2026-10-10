@@ -1763,3 +1763,119 @@ async def test_register_dag_run_task_closed_does_not_hold_the_run_open(task_adap
 
     remaining = await state.close_dag_run_task(ULID1, task.id)
     assert remaining == 0, "the closed placeholder must not count as pending"
+
+
+# ── staged DAG-run membership and terminal counters ───────────────────────────
+#
+# These back StateManager.record_terminal_task, which has to get a never-submitted
+# terminal task's blob, run membership and terminal outcome into one transaction.
+
+
+@pytest.mark.asyncio
+async def test_stage_register_dag_run_task_pending_matches_the_unstaged_call(task_adapter):
+    """Staged registration puts the task in the run exactly as register_dag_run_task does."""
+    state, submit = task_adapter
+    anchor = make_task(submitted_at=FROZEN_TIME)
+    anchor.dag_run_id = ULID1
+    await submit.submit_task(anchor)
+
+    placeholder = make_task(task_id=ULID2)
+    placeholder.dag_run_id = ULID1
+    pipe = state.pipeline(transaction=True)
+    # The blob is staged alongside because membership is only observable with it: Redis
+    # tracks the run in sets, SQL derives task_ids from the task rows themselves.
+    state.stage_save(pipe, placeholder)
+    state.stage_register_dag_run_task(pipe, ULID1, placeholder.id, closed=False)
+    await pipe.execute()
+
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert placeholder.id in detail.task_ids
+
+
+@pytest.mark.asyncio
+async def test_stage_register_dag_run_task_closed_lands_closed(task_adapter):
+    """closed=True registers membership already resolved, so it does not hold the run open."""
+    state, submit = task_adapter
+    anchor = make_task(submitted_at=FROZEN_TIME)
+    anchor.dag_run_id = ULID1
+    await submit.submit_task(anchor)
+
+    placeholder = make_task(task_id=ULID2)
+    placeholder.dag_run_id = ULID1
+    pipe = state.pipeline(transaction=True)
+    state.stage_save(pipe, placeholder)
+    state.stage_register_dag_run_task(pipe, ULID1, placeholder.id, closed=True)
+    await pipe.execute()
+
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert placeholder.id in detail.task_ids
+    # Already closed, so closing it again finds nothing pending to move.
+    assert await state.close_dag_run_task(ULID1, placeholder.id) == -1
+
+
+@pytest.mark.asyncio
+async def test_stage_register_dag_run_task_is_idempotent(task_adapter):
+    """Staging the same membership twice is one member, matching the unstaged SADD/upsert."""
+    state, submit = task_adapter
+    anchor = make_task(submitted_at=FROZEN_TIME)
+    anchor.dag_run_id = ULID1
+    await submit.submit_task(anchor)
+
+    placeholder = make_task(task_id=ULID2)
+    placeholder.dag_run_id = ULID1
+    for _ in range(2):
+        pipe = state.pipeline(transaction=True)
+        state.stage_save(pipe, placeholder)
+        state.stage_register_dag_run_task(pipe, ULID1, placeholder.id, closed=False)
+        await pipe.execute()
+
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.task_ids.count(placeholder.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_stage_record_dag_run_task_terminal_matches_the_unstaged_call(task_adapter):
+    """The staged counter write recomputes run status the same way the direct call does."""
+    state, submit = task_adapter
+    task = make_task(submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    await submit.submit_task(task)
+
+    pipe = state.pipeline(transaction=True)
+    await state.stage_record_dag_run_task_terminal(pipe, ULID1, "failed")
+    await pipe.execute()
+
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.status == DagRunStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_membership_and_terminal_counters_commit_together(task_adapter):
+    """
+    Both staged writes land from one transaction — the shape record_terminal_task needs.
+
+    Registered-but-no-outcome leaves a run reporting `running` with a stuck task in it;
+    outcome-but-no-membership leaves the task invisible to can_resume_dag_run.
+    """
+    state, submit = task_adapter
+    anchor = make_task(submitted_at=FROZEN_TIME)
+    anchor.dag_run_id = ULID1
+    await submit.submit_task(anchor)
+
+    placeholder = make_task(task_id=ULID2)
+    placeholder.dag_run_id = ULID1
+    pipe = state.pipeline(transaction=True)
+    state.stage_save(pipe, placeholder)
+    state.stage_register_dag_run_task(pipe, ULID1, placeholder.id, closed=False)
+    await state.stage_record_dag_run_task_terminal(pipe, ULID1, "failed")
+    await pipe.execute()
+
+    assert await state.get_task(placeholder.id) is not None
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert placeholder.id in detail.task_ids
+    assert detail.status == DagRunStatus.FAILED
