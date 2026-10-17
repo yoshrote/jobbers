@@ -72,6 +72,8 @@ tasks = Table(
     Column("cron_id", String(26), nullable=True),
     Column("dag_run_id", String(26), nullable=True),
     Column("dag_callbacks", Text, nullable=False, default="[]"),
+    # The fan-out arm instance the task belongs to (Task.scope_id); NULL at a run's top level.
+    Column("scope_id", String(26), nullable=True),
 )
 
 Index("idx_tasks_queue_submitted", tasks.c.queue, tasks.c.submitted_at)
@@ -135,6 +137,9 @@ dag_runs = Table(
     # Set once, idempotently, by StateManager.request_dag_cancellation. NULL means
     # cancellation was never requested for this run.
     Column("cancelled_at", DateTime(timezone=True), nullable=True),
+    # How the run tracks completion (jobbers.constants.DAG_RUN_TRACKING_VERSION), written
+    # when the run is created so a future tracking change can tell old runs from new.
+    Column("tracking_version", Integer, nullable=True),
 )
 
 Index("idx_dag_runs_submitted", dag_runs.c.submitted_at)
@@ -148,6 +153,67 @@ dag_run_pending = Table(
 )
 
 Index("idx_dag_run_pending_run", dag_run_pending.c.dag_run_id)
+
+# ---------------------------------------------------------------------------
+# Arm-instance scopes (TaskStateProtocol's scope operations)
+# ---------------------------------------------------------------------------
+
+# One row per fan-out that dispatched. fanout_id is the collector's id. The row doubles
+# as the lock anchor for the fan-out's open-instance countdown.
+dag_fanouts = Table(
+    "dag_fanouts",
+    metadata,
+    Column("fanout_id", String(26), primary_key=True),
+    Column("dag_run_id", String(26), nullable=False),
+    Column("open_instances", Integer, nullable=False),
+)
+
+Index("idx_dag_fanouts_run", dag_fanouts.c.dag_run_id)
+
+# One row per scope that has had a task registered in it. fanout_id/item_index are NULL
+# for a scope that is not an arm instance of a recorded fan-out. Locked FOR UPDATE by
+# every close, which serialises concurrent closers in one arm instance.
+dag_scopes = Table(
+    "dag_scopes",
+    metadata,
+    Column("scope_id", String(26), primary_key=True),
+    Column("dag_run_id", String(26), nullable=False),
+    Column("fanout_id", String(26), nullable=True),
+    Column("item_index", Integer, nullable=True),
+    Column("pending_count", Integer, nullable=False, server_default="0"),
+)
+
+Index("idx_dag_scopes_run", dag_scopes.c.dag_run_id)
+
+# A task's membership in its scope. `marked` = it registered a successor there, so it is
+# not a terminal. `fired_by` = the failed task whose failure fired it (error callbacks).
+dag_scope_members = Table(
+    "dag_scope_members",
+    metadata,
+    Column("scope_id", String(26), primary_key=True),
+    Column("task_id", String(26), primary_key=True),
+    Column("dag_run_id", String(26), nullable=False),
+    Column("pending", Boolean, nullable=False, server_default="0"),
+    Column("marked", Boolean, nullable=False, server_default="0"),
+    Column("fired_by", String(26), nullable=True),
+)
+
+Index("idx_dag_scope_members_run", dag_scope_members.c.dag_run_id)
+
+# The tasks that ended an arm instance: a fan-out collector's parents, read in
+# (item_index, task_id) order.
+dag_scope_terminals = Table(
+    "dag_scope_terminals",
+    metadata,
+    Column("scope_id", String(26), primary_key=True),
+    Column("task_id", String(26), primary_key=True),
+    Column("dag_run_id", String(26), nullable=False),
+    Column("fanout_id", String(26), nullable=False),
+    Column("item_index", Integer, nullable=False),
+    Column("fired_by", String(26), nullable=True),
+)
+
+Index("idx_dag_scope_terminals_fanout", dag_scope_terminals.c.fanout_id, dag_scope_terminals.c.item_index)
 
 # Lock anchor only -- holds no rate-limit data itself. SELECT ... FOR UPDATE needs an
 # existing row to lock, but rate_limit_entries may have zero rows for a queue (first

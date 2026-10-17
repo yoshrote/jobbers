@@ -306,6 +306,16 @@ def test_router_fanout_arms_may_be_multi_step_chains() -> None:
             id="fan-in-into-router",
         ),
         pytest.param(
+            'flowchart TD\n A["a"] -->> X["x"]\n X --> R{"route"}\n R --> B["b"]\n R --o C["c"]\n',
+            "cannot be an arm terminal",
+            id="fan-in-out-of-simple-router",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] -->> R{"route"}\n R --> B["b"]\n R --o C["c"]\n',
+            "cannot be an arm terminal",
+            id="fan-in-out-of-per-item-router",
+        ),
+        pytest.param(
             'flowchart TD\n A["t"] --> R{"route"}\n R --> R2{"route2"}\n R2 --> B["b"]\n',
             "chaining is not supported",
             id="router-chaining",
@@ -354,6 +364,29 @@ def test_router_fanout_arms_may_be_multi_step_chains() -> None:
             'flowchart TD\n A["a"] --> R1{"r1"}\n A2["a2"] --> R2{"r2"}\n R1 --> B["b"]\n R2 --> B\n',
             "besides router",
             id="candidate-shared-by-two-routers",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] --> R1{"r1"}\n A --> R2{"r2"}\n R1 --> B["b"]\n R2 --> C["c"]\n'
+            ' R1 -.-> D["d"]\n R2 -.-> D\n',
+            "give each router its own degraded node",
+            id="degraded-node-shared-by-two-routers",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] --> R1{"r1"}\n A2["a2"] --> R2{"r2"}\n R1 --> B["b"]\n R2 --> D["d"]\n'
+            " R1 -.-> D\n",
+            # Either rule may fire first depending on router order; both name the clash.
+            "besides router|give each router its own degraded node",
+            id="degraded-node-is-another-routers-candidate",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] --> R{"route"}\n R --> B["b"]\n R -.-> D["d"]\n X["x"] -.-> D\n',
+            "give each router its own degraded node",
+            id="degraded-node-shared-with-a-task-error-edge",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] --> R{"route"}\n R --> B["b"]\n R -.-> D["d"]\n X["x"] --> D\n',
+            "give each router its own degraded node",
+            id="degraded-node-with-an-unconditional-parent",
         ),
     ],
 )
@@ -592,3 +625,155 @@ def test_parent_error_edge_coexists_with_a_router_error_edge() -> None:
     assert again.error_callback.name == "notify_failed"
     assert again.degraded_callback is not None
     assert again.degraded_callback.name == "degraded_path"
+
+
+# ── routers combined with fan-outs ────────────────────────────────────────────
+# A fan-out callback snapshots its arm, collector and error node; a router callback
+# snapshots its candidates, parent error node and degraded node. Every one of those
+# positions can itself carry a router or a fan-out, which must be wired before the
+# snapshot is taken regardless of the order the diagram declares its edges in.
+
+
+def _only(callbacks: list, kind: type):
+    found = [c for c in callbacks if isinstance(c, kind)]
+    assert len(found) == 1, callbacks
+    return found[0]
+
+
+ROUTER_AFTER_COLLECTOR = """
+flowchart TD
+    A["fetch_records"]
+    X["process_record"]
+    C["aggregate"]
+    R{"route_by_total"}
+    D["publish"]
+
+    A -->> X
+    X --o C
+    C --> R
+    R --> D
+"""
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["declared-in-order", "declared-reversed"])
+def test_a_router_on_a_fanout_collector_survives(reverse: bool) -> None:
+    lines = ROUTER_AFTER_COLLECTOR.strip().splitlines()
+    diagram = "\n".join([lines[0], *(reversed(lines[1:]) if reverse else lines[1:])])
+    fanout = _fanout_cb(diagram)
+    assert fanout.collector.name == "aggregate"
+    router = _only(fanout.collector.dag_callbacks, RouterCallback)
+    assert router.router.router == "route_by_total"
+    assert [c.name for c in router.router.candidates] == ["publish"]
+
+
+def test_a_router_on_a_fanout_error_node_survives() -> None:
+    fanout = _fanout_cb("""
+    flowchart TD
+        A["fetch_records"] -->> X["process_record"]
+        X --o C["aggregate"]
+        A -.-> E["triage"]
+        E --> R{"route_by_cause"}
+        R --> P["page_oncall"]
+    """)
+    assert fanout.error_callback is not None
+    router = _only(fanout.error_callback.dag_callbacks, RouterCallback)
+    assert router.router.router == "route_by_cause"
+
+
+def test_a_fanout_and_a_router_inside_a_router_candidate_survive() -> None:
+    cb = _router_cb("""
+    flowchart TD
+        A["classify"] --> R{"route_by_size"}
+        R --> B["split_batch"]
+        R --> S["small_path"]
+        B -->> X["process_record"]
+        X --o C["aggregate"]
+        C --> R2{"route_by_total"}
+        R2 --> D["publish"]
+    """)
+    batch = next(c for c in cb.router.candidates if c.name == "split_batch")
+    fanout = _only(batch.dag_callbacks, DynamicFanOutCallback)
+    inner = _only(fanout.collector.dag_callbacks, RouterCallback)
+    assert inner.router.router == "route_by_total"
+
+
+def test_a_fanout_on_a_degraded_node_survives() -> None:
+    cb = _router_cb("""
+    flowchart TD
+        A["classify"] --> R{"route_by_size"}
+        R --> B["fast_path"]
+        R -.-> D["split_and_retry"]
+        D -->> X["process_record"]
+        X --o C["aggregate"]
+    """)
+    assert cb.degraded_callback is not None
+    fanout = _only(cb.degraded_callback.dag_callbacks, DynamicFanOutCallback)
+    assert fanout.collector.name == "aggregate"
+
+
+def test_a_router_in_a_nested_fanouts_collector_survives() -> None:
+    """Inner collector -> router, inside the outer fan-out's arm."""
+    fanout = _fanout_cb("""
+    flowchart TD
+        A["outer"] -->> B["inner"]
+        B -->> X["leaf"]
+        X --o IC["inner_collect"]
+        IC --o OC["outer_collect"]
+        OC --> R{"route_by_total"}
+        R --> D["publish"]
+    """)
+    inner = _only(fanout.arm_root.dag_callbacks, DynamicFanOutCallback)
+    assert inner.collector.name == "inner_collect"
+    router = _only(fanout.collector.dag_callbacks, RouterCallback)
+    assert router.router.router == "route_by_total"
+
+
+@pytest.mark.parametrize(
+    "diagram",
+    [
+        pytest.param(
+            'flowchart TD\n A["a"] -->> X["x"]\n X --> R{"route"}\n R --> Y["y"]\n Y --o C["c"]\n',
+            id="router-inside-an-arm",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] -->> X["x"]\n X --> M["m"]\n M --> R{"route"}\n R --> Y["y"]\n'
+            ' X --o C["c"]\n',
+            id="router-hanging-off-a-mid-arm-node",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] -->> R{"route"}\n R --> US["us"]\n US --> R2{"route2"}\n'
+            ' R2 --> V["v"]\n V --o C["c"]\n',
+            id="router-inside-a-per-item-arm",
+        ),
+    ],
+)
+def test_a_simple_router_inside_a_fanout_arm_is_part_of_the_arm(diagram: str) -> None:
+    """
+    A '-->' router inside an arm is accepted: its branches belong to the arm instance.
+
+    It used to be a parse error, because the collector waited on the arm's structural
+    terminals and a router is not a successor. Arm instances are now tracked as scopes,
+    so the routed branch keeps the arm open until it finishes.
+    """
+    roots = parse_mermaid_dag(diagram)
+    assert len(roots) == 1, "router branches are never roots"
+    assert '"router":' in roots[0].to_spec().model_dump_json()
+
+
+def test_a_router_inside_an_arm_round_trips_through_the_generator() -> None:
+    """The expanded arm walk renders the rhombus, its candidates and its degraded path."""
+    diagram = (
+        'flowchart TD\n D["dispatch"] -->> X["classify"]\n X --> R{"route_by_size"}\n'
+        ' R --> F["fast"]\n R --> S["slow"]\n F --o C["collect"]\n S --o C\n'
+        ' R -.-> G["degrade"]\n G --o C\n'
+    )
+    spec = parse_mermaid_dag(diagram)[0].to_spec()
+    rendered = dag_spec_to_mermaid(spec)
+    assert '{"route_by_size"}' in rendered
+
+    again = parse_mermaid_dag(rendered)[0].to_spec()
+    fanout = _only(again.dag_callbacks, DynamicFanOutCallback)
+    router = _only(fanout.arm_root.dag_callbacks, RouterCallback)
+    assert sorted(c.name for c in router.router.candidates) == ["fast", "slow"]
+    assert router.degraded_callback is not None
+    assert router.degraded_callback.name == "degrade"

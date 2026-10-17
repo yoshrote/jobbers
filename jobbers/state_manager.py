@@ -5,7 +5,7 @@ import datetime as dt
 import logging
 import os
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -16,7 +16,7 @@ from opentelemetry import metrics
 from ulid import ULID
 
 from jobbers import registry
-from jobbers.constants import RERUN_ROUTER_TASK
+from jobbers.constants import DAG_RUN_TRACKING_VERSION
 from jobbers.models.cron_dag import ConcurrencyPolicy
 from jobbers.models.dag import (
     DAGCancelResult,
@@ -24,7 +24,6 @@ from jobbers.models.dag import (
     DAGResumePrecheck,
     DAGResumeReason,
     DAGResumeResult,
-    DynamicFanOutCallback,
     FanInCallback,
     collect_fan_in_keys,
 )
@@ -37,7 +36,15 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
     from jobbers.models.cron_dag import CronDAGEntry
-    from jobbers.models.dag import DAGNode, DAGRunDetail, DagRunOutcome, DAGRunPagination, DAGRunSummary
+    from jobbers.models.dag import (
+        DAGNode,
+        DAGRunDetail,
+        DagRunOutcome,
+        DAGRunPagination,
+        DAGRunSummary,
+        FanoutInit,
+        ScopeCloseResult,
+    )
     from jobbers.models.queue_config import QueueConfig
     from jobbers.protocols import (
         AtomicCronDAGSchedulerProtocol,
@@ -69,36 +76,35 @@ config_refreshes = meter.create_counter("config_refreshes", unit="1")
 # restart.
 CONFIG_POLL_INTERVAL = float(os.environ.get("CONFIG_POLL_INTERVAL", "5.0"))
 
+# How many runs' tracking versions a process remembers having checked
+# (StateManager.require_scope_tracking). A miss costs one read, so this only bounds memory.
+_TRACKED_RUNS_LIMIT = 10_000
+
 
 def _dag_run_uses_fan_in(tasks: list[Task]) -> bool:
     """
-    Whether any task in a DAG run has fan-in tracking that should already exist.
+    Whether a DAG run has fan-in or scope tracking that should already exist.
 
-    Used by StateManager.can_resume_dag_run to decide whether a missing
-    DAG_RUN_FANIN tracking hash is actually a problem -- a run built entirely from
-    SimpleCallback chains never calls init_fan_in, so it never had one to expire.
-    EXISTS cannot tell "expired" from "never created", so the question has to be asked
-    of the callbacks instead.
+    Used by StateManager.can_resume_dag_run to decide whether missing tracking is
+    actually a problem. EXISTS cannot tell "expired" from "never created", so the
+    question is asked of the tasks instead, and only of evidence that tracking *was*
+    created:
 
-    A ``DynamicFanOutCallback`` whose per-item router was abandoned is excluded. That
-    fan-out initialised nothing before it gave up -- no arm, no collector, no fan-in set
-    -- so there is no tracking to have expired and the run is safely resumable; the
-    re-driven fan-out mints its own sets. The placeholder's *own* presence is the signal:
-    it carries the router node's id and is only ever written on a routing failure.
+    - a ``FanInCallback`` -- an explicit join, whose set ``submit_dag`` (or the dispatch
+      or routing that reached it) initialised;
+    - a ``scope_id`` -- a task inside a fan-out arm, which exists only once its fan-out
+      dispatched and recorded its scopes.
 
-    A dispatcher that is itself still stuck has likewise never dispatched, and the same
-    reasoning would apply; that case is left as-is here because it predates this one and
-    nothing has asked for it.
+    A ``DynamicFanOutCallback`` on its own is deliberately not evidence. A dispatcher that
+    is still stuck, or a per-item fan-out abandoned for a router placeholder, never
+    dispatched, so it recorded nothing and the run is safely resumable: the re-driven
+    fan-out creates its tracking then.
     """
-    abandoned_routers = {t.id for t in tasks if t.name == RERUN_ROUTER_TASK}
     for t in tasks:
-        for cb in t.dag_callbacks:
-            if isinstance(cb, FanInCallback):
-                return True
-            if isinstance(cb, DynamicFanOutCallback):
-                if cb.arm_router is not None and cb.arm_router.id in abandoned_routers:
-                    continue
-                return True
+        if t.scope_id is not None:
+            return True
+        if any(isinstance(cb, FanInCallback) for cb in t.dag_callbacks):
+            return True
     return False
 
 
@@ -163,6 +169,15 @@ class TaskRateLimitedError(TaskException):
     pass
 
 
+class UnsupportedDagRunTrackingError(TaskException):
+    """
+    A DAG run's tracking version is missing or not one this code knows how to track.
+
+    Raised before any arm-scope operation (``StateManager.require_scope_tracking``). A run
+    without a version predates versioned tracking; there is no legacy path for it.
+    """
+
+
 class StateManager:
     """Coordinator for managing task state across the job store."""
 
@@ -189,6 +204,10 @@ class StateManager:
         # the version these caches were populated against; _config_checked_at is a monotonic
         # clock reading of the last check, used to throttle the poll.
         self._config_version: ULID | None = None
+        # Runs whose tracking version has been checked. A run's version never changes once
+        # written, so one check per run per process is enough; bounded so a long-lived
+        # worker does not grow it without limit.
+        self._tracked_runs: OrderedDict[ULID, None] = OrderedDict()
         self._config_checked_at: float | None = None
         self.submission_limiter = SubmissionRateLimiter(self.get_queue_config)
         self.current_tasks_by_queue: dict[str, set[ULID]] = defaultdict(set)
@@ -960,6 +979,19 @@ class StateManager:
         if stuck_tasks:
             await self.task_state.reconcile_dag_run_task_retry(dag_run_id, count=len(stuck_tasks))
 
+        # A stuck task inside a fan-out arm never closed out of its scope, so it is still
+        # pending there and needs nothing re-registered. What a retry does change is that
+        # any error handler its failure fired stops being one of the arm's outputs: if the
+        # retry succeeds, the collector should see the resumed path's results, not a stale
+        # handler's. If it fails again, the handler fires again and is recorded again.
+        await asyncio.gather(
+            *(
+                self.reopen_scope_task(dag_run_id, t.scope_id, t.id)
+                for t in stuck_tasks
+                if t.scope_id is not None
+            )
+        )
+
         now = dt.datetime.now(dt.UTC)
         for task in stuck_tasks:
             task.errors.append(f"--- resumed by operator, dag_run_id={dag_run_id}, at {now.isoformat()} ---")
@@ -1056,6 +1088,113 @@ class StateManager:
             # written the blob.
             await asyncio.gather(*(self.task_state.save_task(t) for t in tasks))
             await asyncio.gather(*(self.task_submit.enqueue(t) for t in tasks))
+
+    # ── Arm-scope tracking ──────────────────────────────────────────────────
+    # Every arm-scope operation goes through the methods below, and each starts with
+    # require_scope_tracking. That is the one place a run's tracking version decides which
+    # tracking logic applies -- add a new version's handling there and in these methods.
+
+    async def require_scope_tracking(self, dag_run_id: ULID) -> None:
+        """
+        Check that *dag_run_id* tracks its fan-outs with the current scheme before touching it.
+
+        ``DAG_RUN_TRACKING_VERSION`` (arm-instance scopes) proceeds to the normal path. A
+        run with no version, or one this code does not know, raises
+        ``UnsupportedDagRunTrackingError``: guessing would mix two tracking schemes in one
+        run. When a second version exists, this is where runs are told apart -- dispatch
+        to that version's logic here rather than spreading version checks through callers.
+        """
+        if dag_run_id in self._tracked_runs:
+            self._tracked_runs.move_to_end(dag_run_id)
+            return
+        version = await self.task_state.get_dag_run_tracking_version(dag_run_id)
+        if version is None:
+            raise UnsupportedDagRunTrackingError(
+                f"DAG run {dag_run_id} has no tracking version; it predates versioned tracking "
+                "and cannot be tracked by this release."
+            )
+        if version != DAG_RUN_TRACKING_VERSION:
+            raise UnsupportedDagRunTrackingError(
+                f"DAG run {dag_run_id} uses tracking version {version}; this release supports "
+                f"version {DAG_RUN_TRACKING_VERSION}."
+            )
+        self._tracked_runs[dag_run_id] = None
+        if len(self._tracked_runs) > _TRACKED_RUNS_LIMIT:
+            self._tracked_runs.popitem(last=False)
+
+    async def init_fanout(
+        self, dag_run_id: ULID, fanout: FanoutInit, *, ttl: int = 86400, new_run: bool = False
+    ) -> None:
+        """
+        Record a dispatching fan-out (see ``TaskStateProtocol.init_fanout``).
+
+        *new_run* is for a fan-out that starts its own run (a dispatcher outside any run):
+        nothing exists to check yet, and the run is created with the current version when
+        its arms are submitted.
+        """
+        if not new_run:
+            await self.require_scope_tracking(dag_run_id)
+        await self.task_state.init_fanout(dag_run_id, fanout, ttl=ttl)
+
+    async def register_scope_tasks(
+        self,
+        dag_run_id: ULID,
+        scope_id: ULID,
+        task_ids: list[ULID],
+        *,
+        registrant: ULID | None,
+        fired_by: ULID | None = None,
+    ) -> None:
+        """Mark tasks pending in an arm scope (see ``TaskStateProtocol.register_scope_tasks``)."""
+        await self.require_scope_tracking(dag_run_id)
+        await self.task_state.register_scope_tasks(
+            dag_run_id, scope_id, task_ids, registrant=registrant, fired_by=fired_by
+        )
+
+    async def close_scope_task(
+        self, dag_run_id: ULID, scope_id: ULID, task_id: ULID, *, terminal_id: ULID | None
+    ) -> ScopeCloseResult:
+        """Close a task in its arm scope (see ``TaskStateProtocol.close_scope_task``)."""
+        await self.require_scope_tracking(dag_run_id)
+        return await self.task_state.close_scope_task(dag_run_id, scope_id, task_id, terminal_id=terminal_id)
+
+    async def get_fanout_terminals(self, dag_run_id: ULID, fanout_id: ULID) -> list[ULID]:
+        """Return a finished fan-out's collector parents (see ``TaskStateProtocol.get_fanout_terminals``)."""
+        await self.require_scope_tracking(dag_run_id)
+        return await self.task_state.get_fanout_terminals(dag_run_id, fanout_id)
+
+    async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
+        """Prepare a stuck arm task for a resume (see ``TaskStateProtocol.reopen_scope_task``)."""
+        await self.require_scope_tracking(dag_run_id)
+        await self.task_state.reopen_scope_task(dag_run_id, scope_id, task_id)
+
+    async def submit_in_scope(
+        self, tasks: list[Task], *, registrant: ULID | None, fired_by: ULID | None = None
+    ) -> None:
+        """
+        Submit tasks that may belong to a fan-out arm, registering them in their scope first.
+
+        Every task spawned inside an arm instance goes through here: chain successors,
+        a router's choice, a degraded node, error callbacks. Registering *before*
+        submitting is what makes a scope's pending count safe: a successor that ran and
+        closed before it was registered would leave a pending entry nothing ever removes.
+
+        *registrant* is the task that spawned them, recorded as having a successor so it
+        is not counted as one of the arm's terminals. *fired_by* is set for error
+        callbacks (see ``TaskStateProtocol.register_scope_tasks``). Tasks with no
+        ``scope_id`` -- the top level of a run -- are submitted as-is.
+        """
+        if not tasks:
+            return
+        by_scope: dict[tuple[ULID, ULID], list[ULID]] = {}
+        for t in tasks:
+            if t.scope_id is not None and t.dag_run_id is not None:
+                by_scope.setdefault((t.dag_run_id, t.scope_id), []).append(t.id)
+        for (dag_run_id, scope_id), ids in by_scope.items():
+            await self.register_scope_tasks(
+                dag_run_id, scope_id, ids, registrant=registrant, fired_by=fired_by
+            )
+        await self.submit_tasks_batch(tasks)
 
     async def requeue_task(self, task: Task) -> None:
         """
@@ -1381,8 +1520,8 @@ class StateManager:
         Leaving the counter open preserves the run's fan-in tracking and sibling task
         records (within their TTLs) instead of sweeping them away.
 
-        When the task-state adapter implements ``AtomicDagRunProtocol`` (Redis/
-        RedisJSON), the record + close steps for non-stuck tasks are folded into one
+        When the task-state adapter implements ``AtomicDagRunProtocol`` (every
+        task-state backend), the record + close steps for non-stuck tasks are folded into one
         pipelined round trip instead of two sequential ones.
         """
         assert task.dag_run_id is not None  # noqa: S101

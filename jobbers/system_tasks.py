@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from jobbers import db
 from jobbers.constants import RERUN_ROUTER_TASK
+from jobbers.context import get_current_task
 from jobbers.models.dag import RouterPlaceholderParams
 from jobbers.models.router import RouterMode
 from jobbers.models.task_config import DeadLetterPolicy
@@ -52,15 +53,16 @@ async def rerun_router(**params: Any) -> dict[str, Any]:
     ``mode`` picks which shape is being retried. ``per_item`` re-drives the entire
     ``DynamicFanOutCallback`` the placeholder carries, because that is the unit the
     failure abandoned — the first unroutable item threw away every arm, so there is no
-    partial fan-out to reconcile against and the callback can simply run again. Arm and
-    collector ids are freshly minted by that path, which is safe for exactly the same
-    reason.
+    partial fan-out to reconcile against and the callback can simply run again. Arm ids
+    are freshly minted by that path. The collector keeps its spec id, which is free for
+    exactly the same reason (the abandoned fan-out never created it), and must be kept so
+    that any join downstream of the collector still finds the id it was initialised
+    with.
 
-    Fan-in bookkeeping is deliberately absent in both modes. The placeholder carries the
-    parent's ``FanInCallback``s in its own ``dag_callbacks``, so the ordinary
-    ``post_process`` path discharges them when this task completes, exactly as it would
-    for any other task holding those callbacks — which is also why the re-driven fan-out
-    is handed no obligations of its own to claim.
+    Inside a fan-out arm this task is pending in the arm's scope (it was registered there
+    when the routing halted), so whatever it submits is registered as *its* successor and
+    keeps the arm open. If the router declines, its parent -- not this task -- is recorded
+    as the arm's terminal (``TaskProcessor._close_in_scope``).
     """
     stored = RouterPlaceholderParams.model_validate(params)
     spec = stored.router_spec
@@ -84,7 +86,9 @@ async def rerun_router(**params: Any) -> dict[str, Any]:
         logger.info("Router '%s' re-run on task %s declined to route.", spec.router, parent_id)
         return {"routed": None}
 
-    submitted = await submit_router_choice(state_manager, parent, spec, chosen)
+    submitted = await submit_router_choice(
+        state_manager, parent, spec, chosen, registrant=get_current_task().id
+    )
     logger.info(
         "Router '%s' re-run on task %s routed to %s (%s).",
         spec.router,
@@ -107,21 +111,26 @@ async def _rerun_per_item_router(
     rather than re-read from the parent's spec: the parent is COMPLETED and its callbacks
     were already consumed, and a resume should retry what actually failed.
 
-    No fan-in obligations are passed (``[]``): the placeholder holds the parent's
-    ``FanInCallback``s itself and discharges them on completion, so handing the new
-    collector the same keys would make two successors claim one obligation.
+    The fan-out dispatches in the parent's scope with this task as its registrant, so
+    its collector counts as this task's successor and, in a nested fan-out, holds the
+    enclosing arm open exactly as it would have the first time.
 
-    A second failure propagates — the task is re-recorded FAILED and the run stays
-    resumable, so a repeated resume after a repeated bad deploy behaves like the first.
+    A second routing failure propagates: this task fails (FAILED, stuck, still pending in
+    its scope) and the run stays resumable, so a repeated resume after a repeated bad
+    deploy behaves like the first. It must not write a fresh placeholder instead: the
+    placeholder's id is this task's id, so the worker would overwrite it as COMPLETED
+    when this task returned, and the arm would close with nothing in it.
     """
     cb = stored.fanout_callback
     assert cb is not None  # noqa: S101 -- guaranteed by RouterPlaceholderParams' validator
-    delegated = await TaskProcessor(state_manager)._handle_declarative_fanout(parent, cb, [])
+    await TaskProcessor(state_manager)._handle_declarative_fanout(
+        parent, cb, registrant=get_current_task().id, raise_router_errors=True
+    )
     router_name = stored.router_spec.router
     logger.info("Per-item router '%s' re-run on task %s re-drove its fan-out.", router_name, parent.id)
     # ``routed`` is a task id in simple mode; there is no single task here, so this
     # reports the mode instead and leaves ``routed`` for what the simple path means by it.
-    return {"routed": None, "mode": RouterMode.PER_ITEM.value, "fan_ins_delegated": sorted(delegated)}
+    return {"routed": None, "mode": RouterMode.PER_ITEM.value}
 
 
 def register_system_tasks() -> None:

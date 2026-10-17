@@ -208,6 +208,8 @@ Cancellation is best-effort for `signalled` tasks in the same way single-task ca
 
 ## 4. Resuming DAG runs
 
+A stuck task holds back everything that waits on it. A fan-in or a fan-out's collector does not run with that input missing; it waits. That waiting is what makes a run resumable: the work downstream of the failure has not happened yet, so resuming can still complete it. See [When an arm fails](dag-composition.md#when-an-arm-fails) for the reasoning.
+
 When one or more tasks in a run end up `FAILED`, `STALLED`, `CANCELLED`, or `DROPPED`, `POST /dags/{dag_run_id}/resume` resubmits each of those tasks from its stored parameters — same `dag_callbacks` and `parent_ids`, fresh attempt. Once a resumed task completes, the normal `post_process` → `generate_callbacks()` path continues the DAG exactly as it would have on a first attempt; no separate graph-replay logic is involved.
 
 > **This is why DAG tasks lean less on the DLQ than standalone tasks do.** [DLQ resubmit](interacting-with-tasks.md#4-resubmitting-from-the-dead-letter-queue) puts a single task back on its queue — for a DAG task, that skips reintegration with the run's fan-in tracking and DAG-run counters. Resume operates at the run level and keeps that bookkeeping intact, so for DAG tasks it's the primary recovery path even if `dead_letter_policy=SAVE` also saved a copy to the DLQ.

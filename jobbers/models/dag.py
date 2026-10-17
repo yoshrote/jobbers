@@ -128,6 +128,8 @@ class DAGTaskSpec(BaseModel):
                         error_callback=new_err,
                     )
                 )
+            elif isinstance(cb, ErrorCallback):
+                new_callbacks.append(ErrorCallback(error_callback=cb.error_callback._remap(id_map)))
             elif isinstance(cb, RouterCallback):
                 new_err = cb.error_callback._remap(id_map) if cb.error_callback else None
                 new_degraded = cb.degraded_callback._remap(id_map) if cb.degraded_callback else None
@@ -148,7 +150,6 @@ class DAGTaskSpec(BaseModel):
                         collector=cb.collector._remap(id_map),
                         items_key=cb.items_key,
                         fan_in_ttl=cb.fan_in_ttl,
-                        propagate_fan_in=cb.propagate_fan_in,
                         error_callback=new_err,
                     )
                 )
@@ -185,6 +186,22 @@ class FanInCallback(BaseModel):
     error_callback: DAGTaskSpec | None = None  # Submit when this predecessor fails permanently
 
 
+class ErrorCallback(BaseModel):
+    """
+    Submit ``error_callback`` when the parent task fails permanently; nothing on success.
+
+    Every other callback carries an optional ``error_callback`` alongside its success
+    path, so a node's ``-.->`` edge normally rides on one of them. A node with no
+    success path -- a leaf, an arm's last step, a collector with nothing after it -- has
+    nothing to carry one, and this callback is how its error handler is recorded.
+    ``generate_error_callbacks`` treats it like any other (deduplicating by spec id), and
+    ``generate_callbacks`` ignores it.
+    """
+
+    type: Literal["error"] = "error"
+    error_callback: DAGTaskSpec
+
+
 class DynamicFanOutCallback(BaseModel):
     """
     Declarative dynamic fan-out driven by the dispatcher task's result data.
@@ -197,12 +214,9 @@ class DynamicFanOutCallback(BaseModel):
     shallow-merged into the arm root's parameters (entry values take precedence
     over the template's static parameters).
 
-    ``collector`` is submitted once all arm terminals have completed (fan-in).
-
-    ``propagate_fan_in`` mirrors the same field on ``DynamicFanOut``: when
-    ``True`` (the default), if this dispatcher is itself an arm of an outer
-    fan-in, the outer fan-in responsibility is transferred to ``collector``
-    so the outer fan-in waits for the collector rather than the dispatcher.
+    ``collector`` is submitted once every arm instance has finished: each instance
+    is tracked as a scope (``Task.scope_id``) that closes when it has no pending
+    work left. The collector keeps its spec id; it is also the fan-out's id.
 
     This callback type is produced by the mermaid parser when it encounters a
     ``-->>`` fan-out edge.  Task functions that need runtime control over arm
@@ -217,7 +231,6 @@ class DynamicFanOutCallback(BaseModel):
     collector: DAGTaskSpec
     items_key: str = "items"
     fan_in_ttl: int = 86400
-    propagate_fan_in: bool = True
     error_callback: DAGTaskSpec | None = None
 
     @model_validator(mode="after")
@@ -319,7 +332,7 @@ class RouterPlaceholderParams(BaseModel):
 
 # Pydantic discriminated union – serialises/deserialises by the ``type`` field.
 DAGCallback = Annotated[
-    SimpleCallback | FanInCallback | DynamicFanOutCallback | RouterCallback,
+    SimpleCallback | FanInCallback | DynamicFanOutCallback | RouterCallback | ErrorCallback,
     Field(discriminator="type"),
 ]
 
@@ -343,6 +356,10 @@ def collect_fan_in_keys(spec: DAGTaskSpec) -> dict[str, set[ULID]]:
             return
         visited.add(s.id)
         for cb in s.dag_callbacks:
+            if isinstance(cb, ErrorCallback):
+                # No success path to walk; error subtrees are not pre-populated here, the
+                # same as an error_callback carried on any other callback.
+                continue
             if isinstance(cb, RouterCallback):
                 # Only one candidate is ever submitted, and which one is unknown
                 # until the router runs, so candidate subtrees' fan-in sets are
@@ -401,6 +418,8 @@ class DAGNode:
         self._fanout_callbacks: list[DynamicFanOutCallback] = []
         # RouterCallback entries declared via the mermaid parser (--> into a rhombus node).
         self._router_callbacks: list[RouterCallback] = []
+        # Error handler with no success path to ride on (see on_error / ErrorCallback).
+        self._error_node: DAGNode | None = None
 
     @property
     def id(self) -> ULID:
@@ -434,39 +453,6 @@ class DAGNode:
         for node in nodes:
             self._successors.append((node, None, on_error))
         return self
-
-    @classmethod
-    def find_terminals(cls, roots: list[DAGNode]) -> list[DAGNode]:
-        """
-        Return all leaf nodes (nodes with no successors) reachable from *roots*.
-
-        Used by the processor to determine which nodes should decrement the fan-in
-        set when dynamic fanout arms are multi-step chains rather than single tasks.
-
-        Deliberately looks only at `_successors`, not `_fanout_callbacks`: an arm
-        that is itself a nested dispatcher is still the correct initial terminal
-        here. Its provisional FanInCallback is dynamically delegated to its own
-        nested collector at runtime (see `_handle_declarative_fanout` /
-        `delegate_fan_in`) when that arm's `DynamicFanOutCallback.propagate_fan_in`
-        is True (the default). When it is False, this node completing — not its
-        nested tree completing — is exactly what should close the outer fan-in.
-        """
-        terminals: list[DAGNode] = []
-        visited: set[int] = set()
-
-        def _walk(node: DAGNode) -> None:
-            if id(node) in visited:
-                return
-            visited.add(id(node))
-            if not node._successors:
-                terminals.append(node)
-            else:
-                for successor, _, _ in node._successors:
-                    _walk(successor)
-
-        for root in roots:
-            _walk(root)
-        return terminals
 
     @classmethod
     def merge(
@@ -516,6 +502,18 @@ class DAGNode:
             dag_callbacks=self._callbacks_recursive(),
         )
 
+    def on_error(self, node: DAGNode) -> DAGNode:
+        """
+        Submit *node* when this node fails permanently, whatever successors it has.
+
+        ``then()`` / ``merge()`` take ``on_error`` too, attached to that successor; this is
+        for a node that has none -- a leaf -- or when the handler should not be tied to one.
+        A handler attached both ways runs once: error callbacks are deduplicated by id.
+        Returns *self*.
+        """
+        self._error_node = node
+        return self
+
     def add_fanout_callback(self, cb: DynamicFanOutCallback) -> None:
         """Attach a declarative ``DynamicFanOutCallback`` to this node (used by the mermaid parser)."""
         self._fanout_callbacks.append(cb)
@@ -547,6 +545,8 @@ class DAGNode:
                 )
         callbacks.extend(self._fanout_callbacks)
         callbacks.extend(self._router_callbacks)
+        if self._error_node is not None:
+            callbacks.append(ErrorCallback(error_callback=self._error_node.to_spec()))
         return callbacks
 
     def to_task(
@@ -713,27 +713,65 @@ class DynamicFanOut:
     Describes runtime fan-out: a dynamic set of arms and a collector.
 
     Each element of *arms* may be either a single ``DAGNode`` or the root of a
-    multi-step sub-chain built with ``.then()`` and ``.merge()``.  The processor
-    automatically discovers the terminal (leaf) nodes of each arm and wires the
-    fan-in to those terminals, so the collector fires only after every arm has
-    fully completed.
+    multi-step sub-chain built with ``.then()`` and ``.merge()``.  Each arm runs as
+    its own instance (a scope, ``Task.scope_id``), and the collector fires once every
+    instance has no pending work left -- however that work unfolds at runtime,
+    including routers and nested fan-outs inside the arm. The collector's parents are
+    the tasks that ended each instance, in arm order.
 
-    Do NOT call `DAGNode.merge` yourself — the processor does it.
+    Do NOT wire the collector to the arms yourself -- the processor does it.
     Embed this in a `TaskResult` to trigger fan-out processing.
-
-    ``propagate_fan_in`` controls behaviour when this task is itself an arm of an
-    outer dynamic fanout (i.e. it has a ``FanInCallback`` in its own
-    ``dag_callbacks``).  When ``True`` (the default), the processor transfers
-    those outer callbacks to the collector so the outer fan-in waits for the
-    collector to complete rather than firing as soon as this task dispatches.
-    Set to ``False`` only when you explicitly want the outer fan-in to fire the
-    moment this task returns, before its own nested fanout finishes.
     """
 
     arms: list[DAGNode]
     collector: DAGNode
     fan_in_ttl: int = 86400
-    propagate_fan_in: bool = True
+
+
+@dataclass(frozen=True)
+class FanoutInstance:
+    """One arm instance of a fan-out: its scope, its position among the items, and its root task."""
+
+    scope_id: ULID
+    item_index: int
+    root_task_id: ULID
+
+
+@dataclass(frozen=True)
+class FanoutInit:
+    """
+    Everything ``TaskStateProtocol.init_fanout`` records when a fan-out dispatches.
+
+    ``fanout_id`` is the collector's id: fixed at parse time and already unique per
+    outer arm instance, so the fan-out needs no identifier of its own.
+
+    ``parent_scope_id`` is the dispatcher's own scope (``None`` at the top level of the
+    run). The collector is registered as pending there, which is what keeps an
+    enclosing arm open until a nested fan-out finishes. ``registrant`` is the task the
+    collector counts as a successor of -- the dispatcher, or the ``jobbers__rerun_router``
+    task re-driving a per-item fan-out -- so it is not mistaken for a terminal.
+    """
+
+    fanout_id: ULID
+    parent_scope_id: ULID | None
+    registrant: ULID
+    instances: tuple[FanoutInstance, ...]
+
+
+@dataclass(frozen=True)
+class ScopeCloseResult:
+    """
+    Outcome of ``TaskStateProtocol.close_scope_task``.
+
+    ``remaining`` is the scope's pending count after the close, or ``-1`` if the task was
+    not pending in it (already closed, or never registered) -- the same idempotency
+    sentinel as ``close_dag_run_task``. ``completed_fanout`` is set exactly once per
+    fan-out: on the close that finished its last open instance. The caller then submits
+    that fan-out's collector.
+    """
+
+    remaining: int
+    completed_fanout: ULID | None = None
 
 
 @dataclass

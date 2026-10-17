@@ -309,12 +309,31 @@ async def notify_failure(**kwargs):
 
 Error callbacks only fire on **permanent** failure — tasks still in their retry window do not trigger them.
 
+An error callback does not resolve the failure: the failed task stays `FAILED`, the run
+reports it, and anything waiting on that task, such as a fan-in or a fan-out's collector,
+keeps waiting until the run is resumed. See [When an arm fails](#when-an-arm-fails) for
+why.
+
 For fan-in, a single `on_error` node fires when **any** predecessor fails:
 
 ```python
 err = DAGNode("handle_pipeline_error")
 DAGNode.merge(branch_a, branch_b, into=collector, on_error=err)
 ```
+
+For a node with no successor to attach it to -- the last step of a DAG or an arm -- use `on_error`:
+
+```python
+a.then(b)
+b.on_error(notify)  # b is a leaf: nothing for on_error= to ride on
+```
+
+`on_error` works on any node; a handler attached both ways runs once.
+
+An error path can branch and join again (`E --> E1; E --> E2; E1 --> K; E2 --> K`): its
+joins are set up each time the path runs, so they work again if the failure recurs after
+a resume. A join cannot mix an error path with other predecessors -- the error path only
+runs if its source fails, so the join could never tell how many parents to wait for.
 
 The error node itself is a plain `DAGNode` and can have its own `then()` chain for multi-step failure handling.
 
@@ -344,7 +363,7 @@ async def dispatch_records(**kwargs) -> dict:
     }
 ```
 
-The processor reads `results["items"]` and spawns one `process_record` instance per entry, merging the entry dict into the arm template's parameters.  The fan-in is wired automatically — `aggregate_results` is submitted once all arm instances complete.
+The processor reads `results["items"]` and spawns one `process_record` instance per entry, merging the entry dict into the arm template's parameters.  `aggregate_results` is submitted once every arm instance has finished — including anything an arm spawns at runtime, such as a routed branch or a nested fan-out.
 
 #### Result data conventions
 
@@ -373,6 +392,42 @@ flowchart TD
 ```
 
 Each arm instance runs `B → E`.  The `--o` edge on `E` marks it as the terminal.
+
+#### When an arm fails
+
+If any task in an arm fails permanently (`FAILED`, `STALLED`, `CANCELLED` or `DROPPED`,
+after its retries), the collector **does not run**. It keeps waiting for that arm, the
+run reports `failed` or `partial_failure`, and the run stays
+[resumable](interacting-with-dags.md#4-resuming-dag-runs). Fix the cause, resume the run,
+and the failed task runs again. When it completes, the arm finishes as normal and the
+collector runs once, with every arm's results.
+
+This is deliberate:
+
+- **A collector only ever sees complete input.** An aggregate over 99 of 100 records is
+  usually wrong in a way nothing downstream can detect. Waiting turns a silent gap into
+  a visible failed run.
+- **Releasing the collector early would make resuming pointless.** If the collector ran
+  without the failed arm, re-running that arm later would have nowhere to deliver its
+  result. The collector would already have finished, and its successors with it.
+  Holding the collector is what lets a resume finish the job the run started.
+
+An error edge does not change this. `X -.-> E` inside an arm runs `E` when `X` fails, for
+alerting or cleanup, but the arm is still failed and the collector still waits. An error
+callback *handles* a failure; it does not *end* it. There is no way to skip a failed arm
+and run the collector anyway. If the run should not continue, cancel it.
+
+When the resumed task succeeds, the error handler stops being part of that arm's output:
+the collector receives the results of the arm's real last step, not the handler's. If the
+task fails again, the handler runs again.
+
+#### What the collector receives
+
+The collector's parents are the tasks that **ended** each arm: the last task on each path
+through it. For a plain chain that is the chain's last step. Inside an arm with a router,
+it is the last step of the branch the router picked, or the router's parent if the router
+declined. Parents come in item order (the order of the dispatcher's `items` list), so
+`FromParent(..., many=True)` values line up with the items that produced them.
 
 #### Programmatic API (advanced)
 
@@ -469,7 +524,7 @@ A `DAGNode` graph describes a **single run**. You cannot make one cron run depen
 
 ### Nested Dynamic Fan-Out
 
-When using the mermaid syntax (`-->>` / `--o`), nesting is supported — an arm task can itself be a dispatcher with its own `-->>` / `--o` pair (see the mermaid spec for the nested example).  When using the programmatic `DynamicFanOut` API directly, nesting requires the inner `DynamicFanOut` to be returned from the arm task function, which the processor handles via `propagate_fan_in`.
+When using the mermaid syntax (`-->>` / `--o`), nesting is supported — an arm task can itself be a dispatcher with its own `-->>` / `--o` pair (see the mermaid spec for the nested example).  When using the programmatic `DynamicFanOut` API directly, an arm task function returns its own `DynamicFanOut`.  Either way the outer collector waits for the inner fan-out: each arm instance is finished only when nothing in it is still running or waiting to run, and the inner fan-out's collector counts as part of the outer arm.
 
 Deep/wide nesting can put thousands of tasks in a single DAG run. See [dag-run-completion-tracking.md](dag-run-completion-tracking.md) for how DAG-run completion tracking stays O(1) per task completion at that scale, including a real ordering hazard that was found and fixed along the way.
 

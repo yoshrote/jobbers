@@ -4,6 +4,12 @@ Status: **implemented** (steps 1-11 of §8). Step 12 (`clean_terminal_tasks` DAG
 awareness) is deliberately not done -- it is a pre-existing bug independent of this feature
 and §7.3 has not been decided.
 
+**Fan-in hand-off superseded by [arm-instance-scopes.md](arm-instance-scopes.md).** Everything
+below about the placeholder or degraded node *inheriting the parent's fan-in obligation*
+(`delegate_fan_in`, "exactly one claimant") is gone. A router never touches its parent's
+joins; inside a fan-out arm the placeholder is pending in the arm's scope instead, which is
+what holds the arm open until a resume.
+
 Kept as the reasoning record. Two things the implementation settled differently from the
 text below:
 

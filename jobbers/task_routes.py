@@ -20,6 +20,7 @@ from jobbers.models.dag import (
     DAGRunPagination,
     DAGTaskSpec,
     DynamicFanOutCallback,
+    ErrorCallback,
     FanInCardinalityError,
     RouterCallback,
     RouterSpec,
@@ -450,7 +451,7 @@ def _validate_spec_against_registry(spec: DAGTaskSpec) -> None:
                 elif cb.arm_root is not None:
                     worklist.append(cb.arm_root)
                 worklist.append(cb.collector)
-            else:
+            elif not isinstance(cb, ErrorCallback):
                 worklist.append(cb.task)
             if cb.error_callback is not None:
                 worklist.append(cb.error_callback)

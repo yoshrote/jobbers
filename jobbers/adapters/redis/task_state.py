@@ -13,6 +13,7 @@ from ulid import ULID
 
 from jobbers.adapters._shared import SharedTaskAdapterMixin
 from jobbers.adapters.redis._helpers import _pack
+from jobbers.constants import DAG_RUN_TRACKING_VERSION
 from jobbers.models.dag import DAGRunDetail, DagRunStatus, DAGRunSummary
 from jobbers.models.task import PaginationOrder, Task, TaskPagination
 from jobbers.utils.serialization import deserialize
@@ -199,6 +200,7 @@ class RedisTaskState(SharedTaskAdapterMixin):
         p.hsetnx(meta_key, "completed", 0)
         p.hsetnx(meta_key, "failed", 0)
         p.hsetnx(meta_key, "degraded", 0)
+        p.hsetnx(meta_key, "tracking_version", DAG_RUN_TRACKING_VERSION)
 
     async def get_dag_runs(self, pagination: DAGRunPagination) -> tuple[list[DAGRunSummary], int]:
         """Return a paginated list of DAG runs ordered by submission time (oldest first)."""
@@ -283,6 +285,11 @@ class RedisTaskState(SharedTaskAdapterMixin):
             task_ids=task_ids,
         )
 
+    async def get_dag_run_tracking_version(self, dag_run_id: ULID) -> int | None:
+        """Return the run's ``tracking_version`` meta field, or None if absent."""
+        raw = await self.data_store.hget(self.DAG_RUN_META(dag_run_id=dag_run_id), "tracking_version")
+        return int(raw) if raw is not None else None
+
     async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
         """Idempotently record that cancellation was requested for this run (HSETNX)."""
         now = dt.datetime.now(dt.UTC).timestamp()
@@ -320,6 +327,7 @@ class RedisTaskState(SharedTaskAdapterMixin):
             pipe.delete(self.DAG_RUN_CLOSED(dag_run_id=dag_run_id))
             pipe.delete(self.DAG_RUN_FANIN(dag_run_id=dag_run_id))
             pipe.delete(self.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id))
+            pipe.delete(*self._scope_keys(dag_run_id))
             pipe.delete(self.DAG_RUN_META(dag_run_id=dag_run_id))
         await pipe.execute()
 

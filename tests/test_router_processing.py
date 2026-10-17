@@ -15,6 +15,7 @@ from ulid import ULID
 
 from jobbers import db
 from jobbers.constants import RERUN_ROUTER_TASK
+from jobbers.context import _current_task
 from jobbers.models.dag import (
     DAGNode,
     DynamicFanOutCallback,
@@ -26,7 +27,7 @@ from jobbers.models.router import RouterMode, RouteTo
 from jobbers.models.task import Task, TaskStatus
 from jobbers.registry import register_router, register_task, reset_registry
 from jobbers.system_tasks import rerun_router
-from jobbers.task_processor import RouterError, TaskProcessor
+from jobbers.task_processor import RouterError, TaskProcessor, _spec_to_dag_node
 from jobbers.utils.mermaid_dag import MermaidParseError, parse_mermaid_dag
 
 SIMPLE_ROUTER = """
@@ -108,6 +109,21 @@ def _root_task(diagram: str, *, dag_run_id: ULID | None = None, results: dict | 
     return task
 
 
+async def _submitted_root(
+    sm, diagram: str, *, dag_run_id: ULID | None = None, results: dict | None = None
+) -> Task:
+    """
+    Like ``_root_task``, but submitted first, the way every root is in production.
+
+    Submitting is what registers the run, with its tracking version. Anything that
+    dispatches a fan-out needs that: arm-scope operations check the run's version first.
+    """
+    task = _root_task(diagram, dag_run_id=dag_run_id, results=results)
+    await sm.submit_tasks_batch([task])
+    task.status = TaskStatus.COMPLETED
+    return task
+
+
 async def _run_tasks_by_name(sm, dag_run_id: ULID) -> dict[str, list[Task]]:
     """Group every task registered to *dag_run_id* by task name."""
     detail = await sm.task_state.get_dag_run(dag_run_id)
@@ -120,20 +136,38 @@ async def _run_tasks_by_name(sm, dag_run_id: ULID) -> dict[str, list[Task]]:
     return grouped
 
 
-async def _collector_of(sm, arm: Task) -> Task:
+async def _collector_of(sm, dispatcher: Task) -> Task:
     """
-    Fetch the collector an *arm* fans into.
+    Fetch the collector of *dispatcher*'s fan-out.
 
-    Declarative fan-out clones its collector template (``fresh_copy``), so the
-    submitted collector's ULID is not ``cb.collector.id``; the arm's own
-    FanInCallback is what names the real one. It is pre-saved rather than
-    submitted, so it is also absent from the run's task index until it fires.
+    The collector keeps its spec id (it is also the fan-out's id), and is pre-saved at
+    dispatch rather than submitted, so it is absent from the run's task index until
+    every arm instance has finished.
     """
-    fan_ins = [cb for cb in arm.dag_callbacks if isinstance(cb, FanInCallback)]
-    assert len(fan_ins) == 1, arm.dag_callbacks
-    collector = await sm.task_state.get_task(fan_ins[0].task.id)
+    (cb,) = [c for c in dispatcher.dag_callbacks if isinstance(c, DynamicFanOutCallback)]
+    collector = await sm.task_state.get_task(cb.collector.id)
     assert collector is not None
     return collector
+
+
+async def _complete(processor: TaskProcessor, task: Task, results: dict | None = None) -> None:
+    """Complete *task* the way the worker does: post-process, then close it out of its run."""
+    task.status = TaskStatus.COMPLETED
+    task.results = results or {}
+    await processor.post_process(task)
+    await processor.state_manager.finalize_dag_run_task(task)
+
+
+@pytest.fixture(autouse=True)
+def _running_as_rerun_task():
+    """
+    ``rerun_router`` reads its own task id (``get_current_task``) to register what it submits.
+
+    These tests call it directly rather than through a worker, so give it a task to be.
+    """
+    token = _current_task.set(Task(id=ULID(), name=RERUN_ROUTER_TASK))
+    yield
+    _current_task.reset(token)
 
 
 # ── simple-mode selection ─────────────────────────────────────────────────────
@@ -255,7 +289,7 @@ async def test_router_failures_produce_a_placeholder(state_manager_real_ta, rout
 
     task = _root_task(SIMPLE_ROUTER, results={"bytes": 10})
     cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-    await TaskProcessor(state_manager_real_ta)._handle_router(task, cb, [])
+    await TaskProcessor(state_manager_real_ta)._handle_router(task, cb)
 
     placeholder = await state_manager_real_ta.task_state.get_task(cb.router.id)
     assert placeholder is not None, "the router node's id must now hold a placeholder task"
@@ -275,7 +309,7 @@ async def test_unregistered_router_placeholder_is_marked_retryable(state_manager
     _register_tasks("measure_payload", "fast_path", "slow_path")
     task = _root_task(SIMPLE_ROUTER, results={"bytes": 10})
     cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-    await TaskProcessor(state_manager_real_ta)._handle_router(task, cb, [])
+    await TaskProcessor(state_manager_real_ta)._handle_router(task, cb)
 
     placeholder = await state_manager_real_ta.task_state.get_task(cb.router.id)
     assert placeholder is not None
@@ -294,7 +328,7 @@ async def test_ambiguous_bare_name_selection_names_the_queues(state_manager_real
 
     task = _root_task(TIERED_ROUTER, results={})
     cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-    await TaskProcessor(state_manager_real_ta)._handle_router(task, cb, [])
+    await TaskProcessor(state_manager_real_ta)._handle_router(task, cb)
 
     placeholder = await state_manager_real_ta.task_state.get_task(cb.router.id)
     assert placeholder is not None
@@ -405,7 +439,8 @@ async def test_per_item_routing_spreads_arms_across_queues(state_manager_real_ta
         return RouteTo("process_record", queue=item["region"])
 
     dag_run_id = ULID()
-    task = _root_task(
+    task = await _submitted_root(
+        state_manager_real_ta,
         PER_ITEM,
         dag_run_id=dag_run_id,
         results={"items": [{"region": "us", "n": 1}, {"region": "eu", "n": 2}, {"region": "us", "n": 3}]},
@@ -419,20 +454,20 @@ async def test_per_item_routing_spreads_arms_across_queues(state_manager_real_ta
     assert sorted(a.queue for a in arms) == ["eu", "us", "us"]
     assert sorted(a.parameters["n"] for a in arms) == [1, 2, 3]
 
-    collector = await _collector_of(state_manager_real_ta, arms[0])
+    collector = await _collector_of(state_manager_real_ta, task)
     assert collector.name == "aggregate"
-    assert sorted(str(i) for i in collector.parent_ids) == sorted(str(a.id) for a in arms)
 
-    # Completing every arm closes the fan-in exactly once.
+    # Completing every arm submits the collector exactly once, on the last arm.
     submitted_collectors = 0
     for arm in arms:
-        arm.status = TaskStatus.COMPLETED
         before = await state_manager_real_ta.task_state.get_task(collector.id)
-        await processor.post_process(arm)
+        await _complete(processor, arm)
         after = await state_manager_real_ta.task_state.get_task(collector.id)
         if before.status != TaskStatus.SUBMITTED and after.status == TaskStatus.SUBMITTED:
             submitted_collectors += 1
     assert submitted_collectors == 1
+    collector = await state_manager_real_ta.task_state.get_task(collector.id)
+    assert sorted(str(i) for i in collector.parent_ids) == sorted(str(a.id) for a in arms)
 
 
 @pytest.mark.asyncio
@@ -444,20 +479,27 @@ async def test_per_item_router_declining_an_item_drops_that_arm(state_manager_re
         return None if item["region"] == "skip" else RouteTo("process_record", queue=item["region"])
 
     dag_run_id = ULID()
-    task = _root_task(
+    task = await _submitted_root(
+        state_manager_real_ta,
         PER_ITEM,
         dag_run_id=dag_run_id,
         results={"items": [{"region": "us"}, {"region": "skip"}, {"region": "eu"}]},
     )
-    await TaskProcessor(state_manager_real_ta).post_process(task)
+    processor = TaskProcessor(state_manager_real_ta)
+    await processor.post_process(task)
 
     grouped = await _run_tasks_by_name(state_manager_real_ta, dag_run_id)
     arms = grouped["process_record"]
     assert len(arms) == 2
     assert sorted(a.queue for a in arms) == ["eu", "us"]
 
-    # The declined item contributes no arm, so the fan-in is sized to 2.
-    collector = await _collector_of(state_manager_real_ta, arms[0])
+    # The declined item contributes no arm instance, so two arms finish the fan-out.
+    for arm in arms:
+        await _complete(processor, arm)
+    collector = await state_manager_real_ta.task_state.get_task(
+        (await _collector_of(state_manager_real_ta, task)).id
+    )
+    assert collector.status == TaskStatus.SUBMITTED
     assert len(collector.parent_ids) == 2
 
 
@@ -471,7 +513,9 @@ async def test_per_item_router_gets_the_item_not_the_whole_result(state_manager_
         seen.append(item)
         return RouteTo("process_record", queue=item["region"])
 
-    task = _root_task(PER_ITEM, results={"items": [{"region": "us"}, {"region": "eu"}]})
+    task = await _submitted_root(
+        state_manager_real_ta, PER_ITEM, results={"items": [{"region": "us"}, {"region": "eu"}]}
+    )
     await TaskProcessor(state_manager_real_ta).post_process(task)
 
     assert seen == [{"region": "us"}, {"region": "eu"}]
@@ -534,67 +578,39 @@ def _boom_router(name: str = "route_by_size") -> None:
         raise RuntimeError("boom")
 
 
-async def _size_fan_in(sm, task: Task, cb: FanInCallback) -> None:
-    """Populate the fan-in set the way the submission of both predecessors would have."""
-    await sm.init_fan_in(task.dag_run_id, cb.fan_in_key, {task.id, ULID()})
-
-
 @pytest.mark.asyncio
-async def test_halt_placeholder_takes_over_the_parents_fan_in(state_manager_real_ta):
+@pytest.mark.parametrize("outcome", ["routes", "declines", "halts", "falls_back"])
+async def test_a_routers_outcome_never_changes_what_its_parents_join_waits_on(state_manager_real_ta, outcome):
     """
-    The placeholder inherits the fan-in obligation, so the collector waits on it.
+    `A --> R; A --> Z; X --> Z`: Z waits on A and X, whatever R does.
 
-    Real-backend test: this is about actual fan-in set membership. A stub would only show
-    that delegate_fan_in was called, not that the collector is now blocked on the right id
-    and that the parent did not discharge the obligation on its way past.
+    A discharges its own join obligation when it completes, like any task. The router's
+    choice, placeholder or degraded node is separate work in A's scope and takes nothing
+    over. Before scopes, a failing router moved A's obligation onto the placeholder or the
+    degraded node, so what Z waited on depended on whether the router failed (code review
+    finding 6).
     """
-    _register_tasks("measure_payload", "fast_path", "slow_path", "sibling", "collect")
-    _boom_router()
+    _register_tasks("measure_payload", "fast_path", "slow_path", "degraded_path", "sibling", "collect")
+    if outcome in ("halts", "falls_back"):
+        _boom_router()
+    else:
 
-    task = _root_task(FAN_IN_AROUND_ROUTER, results={})
+        @register_router(name="route_by_size", version=0)
+        def route_by_size(results, **_kwargs):
+            return "fast_path" if outcome == "routes" else None
+
+    task = _root_task(FALLBACK_WITH_FAN_IN if outcome == "falls_back" else FAN_IN_AROUND_ROUTER, results={})
     fan_in_cb = next(c for c in task.dag_callbacks if isinstance(c, FanInCallback))
-    router_cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-    await _size_fan_in(state_manager_real_ta, task, fan_in_cb)
+    sibling = ULID()
+    await state_manager_real_ta.init_fan_in(task.dag_run_id, fan_in_cb.fan_in_key, {task.id, sibling})
 
     await TaskProcessor(state_manager_real_ta).post_process(task)
 
-    members = await state_manager_real_ta.task_state.get_fan_in_members(task.dag_run_id, fan_in_cb.fan_in_key)
-    assert router_cb.router.id in members, "the collector must now wait on the placeholder"
-    assert task.id not in members, "the parent handed its obligation over"
-    assert await state_manager_real_ta.task_state.get_task(fan_in_cb.task.id) is None, (
-        "the collector must not have fired early"
+    ta = state_manager_real_ta.task_state
+    assert await ta.fan_in_complete(task.dag_run_id, fan_in_cb.fan_in_key, task.id) == -1, (
+        "A already closed it"
     )
-
-
-@pytest.mark.asyncio
-async def test_completing_the_placeholder_discharges_the_inherited_fan_in(state_manager_real_ta):
-    """
-    The placeholder carries the FanInCallbacks, so ordinary post_process closes them.
-
-    This is why the rerun_router handler needs no fan-in bookkeeping of its own.
-    """
-    _register_tasks("measure_payload", "fast_path", "slow_path", "sibling", "collect")
-    _boom_router()
-
-    task = _root_task(FAN_IN_AROUND_ROUTER, results={})
-    fan_in_cb = next(c for c in task.dag_callbacks if isinstance(c, FanInCallback))
-    router_cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-    # Only the parent is pending, so discharging its obligation should fire the collector.
-    await state_manager_real_ta.init_fan_in(task.dag_run_id, fan_in_cb.fan_in_key, {task.id})
-    await TaskProcessor(state_manager_real_ta).post_process(task)
-
-    placeholder = await state_manager_real_ta.task_state.get_task(router_cb.router.id)
-    assert placeholder is not None
-    assert [c.fan_in_key for c in placeholder.dag_callbacks if isinstance(c, FanInCallback)] == [
-        fan_in_cb.fan_in_key
-    ]
-
-    placeholder.set_status(TaskStatus.COMPLETED)
-    await TaskProcessor(state_manager_real_ta).post_process(placeholder)
-
-    collector = await state_manager_real_ta.task_state.get_task(fan_in_cb.task.id)
-    assert collector is not None, "the collector fires once the placeholder resolves"
-    assert collector.name == "collect"
+    assert await ta.fan_in_complete(task.dag_run_id, fan_in_cb.fan_in_key, sibling) == 0
 
 
 @pytest.mark.asyncio
@@ -624,25 +640,6 @@ async def test_fallback_submits_the_degraded_path_and_completes_the_placeholder(
 
 
 @pytest.mark.asyncio
-async def test_fallback_node_takes_over_the_fan_in_not_the_placeholder(state_manager_real_ta):
-    """Under FALLBACK the degraded node is the successor, so it inherits the obligation."""
-    _register_tasks("measure_payload", "fast_path", "slow_path", "degraded_path", "sibling", "collect")
-    _boom_router()
-
-    task = _root_task(FALLBACK_WITH_FAN_IN, results={})
-    fan_in_cb = next(c for c in task.dag_callbacks if isinstance(c, FanInCallback))
-    cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-    assert cb.degraded_callback is not None
-    await _size_fan_in(state_manager_real_ta, task, fan_in_cb)
-
-    await TaskProcessor(state_manager_real_ta).post_process(task)
-
-    members = await state_manager_real_ta.task_state.get_fan_in_members(task.dag_run_id, fan_in_cb.fan_in_key)
-    assert cb.degraded_callback.id in members, "the degraded node is the successor"
-    assert cb.router.id not in members, "the inert placeholder is not waited on"
-
-
-@pytest.mark.asyncio
 async def test_resuming_the_placeholder_routes_with_the_fixed_router(state_manager_real_ta, monkeypatch):
     """
     The point of the placeholder: deploy a fix, resume, and the routing happens.
@@ -661,7 +658,7 @@ async def test_resuming_the_placeholder_routes_with_the_fixed_router(state_manag
     task = _root_task(SIMPLE_ROUTER, results={"bytes": 10})
     await state_manager_real_ta.task_state.save_task(task)
     cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-    await TaskProcessor(state_manager_real_ta)._handle_router(task, cb, [])
+    await TaskProcessor(state_manager_real_ta)._handle_router(task, cb)
     placeholder = await state_manager_real_ta.task_state.get_task(cb.router.id)
     assert placeholder is not None
     assert placeholder.status == TaskStatus.FAILED
@@ -721,7 +718,7 @@ async def test_rerun_router_declining_submits_nothing(state_manager_real_ta, mon
     task = _root_task(SIMPLE_ROUTER, results={"bytes": 10})
     await state_manager_real_ta.task_state.save_task(task)
     cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-    await TaskProcessor(state_manager_real_ta)._handle_router(task, cb, [])
+    await TaskProcessor(state_manager_real_ta)._handle_router(task, cb)
     placeholder = await state_manager_real_ta.task_state.get_task(cb.router.id)
     assert placeholder is not None
 
@@ -751,7 +748,7 @@ async def test_rerun_router_fails_clearly_when_the_parent_has_aged_out(state_man
 
     task = _root_task(SIMPLE_ROUTER, results={"bytes": 10})
     cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-    await TaskProcessor(state_manager_real_ta)._handle_router(task, cb, [])
+    await TaskProcessor(state_manager_real_ta)._handle_router(task, cb)
     placeholder = await state_manager_real_ta.task_state.get_task(cb.router.id)
     assert placeholder is not None
 
@@ -762,25 +759,6 @@ async def test_rerun_router_fails_clearly_when_the_parent_has_aged_out(state_man
 
 
 # ── per-item router failure (all-or-nothing + placeholder) ────────────────────
-
-PER_ITEM_WITH_FAN_IN = """
-flowchart TD
-    A["fetch_records"]
-    R{"route_by_region"}
-    US["process_record:us"]
-    EU["process_record:eu"]
-    C["aggregate"]
-    X["sibling"]
-    Z["collect"]
-
-    A -->> R
-    R --> US
-    R --> EU
-    US --o C
-    EU --o C
-    A --> Z
-    X --> Z
-"""
 
 
 def _boom_region_router() -> None:
@@ -859,40 +837,12 @@ async def test_per_item_router_failure_leaves_a_resumable_placeholder(state_mana
 
 
 @pytest.mark.asyncio
-async def test_per_item_placeholder_takes_over_the_parents_fan_in(state_manager_real_ta):
-    """
-    With propagate_fan_in the placeholder inherits the obligation the collector would have.
-
-    Real-backend test: this is about fan-in set membership after a delegate_fan_in, which
-    only the real Lua script enforces.
-    """
-    _register_tasks("fetch_records", "process_record", "aggregate", "sibling", "collect")
-    _boom_region_router()
-
-    task = _root_task(PER_ITEM_WITH_FAN_IN, results={"items": [{"region": "bad"}]})
-    fan_in_cb = next(c for c in task.dag_callbacks if isinstance(c, FanInCallback))
-    cb = next(c for c in task.dag_callbacks if isinstance(c, DynamicFanOutCallback))
-    assert cb.arm_router is not None
-    await _size_fan_in(state_manager_real_ta, task, fan_in_cb)
-
-    await TaskProcessor(state_manager_real_ta).post_process(task)
-
-    members = await state_manager_real_ta.task_state.get_fan_in_members(task.dag_run_id, fan_in_cb.fan_in_key)
-    assert cb.arm_router.id in members, "the collector must now wait on the placeholder"
-    assert task.id not in members, "the parent handed its obligation over"
-    assert await state_manager_real_ta.task_state.get_task(fan_in_cb.task.id) is None, (
-        "the outer collector must not have fired early"
-    )
-
-
-@pytest.mark.asyncio
 async def test_resuming_a_per_item_placeholder_redrives_the_whole_fanout(state_manager_real_ta, monkeypatch):
     """
     A resume re-drives the entire fan-out, which is sound precisely because nothing ran.
 
-    Arm and collector ids are freshly minted on the re-run; no id from the abandoned
-    attempt is reused, and none can collide, because the abandoned attempt submitted
-    nothing.
+    Arm ids are freshly minted on the re-run; the collector keeps its spec id, which the
+    abandoned attempt never used, because it submitted nothing.
     """
     _register_tasks("fetch_records", "process_record", "aggregate")
     _boom_region_router()
@@ -932,8 +882,14 @@ async def test_resuming_a_per_item_placeholder_redrives_the_whole_fanout(state_m
     arms = grouped["process_record"]
     assert len(arms) == 2, "both items must be routed on the re-run"
     assert sorted(a.parameters["n"] for a in arms) == [1, 2]
-    collector = await _collector_of(state_manager_real_ta, arms[0])
+    processor = TaskProcessor(state_manager_real_ta)
+    for arm in arms:
+        await _complete(processor, arm)
+    collector = await state_manager_real_ta.task_state.get_task(
+        (await _collector_of(state_manager_real_ta, task)).id
+    )
     assert collector.name == "aggregate"
+    assert collector.status == TaskStatus.SUBMITTED
     assert sorted(str(i) for i in collector.parent_ids) == sorted(str(a.id) for a in arms)
 
 
@@ -1110,7 +1066,7 @@ def test_per_item_router_may_not_declare_a_degraded_edge() -> None:
         parse_mermaid_dag(diagram)
 
 
-# ── one claimant per fan-in obligation ────────────────────────────────────────
+# ── two routers on one parent ─────────────────────────────────────────────────
 
 TWO_ROUTERS_ONE_FAN_IN = """
 flowchart TD
@@ -1136,14 +1092,14 @@ flowchart TD
 
 
 @pytest.mark.asyncio
-async def test_two_failing_routers_leave_exactly_one_fan_in_claimant(state_manager_real_ta):
+async def test_two_failing_routers_each_leave_a_placeholder_and_the_join_is_discharged_once(
+    state_manager_real_ta,
+):
     """
-    Both routers fail, but only the first placeholder may take over the obligation.
+    Two routers on one parent both fail: two placeholders, and the parent's join is A's alone.
 
-    Real-backend test: delegate_fan_in's Lua script is a no-op once the parent's id is
-    gone, so a second delegation silently does nothing while the second placeholder still
-    carries the FanInCallback -- it would then decrement a set it is not a member of and
-    fire the collector on an incomplete parent_ids. Only real fan-in semantics show that.
+    There is no obligation to hand over, so there is nothing for two successors to fight
+    over -- the case that used to need "exactly one claimant" bookkeeping.
     """
     _register_tasks("measure_payload", "fast_path", "slow_path", "fulfil_order", "sibling", "collect")
     _boom_router("route_by_size")
@@ -1153,76 +1109,80 @@ async def test_two_failing_routers_leave_exactly_one_fan_in_claimant(state_manag
     fan_in_cb = next(c for c in task.dag_callbacks if isinstance(c, FanInCallback))
     router_cbs = [c for c in task.dag_callbacks if isinstance(c, RouterCallback)]
     assert len(router_cbs) == 2
-    await _size_fan_in(state_manager_real_ta, task, fan_in_cb)
+    sibling = ULID()
+    await state_manager_real_ta.init_fan_in(task.dag_run_id, fan_in_cb.fan_in_key, {task.id, sibling})
 
     await TaskProcessor(state_manager_real_ta).post_process(task)
 
-    members = await state_manager_real_ta.task_state.get_fan_in_members(task.dag_run_id, fan_in_cb.fan_in_key)
-    placeholder_ids = [c.router.id for c in router_cbs]
-    claimants = [pid for pid in placeholder_ids if pid in members]
-    assert len(claimants) == 1, f"exactly one placeholder may be a member, got {claimants}"
-    assert task.id not in members, "the parent handed the obligation over"
+    for cb in router_cbs:
+        placeholder = await state_manager_real_ta.task_state.get_task(cb.router.id)
+        assert placeholder is not None
+        assert placeholder.status == TaskStatus.FAILED
+        assert not [c for c in placeholder.dag_callbacks if isinstance(c, FanInCallback)]
+    ta = state_manager_real_ta.task_state
+    assert await ta.fan_in_complete(task.dag_run_id, fan_in_cb.fan_in_key, sibling) == 0
 
-    # And the placeholder that did not claim it must not be holding the callback either.
-    unclaimed_id = next(pid for pid in placeholder_ids if pid not in members)
-    loser = await state_manager_real_ta.task_state.get_task(unclaimed_id)
-    assert loser is not None, "both failures still get a task record"
-    assert not [c for c in loser.dag_callbacks if isinstance(c, FanInCallback)], (
-        "a non-claimant must not carry the fan-in callback; it would decrement a set it never joined"
-    )
-    # The collector must still be waiting.
-    assert await state_manager_real_ta.task_state.get_task(fan_in_cb.task.id) is None
+
+# ── a router after a fan-out's collector ──────────────────────────────────────
+
+ROUTER_AFTER_COLLECTOR = """
+flowchart TD
+    A["fetch_records"]
+    X["process_record"]
+    C["aggregate"]
+    R{"route_by_total"}
+    D["publish"]
+
+    A -->> X
+    X --o C
+    C --> R
+    R --> D
+"""
+
+
+def test_rebuilding_a_collector_keeps_its_router() -> None:
+    """
+    `_spec_to_dag_node` rebuilds a fan-out's arm and collector from their specs.
+
+    It reattached fan-out callbacks but not router callbacks, so a router on a
+    collector parsed correctly and was then dropped when the fan-out ran.
+    """
+    root = parse_mermaid_dag(ROUTER_AFTER_COLLECTOR)[0].to_spec()
+    fanout = next(c for c in root.dag_callbacks if isinstance(c, DynamicFanOutCallback))
+    rebuilt = _spec_to_dag_node(fanout.collector).to_spec()
+    routers = [c for c in rebuilt.dag_callbacks if isinstance(c, RouterCallback)]
+    assert [r.router.router for r in routers] == ["route_by_total"]
 
 
 @pytest.mark.asyncio
-async def test_fanout_then_failing_router_do_not_both_claim_the_fan_in(state_manager_real_ta):
-    """
-    A propagating fan-out claims the obligation first; a later failing router gets none.
+async def test_a_router_after_a_collector_routes_once_the_collector_completes(state_manager_real_ta):
+    _register_tasks("fetch_records", "process_record", "aggregate", "publish")
 
-    Real-backend test: same Lua no-op as above, reached by the other route -- fan-out
-    collector delegation followed by a router placeholder on the same parent.
-    """
-    _register_tasks(
-        "fetch_records", "process_record", "aggregate", "fast_path", "slow_path", "sibling", "collect"
+    @register_router(name="route_by_total", version=0)
+    def route_by_total(results):
+        return "publish"
+
+    dag_run_id = ULID()
+    task = await _submitted_root(
+        state_manager_real_ta,
+        ROUTER_AFTER_COLLECTOR,
+        dag_run_id=dag_run_id,
+        results={"items": [{"n": 1}, {"n": 2}]},
     )
+    processor = TaskProcessor(state_manager_real_ta)
+    await processor.post_process(task)
 
-    @register_router(name="route_by_region", version=0)
-    def route_by_region(item, **_kwargs):
-        return RouteTo("process_record", queue=item["region"])
+    arms = (await _run_tasks_by_name(state_manager_real_ta, dag_run_id))["process_record"]
+    collector = await _collector_of(state_manager_real_ta, task)
+    assert any(isinstance(c, RouterCallback) for c in collector.dag_callbacks)
 
-    _boom_router("route_by_size")
+    for arm in arms:
+        await _complete(processor, arm)
+    collector = await state_manager_real_ta.task_state.get_task(collector.id)
+    assert collector.status == TaskStatus.SUBMITTED
 
-    diagram = """
-    flowchart TD
-        A["fetch_records"]
-        R{"route_by_region"}
-        US["process_record:us"]
-        C["aggregate"]
-        R2{"route_by_size"}
-        B["fast_path"]
-        S["slow_path"]
-        X["sibling"]
-        Z["collect"]
-
-        A -->> R
-        R --> US
-        US --o C
-        A --> R2
-        R2 --> B
-        R2 --> S
-        A --> Z
-        X --> Z
-    """
-    task = _root_task(diagram, results={"items": [{"region": "us", "n": 1}]})
-    fan_in_cb = next(c for c in task.dag_callbacks if isinstance(c, FanInCallback))
-    router_cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-    await _size_fan_in(state_manager_real_ta, task, fan_in_cb)
-
-    await TaskProcessor(state_manager_real_ta).post_process(task)
-
-    members = await state_manager_real_ta.task_state.get_fan_in_members(task.dag_run_id, fan_in_cb.fan_in_key)
-    assert router_cb.router.id not in members, "the fan-out collector already claimed this obligation"
-    assert task.id not in members
-    placeholder = await state_manager_real_ta.task_state.get_task(router_cb.router.id)
-    assert placeholder is not None
-    assert not [c for c in placeholder.dag_callbacks if isinstance(c, FanInCallback)]
+    collector.status = TaskStatus.COMPLETED
+    collector.results = {"total": 3}
+    await processor.post_process(collector)
+    published = (await _run_tasks_by_name(state_manager_real_ta, dag_run_id)).get("publish", [])
+    assert len(published) == 1

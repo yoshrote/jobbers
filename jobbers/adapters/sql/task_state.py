@@ -18,15 +18,20 @@ from sqlalchemy import case, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from ulid import ULID
 
+from jobbers.constants import DAG_RUN_TRACKING_VERSION
 from jobbers.migrations.schema import (
+    dag_fanouts,
     dag_run_pending,
     dag_runs,
+    dag_scope_members,
+    dag_scope_terminals,
+    dag_scopes,
     fan_in_anchors,
     task_fan_in,
     task_queue,
     tasks,
 )
-from jobbers.models.dag import DAGRunDetail, DagRunStatus, DAGRunSummary
+from jobbers.models.dag import DAGRunDetail, DagRunStatus, DAGRunSummary, ScopeCloseResult
 from jobbers.models.task import PaginationOrder, Task, TaskPagination
 from jobbers.models.task_status import TaskStatus
 from jobbers.utils.sql_transaction import SQLTransactionBatch
@@ -37,7 +42,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
     from sqlalchemy.sql import Update
 
-    from jobbers.models.dag import DagRunOutcome, DAGRunPagination
+    from jobbers.models.dag import DagRunOutcome, DAGRunPagination, FanoutInit
     from jobbers.protocols import TransactionHandle
 
 logger = logging.getLogger(__name__)
@@ -65,6 +70,7 @@ def _task_to_row(task: Task) -> dict[str, Any]:
         "errors": json.dumps(data.get("errors", [])),
         "parent_ids": json.dumps(data.get("parent_ids", [])),
         "dag_callbacks": json.dumps(data.get("dag_callbacks", [])),
+        "scope_id": str(task.scope_id) if task.scope_id is not None else None,
     }
 
 
@@ -101,6 +107,7 @@ def _row_to_task(row: Any) -> Task:
         "errors": json.loads(row.errors) if row.errors else [],
         "parent_ids": json.loads(row.parent_ids) if row.parent_ids else [],
         "dag_callbacks": json.loads(row.dag_callbacks) if row.dag_callbacks else [],
+        "scope_id": row.scope_id,
     }
     return Task.model_validate(data)
 
@@ -202,8 +209,10 @@ class SQLTaskState:
                             completed_count=0,
                             failed_count=0,
                             degraded_count=0,
+                            tracking_version=DAG_RUN_TRACKING_VERSION,
                         )
                     )
+                already_member = False
                 async with s.begin_nested() as sp:
                     try:
                         await s.execute(
@@ -211,6 +220,19 @@ class SQLTaskState:
                         )
                     except IntegrityError:
                         await sp.rollback()
+                        already_member = True
+                if already_member:
+                    # A task resubmitted after it closed -- an error handler re-fired by a
+                    # second failure of its source -- is pending again, as on Redis, whose
+                    # SADD puts it back in the pending set.
+                    await s.execute(
+                        update(dag_run_pending)
+                        .where(
+                            dag_run_pending.c.dag_run_id == dag_run_id_str,
+                            dag_run_pending.c.task_id == task_id_str,
+                        )
+                        .values(closed=False)
+                    )
 
             pipe.add_op(_register_dag_run)
 
@@ -238,19 +260,40 @@ class SQLTaskState:
         assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
 
         async def _insert_fan_in(s: AsyncSession) -> None:
-            async with s.begin_nested() as sp:
-                try:
-                    await s.execute(insert(fan_in_anchors).values(fan_in_key=fan_in_key))
-                except IntegrityError:
-                    await sp.rollback()
-            for row in rows:
-                async with s.begin_nested() as sp:
-                    try:
-                        await s.execute(insert(task_fan_in).values(**row))
-                    except IntegrityError:
-                        await sp.rollback()
+            await self._init_fan_in_in_session(s, fan_in_key, rows)
 
         pipe.add_op(_insert_fan_in)
+
+    @staticmethod
+    async def _init_fan_in_in_session(
+        session: AsyncSession, fan_in_key: str, rows: list[dict[str, Any]]
+    ) -> None:
+        """
+        Insert a fan-in's predecessors, resetting any already there to not-completed.
+
+        Re-initialising a set starts it over, as Redis's HSET does: an error handler fired a
+        second time re-initialises the joins on its path, and rows left completed by the
+        first firing would otherwise make the second one's closes no-ops.
+        """
+        async with session.begin_nested() as sp:
+            try:
+                await session.execute(insert(fan_in_anchors).values(fan_in_key=fan_in_key))
+            except IntegrityError:
+                await sp.rollback()
+        for row in rows:
+            existing = False
+            async with session.begin_nested() as sp:
+                try:
+                    await session.execute(insert(task_fan_in).values(**row))
+                except IntegrityError:
+                    await sp.rollback()
+                    existing = True
+            if existing:
+                await session.execute(
+                    update(task_fan_in)
+                    .where(task_fan_in.c.fan_in_key == fan_in_key, task_fan_in.c.task_id == row["task_id"])
+                    .values(completed=False)
+                )
 
     async def read_for_watch(self, pipe: TransactionHandle, task_id: ULID) -> Task | None:
         """Read a task inside the batch transaction, locking the row on backends that support FOR UPDATE."""
@@ -453,23 +496,10 @@ class SQLTaskState:
     ) -> None:
         """Persist fan-in predecessor set (TTL and dag_run_id are ignored for SQL)."""
         now = dt.datetime.now(dt.UTC)
+        rows = [{"fan_in_key": fan_in_key, "task_id": str(pid), "created_at": now} for pid in predecessor_ids]
         async with self._sf() as session:
             async with session.begin():
-                async with session.begin_nested() as sp:
-                    try:
-                        await session.execute(insert(fan_in_anchors).values(fan_in_key=fan_in_key))
-                    except IntegrityError:
-                        await sp.rollback()
-                for pid in predecessor_ids:
-                    async with session.begin_nested() as sp:
-                        try:
-                            await session.execute(
-                                insert(task_fan_in).values(
-                                    fan_in_key=fan_in_key, task_id=str(pid), created_at=now
-                                )
-                            )
-                        except IntegrityError:
-                            await sp.rollback()
+                await self._init_fan_in_in_session(session, fan_in_key, rows)
 
     async def fan_in_complete(self, dag_run_id: ULID, fan_in_key: str, task_id: ULID) -> int:
         """
@@ -521,27 +551,255 @@ class SQLTaskState:
             )
             return [ULID.from_str(row.task_id) for row in result.all()]
 
-    async def delegate_fan_in(self, dag_run_id: ULID, fan_in_key: str, old_id: ULID, new_id: ULID) -> None:
-        """Replace *old_id* with *new_id* in the fan-in set for *fan_in_key* (dag_run_id unused for SQL)."""
-        old_str = str(old_id)
-        new_str = str(new_id)
-        now = dt.datetime.now(dt.UTC)
-        async with self._sf() as session:
-            async with session.begin():
-                # DELETE old row and INSERT new one — avoids mutating the composite PK in place.
+    # ── Arm-instance scopes ─────────────────────────────────────────────────
+
+    async def _register_in_session(
+        self,
+        session: AsyncSession,
+        dag_run_id: ULID,
+        scope_id: ULID,
+        task_ids: list[ULID],
+        *,
+        registrant: ULID | None,
+        fired_by: ULID | None,
+    ) -> None:
+        """Register *task_ids* pending in *scope_id* inside *session* (see register_scope_tasks)."""
+        run_str, scope_str = str(dag_run_id), str(scope_id)
+        await self._lock_scope(session, run_str, scope_str)
+        added = 0
+        for tid in task_ids:
+            tid_str = str(tid)
+            row = (
                 await session.execute(
-                    delete(task_fan_in).where(
-                        task_fan_in.c.fan_in_key == fan_in_key,
-                        task_fan_in.c.task_id == old_str,
+                    select(dag_scope_members.c.pending).where(
+                        dag_scope_members.c.scope_id == scope_str, dag_scope_members.c.task_id == tid_str
                     )
                 )
-                async with session.begin_nested() as sp:
-                    try:
-                        await session.execute(
-                            insert(task_fan_in).values(fan_in_key=fan_in_key, task_id=new_str, created_at=now)
+            ).first()
+            if row is None:
+                await session.execute(
+                    insert(dag_scope_members).values(
+                        scope_id=scope_str,
+                        task_id=tid_str,
+                        dag_run_id=run_str,
+                        pending=True,
+                        marked=False,
+                        fired_by=str(fired_by) if fired_by is not None else None,
+                    )
+                )
+                added += 1
+            else:
+                values: dict[str, Any] = {"pending": True}
+                if fired_by is not None:
+                    values["fired_by"] = str(fired_by)
+                await session.execute(
+                    update(dag_scope_members)
+                    .where(dag_scope_members.c.scope_id == scope_str, dag_scope_members.c.task_id == tid_str)
+                    .values(**values)
+                )
+                if not row.pending:
+                    added += 1  # closed, now pending again: a re-fired error handler
+        if added:
+            await session.execute(
+                update(dag_scopes)
+                .where(dag_scopes.c.scope_id == scope_str)
+                .values(pending_count=dag_scopes.c.pending_count + added)
+            )
+        if registrant is not None:
+            reg_str = str(registrant)
+            marked = await session.execute(
+                update(dag_scope_members)
+                .where(dag_scope_members.c.scope_id == scope_str, dag_scope_members.c.task_id == reg_str)
+                .values(marked=True)
+            )
+            if marked.rowcount == 0:  # type: ignore[attr-defined]
+                await session.execute(
+                    insert(dag_scope_members).values(
+                        scope_id=scope_str, task_id=reg_str, dag_run_id=run_str, pending=False, marked=True
+                    )
+                )
+
+    async def _lock_scope(self, session: AsyncSession, run_str: str, scope_str: str) -> None:
+        """Create the scope's row if needed, then lock it: the mutex for its pending count."""
+        exists = (
+            await session.execute(select(dag_scopes.c.scope_id).where(dag_scopes.c.scope_id == scope_str))
+        ).first()
+        if exists is None:
+            async with session.begin_nested() as sp:
+                try:
+                    await session.execute(
+                        insert(dag_scopes).values(scope_id=scope_str, dag_run_id=run_str, pending_count=0)
+                    )
+                except IntegrityError:
+                    await sp.rollback()  # a concurrent registrant created it first
+        lock = select(dag_scopes.c.scope_id).where(dag_scopes.c.scope_id == scope_str)
+        if self._use_for_update:
+            lock = lock.with_for_update()
+        await session.execute(lock)
+
+    async def get_dag_run_tracking_version(self, dag_run_id: ULID) -> int | None:
+        """Return the run's ``tracking_version`` column, or None if absent."""
+        async with self._sf() as session:
+            row = (
+                await session.execute(
+                    select(dag_runs.c.tracking_version).where(dag_runs.c.dag_run_id == str(dag_run_id))
+                )
+            ).first()
+            return row.tracking_version if row is not None else None
+
+    async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int = 86400) -> None:
+        """Record a dispatching fan-out and its instance scopes in one transaction (see TaskStateProtocol)."""
+        run_str = str(dag_run_id)
+        fanout_str = str(fanout.fanout_id)
+        async with self._sf() as session:
+            async with session.begin():
+                if fanout.instances:
+                    await session.execute(
+                        insert(dag_fanouts).values(
+                            fanout_id=fanout_str, dag_run_id=run_str, open_instances=len(fanout.instances)
                         )
-                    except IntegrityError:
-                        await sp.rollback()  # new_id already present — idempotent
+                    )
+                for inst in fanout.instances:
+                    await session.execute(
+                        insert(dag_scopes).values(
+                            scope_id=str(inst.scope_id),
+                            dag_run_id=run_str,
+                            fanout_id=fanout_str,
+                            item_index=inst.item_index,
+                            pending_count=1,
+                        )
+                    )
+                    await session.execute(
+                        insert(dag_scope_members).values(
+                            scope_id=str(inst.scope_id),
+                            task_id=str(inst.root_task_id),
+                            dag_run_id=run_str,
+                            pending=True,
+                            marked=False,
+                        )
+                    )
+                if fanout.parent_scope_id is not None:
+                    await self._register_in_session(
+                        session,
+                        dag_run_id,
+                        fanout.parent_scope_id,
+                        [fanout.fanout_id],
+                        registrant=fanout.registrant,
+                        fired_by=None,
+                    )
+
+    async def register_scope_tasks(
+        self,
+        dag_run_id: ULID,
+        scope_id: ULID,
+        task_ids: list[ULID],
+        *,
+        registrant: ULID | None,
+        fired_by: ULID | None = None,
+    ) -> None:
+        """Mark *task_ids* pending in *scope_id* before they are submitted (see TaskStateProtocol)."""
+        if not task_ids and registrant is None:
+            return
+        async with self._sf() as session:
+            async with session.begin():
+                await self._register_in_session(
+                    session, dag_run_id, scope_id, task_ids, registrant=registrant, fired_by=fired_by
+                )
+
+    async def close_scope_task(
+        self, dag_run_id: ULID, scope_id: ULID, task_id: ULID, *, terminal_id: ULID | None
+    ) -> ScopeCloseResult:
+        """Close *task_id* in its scope and cascade to its fan-out (see TaskStateProtocol)."""
+        run_str, scope_str, task_str = str(dag_run_id), str(scope_id), str(task_id)
+        async with self._sf() as session:
+            async with session.begin():
+                lock = select(dag_scopes).where(dag_scopes.c.scope_id == scope_str)
+                if self._use_for_update:
+                    lock = lock.with_for_update()
+                scope_row = (await session.execute(lock)).first()
+                member = (
+                    await session.execute(
+                        select(dag_scope_members).where(
+                            dag_scope_members.c.scope_id == scope_str,
+                            dag_scope_members.c.task_id == task_str,
+                            dag_scope_members.c.pending == True,  # noqa: E712
+                        )
+                    )
+                ).first()
+                if scope_row is None or member is None:
+                    return ScopeCloseResult(remaining=-1)
+                await session.execute(
+                    update(dag_scope_members)
+                    .where(dag_scope_members.c.scope_id == scope_str, dag_scope_members.c.task_id == task_str)
+                    .values(pending=False, marked=False)
+                )
+                if not member.marked and terminal_id is not None and scope_row.fanout_id is not None:
+                    async with session.begin_nested() as sp:
+                        try:
+                            await session.execute(
+                                insert(dag_scope_terminals).values(
+                                    scope_id=scope_str,
+                                    task_id=str(terminal_id),
+                                    dag_run_id=run_str,
+                                    fanout_id=scope_row.fanout_id,
+                                    item_index=scope_row.item_index,
+                                    fired_by=member.fired_by,
+                                )
+                            )
+                        except IntegrityError:
+                            await sp.rollback()  # already recorded
+                remaining = scope_row.pending_count - 1
+                await session.execute(
+                    update(dag_scopes)
+                    .where(dag_scopes.c.scope_id == scope_str)
+                    .values(pending_count=remaining)
+                )
+                if remaining > 0 or scope_row.fanout_id is None:
+                    return ScopeCloseResult(remaining=remaining)
+                fanout_lock = select(dag_fanouts.c.open_instances).where(
+                    dag_fanouts.c.fanout_id == scope_row.fanout_id
+                )
+                if self._use_for_update:
+                    fanout_lock = fanout_lock.with_for_update()
+                fanout_row = (await session.execute(fanout_lock)).first()
+                if fanout_row is None:
+                    return ScopeCloseResult(remaining=0)
+                still_open = fanout_row.open_instances - 1
+                await session.execute(
+                    update(dag_fanouts)
+                    .where(dag_fanouts.c.fanout_id == scope_row.fanout_id)
+                    .values(open_instances=still_open)
+                )
+                if still_open > 0:
+                    return ScopeCloseResult(remaining=0)
+                return ScopeCloseResult(remaining=0, completed_fanout=ULID.from_str(scope_row.fanout_id))
+
+    async def get_fanout_terminals(self, dag_run_id: ULID, fanout_id: ULID) -> list[ULID]:
+        """Return the fan-out's terminals, in item order then id order (see TaskStateProtocol)."""
+        async with self._sf() as session:
+            result = await session.execute(
+                select(dag_scope_terminals.c.task_id)
+                .where(dag_scope_terminals.c.fanout_id == str(fanout_id))
+                .order_by(dag_scope_terminals.c.item_index, dag_scope_terminals.c.task_id)
+            )
+            return [ULID.from_str(row.task_id) for row in result.all()]
+
+    async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
+        """Drop the stuck task's error-handler terminals and registrant mark ahead of a resume."""
+        scope_str, task_str = str(scope_id), str(task_id)
+        async with self._sf() as session:
+            async with session.begin():
+                await session.execute(
+                    update(dag_scope_members)
+                    .where(dag_scope_members.c.scope_id == scope_str, dag_scope_members.c.task_id == task_str)
+                    .values(marked=False)
+                )
+                await session.execute(
+                    delete(dag_scope_terminals).where(
+                        dag_scope_terminals.c.scope_id == scope_str,
+                        dag_scope_terminals.c.fired_by == task_str,
+                    )
+                )
 
     # ── DAG run index ───────────────────────────────────────────────────────
 
@@ -671,6 +929,8 @@ class SQLTaskState:
                     await session.execute(
                         delete(dag_run_pending).where(dag_run_pending.c.dag_run_id.in_(stale_ids))
                     )
+                    for table in (dag_fanouts, dag_scopes, dag_scope_members, dag_scope_terminals):
+                        await session.execute(delete(table).where(table.c.dag_run_id.in_(stale_ids)))
 
     async def register_dag_run_task(self, dag_run_id: ULID, task_id: ULID, *, closed: bool) -> None:
         """Add task_id straight to the run's membership rows (see TaskStateProtocol)."""
@@ -709,6 +969,50 @@ class SQLTaskState:
 
         pipe.add_op(_register)
 
+    async def _close_in_session(self, session: AsyncSession, dag_run_id: ULID, task_id: ULID) -> int:
+        """
+        Close task_id out of the run's pending rows inside *session*; return the remaining count.
+
+        Shared by ``close_dag_run_task`` (its own transaction) and
+        ``stage_close_dag_run_task`` (a caller's batch), so the two cannot drift.
+        Returns -1 if task_id was not pending.
+        """
+        dag_run_id_str = str(dag_run_id)
+        # Lock the run's single dag_runs row as a mutex before reading/writing
+        # dag_run_pending. Without this, two siblings closing concurrently under
+        # READ COMMITTED (e.g. Postgres) can each run their COUNT before the
+        # other's UPDATE commits, so both compute a stale remaining > 0 and the
+        # fast-path sweep never fires. Locking this one anchor row serializes
+        # closers for the run without taking a lock proportional to the run's
+        # size (locking every dag_run_pending row would itself serialize what
+        # should be independent, concurrent completions). This is a no-op on
+        # SQLite, which has no concurrent-writer MVCC race to guard against here.
+        lock_stmt = select(dag_runs.c.dag_run_id).where(dag_runs.c.dag_run_id == dag_run_id_str)
+        if self._use_for_update:
+            lock_stmt = lock_stmt.with_for_update()
+        await session.execute(lock_stmt)
+
+        result = await session.execute(
+            update(dag_run_pending)
+            .where(
+                dag_run_pending.c.dag_run_id == dag_run_id_str,
+                dag_run_pending.c.task_id == str(task_id),
+                dag_run_pending.c.closed == False,  # noqa: E712
+            )
+            .values(closed=True)
+        )
+        if result.rowcount == 0:  # type: ignore[attr-defined]
+            return -1
+        count_result = await session.execute(
+            select(func.count())
+            .select_from(dag_run_pending)
+            .where(
+                dag_run_pending.c.dag_run_id == dag_run_id_str,
+                dag_run_pending.c.closed == False,  # noqa: E712
+            )
+        )
+        return count_result.scalar() or 0
+
     async def close_dag_run_task(self, dag_run_id: ULID, task_id: ULID) -> int:
         """
         Mark task_id resolved in the DAG run's pending set and return the remaining count.
@@ -716,43 +1020,29 @@ class SQLTaskState:
         Returns -1 if task_id was not pending (already closed, or the run's pending
         rows were swept by clean_dag_runs).
         """
-        dag_run_id_str = str(dag_run_id)
         async with self._sf() as session:
             async with session.begin():
-                # Lock the run's single dag_runs row as a mutex before reading/writing
-                # dag_run_pending. Without this, two siblings closing concurrently under
-                # READ COMMITTED (e.g. Postgres) can each run their COUNT before the
-                # other's UPDATE commits, so both compute a stale remaining > 0 and the
-                # fast-path sweep never fires. Locking this one anchor row serializes
-                # closers for the run without taking a lock proportional to the run's
-                # size (locking every dag_run_pending row would itself serialize what
-                # should be independent, concurrent completions). This is a no-op on
-                # SQLite, which has no concurrent-writer MVCC race to guard against here.
-                lock_stmt = select(dag_runs.c.dag_run_id).where(dag_runs.c.dag_run_id == dag_run_id_str)
-                if self._use_for_update:
-                    lock_stmt = lock_stmt.with_for_update()
-                await session.execute(lock_stmt)
+                return await self._close_in_session(session, dag_run_id, task_id)
 
-                result = await session.execute(
-                    update(dag_run_pending)
-                    .where(
-                        dag_run_pending.c.dag_run_id == dag_run_id_str,
-                        dag_run_pending.c.task_id == str(task_id),
-                        dag_run_pending.c.closed == False,  # noqa: E712
-                    )
-                    .values(closed=True)
-                )
-                if result.rowcount == 0:  # type: ignore[attr-defined]
-                    return -1
-                count_result = await session.execute(
-                    select(func.count())
-                    .select_from(dag_run_pending)
-                    .where(
-                        dag_run_pending.c.dag_run_id == dag_run_id_str,
-                        dag_run_pending.c.closed == False,  # noqa: E712
-                    )
-                )
-                return count_result.scalar() or 0
+    async def stage_close_dag_run_task(
+        self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID
+    ) -> None:
+        """
+        Stage close_dag_run_task onto pipe (AtomicDagRunProtocol).
+
+        The op's result is ``[removed, remaining]``, the same shape the Redis Lua script
+        returns (``[0, -1]`` when the task was not pending), so ``StateManager`` reads it
+        the same way on every backend. The anchor-row lock is taken inside the batch's
+        transaction; staged after ``stage_record_dag_run_task_terminal``, whose UPDATE
+        already holds that row, it re-acquires a lock this transaction owns.
+        """
+        assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
+
+        async def _close(s: AsyncSession) -> list[int]:
+            remaining = await self._close_in_session(s, dag_run_id, task_id)
+            return [0, -1] if remaining == -1 else [1, remaining]
+
+        pipe.add_op(_close)
 
     def _dag_run_terminal_update(self, dag_run_id: ULID, outcome: DagRunOutcome) -> Update:
         """Build the single UPDATE that increments the run's counters and recomputes status."""

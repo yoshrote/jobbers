@@ -11,7 +11,15 @@ from ulid import ULID
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
 from jobbers.utils.di import get_injected_param_names
 
-from .dag import DAGCallback, DAGTaskSpec, DynamicFanOutCallback, FanInCallback, SimpleCallback, TaskResult
+from .dag import (
+    DAGCallback,
+    DAGTaskSpec,
+    DynamicFanOutCallback,
+    ErrorCallback,
+    FanInCallback,
+    SimpleCallback,
+    TaskResult,
+)
 from .task_config import TaskConfig
 from .task_status import TaskStatus
 
@@ -89,6 +97,13 @@ class Task(BaseModel):
     # non-empty string by that call site — never left as a bare None. Non-None whenever
     # dag_run_id is non-None.
     dag_run_name: str | None = Field(default=None)
+    # The fan-out arm instance this task belongs to; None at the top level of a run. Minted
+    # once per arm instance when a fan-out dispatches and inherited by every task that
+    # instance spawns -- chain successors, router choices, error and degraded nodes --
+    # exactly the way dag_run_id is. The instance is finished when no task in it is still
+    # pending, which is what a fan-out's collector waits on (see TaskStateProtocol's scope
+    # operations).
+    scope_id: OptionalULIDField = Field(default=None)
 
     @field_serializer("id", when_used="json")
     def serialize_id(self, value: ULID) -> str:
@@ -107,7 +122,7 @@ class Task(BaseModel):
             return value.timestamp()  # float for RediSearch NumericField
         return value.isoformat()  # ISO string for SQL columns and API responses
 
-    @field_serializer("cron_id", "dag_run_id")
+    @field_serializer("cron_id", "dag_run_id", "scope_id")
     def serialize_optional_ulid(self, value: ULID | None, info: FieldSerializationInfo) -> ULID | str | None:
         if value is None:
             return None
@@ -211,6 +226,7 @@ class Task(BaseModel):
             parent_ids=parent_ids,
             dag_run_id=self.dag_run_id,
             dag_run_name=self.dag_run_name,
+            scope_id=self.scope_id,
         )
 
     def generate_error_callbacks(self) -> list[Self]:
@@ -228,7 +244,7 @@ class Task(BaseModel):
         A `RouterCallback`'s `error_callback` participates here like any other, and its
         `degraded_callback` deliberately does not: that one belongs to a failed
         *routing*, which is `TaskProcessor._handle_router_failure`'s business and comes
-        with fan-in delegation and `degraded` run accounting this path has no part in.
+        with `degraded` run accounting this path has no part in.
         """
         seen: set[ULID] = set()
         callbacks: list[Self] = []
@@ -239,11 +255,7 @@ class Task(BaseModel):
             callbacks.append(self._build_callback_task(cb.error_callback, [self.id]))
         return callbacks
 
-    async def generate_callbacks(
-        self,
-        ta: "TaskStateProtocol",
-        skip_fan_in_keys: "frozenset[str] | set[str]" = frozenset(),
-    ) -> list[Self]:
+    async def generate_callbacks(self, ta: "TaskStateProtocol") -> list[Self]:
         """
         Generate tasks to submit after this task completes.
 
@@ -256,22 +268,20 @@ class Task(BaseModel):
         Returns -1 from `fan_in_complete` when the ID was not a member (already
         processed or key expired); in that case the collector is not submitted.
 
-        ``skip_fan_in_keys`` is the set of ``fan_in_key`` values that should NOT
-        be decremented by this task.  Used when the processor has delegated those
-        outer fan-in callbacks to a grandcollector, so the grandcollector's
-        completion — not this task's — decrements the outer set.
+        A `FanInCallback` here is always an explicit join (`A --> J; B --> J`). A fan-out's
+        collector is not reached this way: it waits on the fan-out's arm instances, and
+        `TaskProcessor` submits it when the last one closes.
         """
         results: list[Self] = []
         for cb in self.dag_callbacks:
             match cb:
-                case DynamicFanOutCallback():
-                    # Handled separately by TaskProcessor.post_process; skip here.
+                case DynamicFanOutCallback() | ErrorCallback():
+                    # A fan-out is handled by TaskProcessor.post_process; an ErrorCallback
+                    # has no success path, only generate_error_callbacks reads it.
                     continue
                 case SimpleCallback():
                     results.append(self._build_callback_task(cb.task, [self.id]))
                 case FanInCallback():
-                    if cb.fan_in_key in skip_fan_in_keys:
-                        continue
                     if self.dag_run_id is None:
                         raise ValueError(
                             f"Task {self.id} has a FanInCallback (key={cb.fan_in_key!r}) but no "
@@ -280,7 +290,10 @@ class Task(BaseModel):
                         )
                     remaining = await ta.fan_in_complete(self.dag_run_id, cb.fan_in_key, self.id)
                     if remaining == 0:
-                        member_ids = await ta.get_fan_in_members(self.dag_run_id, cb.fan_in_key)
+                        # Sorted, so a collector's parents come in a stable order: ids are
+                        # minted monotonically, at parse time for a static join and per
+                        # arm in item order for a fan-out. The members set has no order.
+                        member_ids = sorted(await ta.get_fan_in_members(self.dag_run_id, cb.fan_in_key))
                         results.append(self._build_callback_task(cb.task, member_ids))
                     elif remaining == -1:
                         logger.warning(

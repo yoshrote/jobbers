@@ -11,15 +11,19 @@ targets a ``TaskStateProtocol`` method on ``state``.
 """
 
 import datetime as dt
+from types import SimpleNamespace
 
 import pytest
 from ulid import ULID
 
 from jobbers.adapters.redis import RedisTaskState
 from jobbers.adapters.redis_json import RedisJSONTaskState
-from jobbers.models.dag import DAGRunPagination, DagRunStatus
+from jobbers.constants import DAG_RUN_TRACKING_VERSION
+from jobbers.models.dag import DAGRunPagination, DagRunStatus, FanoutInit, FanoutInstance, ScopeCloseResult
 from jobbers.models.task import PaginationOrder, Task, TaskPagination
 from jobbers.models.task_status import TaskStatus
+from jobbers.protocols import AtomicDagRunProtocol
+from jobbers.state_manager import StateManager
 
 FROZEN_TIME = dt.datetime(2024, 1, 1, tzinfo=dt.UTC)
 ULID1 = ULID.from_str("01JQC31AJP7TSA9X8AEP64XG01")
@@ -1453,32 +1457,6 @@ async def test_get_fan_in_members_returns_predecessor_ids(task_adapter):
 
 
 @pytest.mark.asyncio
-async def test_delegate_fan_in_swaps_id_in_tracking_and_members_sets(task_adapter):
-    """delegate_fan_in atomically replaces old_id with new_id in both tracking and members."""
-    state, _ = task_adapter
-    dag_run_id = ULID()
-    fan_in_key = "fan-in:delegate-test"
-    new_id = ULID4
-
-    # Initialise with ULID1 and ULID2 so there are two predecessors.
-    await state.init_fan_in(dag_run_id, fan_in_key, {ULID1, ULID2})
-
-    # Delegate ULID1 → new_id (simulating a nested fanout where new_id's
-    # grandcollector will report completion instead of ULID1).
-    await state.delegate_fan_in(dag_run_id, fan_in_key, ULID1, new_id)
-
-    # The tracking set should now contain ULID2 and new_id (not ULID1).
-    # Completing ULID2 leaves 1 remaining; new_id completes the set.
-    assert await state.fan_in_complete(dag_run_id, fan_in_key, ULID2) == 1
-    assert await state.fan_in_complete(dag_run_id, fan_in_key, new_id) == 0
-
-    # The members set must also contain new_id so the collector gets the right parent_ids.
-    members = set(await state.get_fan_in_members(dag_run_id, fan_in_key))
-    assert new_id in members
-    assert ULID1 not in members
-
-
-@pytest.mark.asyncio
 async def test_dag_run_fan_in_alive_true_after_init_fan_in(task_adapter):
     """dag_run_fan_in_alive is True once a run has registered fan-in tracking."""
     state, submit = task_adapter
@@ -1879,3 +1857,302 @@ async def test_membership_and_terminal_counters_commit_together(task_adapter):
     assert detail is not None
     assert placeholder.id in detail.task_ids
     assert detail.status == DagRunStatus.FAILED
+
+
+# ── staged close (AtomicDagRunProtocol) ───────────────────────────────────────
+
+
+def test_every_task_state_adapter_stages_the_run_close(task_adapter):
+    """finalize_dag_run_task's one-transaction path is available on every backend."""
+    state, _ = task_adapter
+    assert isinstance(state, AtomicDagRunProtocol)
+
+
+async def _record_and_close(state, task: Task) -> int:
+    """Run StateManager's own pipelined record+close against *state* and return remaining."""
+    holder = SimpleNamespace(_atomic_dag_run=state)
+    return await StateManager._record_terminal_and_close_atomic(holder, task)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_staged_close_returns_the_remaining_count_like_the_direct_call(task_adapter):
+    state, submit = task_adapter
+    task_a = make_task(ULID2, submitted_at=FROZEN_TIME)
+    task_b = make_task(ULID3, submitted_at=FROZEN_TIME)
+    for t in (task_a, task_b):
+        t.dag_run_id = ULID1
+        await submit.submit_task(t)
+
+    assert await _record_and_close(state, task_a) == 1
+    assert await _record_and_close(state, task_b) == 0
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.status == DagRunStatus.RUNNING  # 'complete' is mark_dag_run_complete's job
+
+
+@pytest.mark.asyncio
+async def test_staged_close_reports_minus_one_for_a_task_that_is_not_pending(task_adapter):
+    """The sentinel that stops a duplicate close from re-triggering the sweep."""
+    state, submit = task_adapter
+    task = make_task(ULID2, submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    await submit.submit_task(task)
+
+    assert await _record_and_close(state, task) == 0
+    assert await _record_and_close(state, task) == -1
+
+
+# ── parent lookups keep parent_ids order ──────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_parent_lookups_follow_parent_ids_order(task_adapter):
+    """
+    FromParent(many=True) lists values in the order parent_results() returns them.
+
+    That order comes from get_tasks_bulk, which must answer in request order on every
+    backend. Parents are saved in one order and listed in another.
+    """
+    state, _ = task_adapter
+    parents = [make_task(task_id=tid) for tid in (ULID1, ULID2, ULID3)]
+    for i, parent in enumerate(parents):
+        parent.results = {"i": i}
+        parent.errors = [f"e{i}"]
+        await state.save_task(parent)
+
+    child = make_task()
+    child.parent_ids = [ULID3, ULID1, ULID2]
+    child._adapter = state
+
+    assert list(await child.parent_results()) == [ULID3, ULID1, ULID2]
+    assert list(await child.parent_errors()) == [ULID3, ULID1, ULID2]
+
+
+# ── arm-instance scopes ───────────────────────────────────────────────────────
+
+
+def _fanout(
+    fanout_id: ULID, *instances: tuple[ULID, int, ULID], parent_scope: ULID | None = None
+) -> FanoutInit:
+    return FanoutInit(
+        fanout_id=fanout_id,
+        parent_scope_id=parent_scope,
+        registrant=ULID5,
+        instances=tuple(FanoutInstance(scope_id=s, item_index=i, root_task_id=r) for s, i, r in instances),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_fanout_completes_on_the_close_of_its_last_instance(task_adapter):
+    state, _ = task_adapter
+    run, fanout, s1, s2 = ULID(), ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (s1, 0, ULID1), (s2, 1, ULID2)))
+
+    first = await state.close_scope_task(run, s1, ULID1, terminal_id=ULID1)
+    assert first == ScopeCloseResult(remaining=0)
+    last = await state.close_scope_task(run, s2, ULID2, terminal_id=ULID2)
+    assert last == ScopeCloseResult(remaining=0, completed_fanout=fanout)
+    assert await state.get_fanout_terminals(run, fanout) == [ULID1, ULID2]
+
+
+@pytest.mark.asyncio
+async def test_terminals_come_back_in_item_order_whatever_the_close_order(task_adapter):
+    state, _ = task_adapter
+    run, fanout = ULID(), ULID()
+    scopes = [ULID() for _ in range(3)]
+    # Root ids deliberately out of item order, so id order alone would be wrong.
+    roots = [ULID3, ULID1, ULID2]
+    await state.init_fanout(run, _fanout(fanout, *((s, i, r) for i, (s, r) in enumerate(zip(scopes, roots)))))
+    for s, r in reversed(list(zip(scopes, roots))):
+        await state.close_scope_task(run, s, r, terminal_id=r)
+    assert await state.get_fanout_terminals(run, fanout) == roots
+
+
+@pytest.mark.asyncio
+async def test_a_registrant_is_not_a_terminal_but_its_successor_is(task_adapter):
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=ULID1)
+
+    assert await state.close_scope_task(run, scope, ULID1, terminal_id=ULID1) == ScopeCloseResult(remaining=1)
+    closed = await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2)
+    assert closed.completed_fanout == fanout
+    assert await state.get_fanout_terminals(run, fanout) == [ULID2]
+
+
+@pytest.mark.asyncio
+async def test_a_task_closed_with_no_terminal_id_is_never_a_terminal(task_adapter):
+    """A task feeding an explicit join: its path continues through the join's collector."""
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=ULID1)
+    await state.close_scope_task(run, scope, ULID1, terminal_id=None)
+    await state.close_scope_task(run, scope, ULID2, terminal_id=None)
+    assert await state.get_fanout_terminals(run, fanout) == []
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_can_be_recorded_under_another_id(task_adapter):
+    """A rerun-router task whose router declined reports the router's parent instead."""
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    await state.close_scope_task(run, scope, ULID1, terminal_id=ULID4)
+    assert await state.get_fanout_terminals(run, fanout) == [ULID4]
+
+
+@pytest.mark.asyncio
+async def test_closing_a_task_that_is_not_pending_changes_nothing(task_adapter):
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=ULID1)
+    await state.close_scope_task(run, scope, ULID1, terminal_id=ULID1)
+
+    assert await state.close_scope_task(run, scope, ULID1, terminal_id=ULID1) == ScopeCloseResult(
+        remaining=-1
+    )
+    assert await state.close_scope_task(run, scope, ULID3, terminal_id=ULID3) == ScopeCloseResult(
+        remaining=-1
+    )
+    assert await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2) == ScopeCloseResult(
+        remaining=0, completed_fanout=fanout
+    )
+
+
+@pytest.mark.asyncio
+async def test_registering_a_pending_task_twice_counts_it_once(task_adapter):
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=ULID1)
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=ULID1)
+    await state.close_scope_task(run, scope, ULID1, terminal_id=ULID1)
+    closed = await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2)
+    assert closed.completed_fanout == fanout
+
+
+@pytest.mark.asyncio
+async def test_a_nested_fanouts_collector_holds_the_enclosing_scope_open(task_adapter):
+    """init_fanout with a parent scope registers the collector pending there."""
+    state, _ = task_adapter
+    run, outer, outer_scope, inner, inner_scope = ULID(), ULID(), ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(outer, (outer_scope, 0, ULID1)))
+    # ULID1 (in the outer scope) dispatches the inner fan-out; it is the registrant.
+    await state.init_fanout(
+        run,
+        FanoutInit(
+            fanout_id=inner,
+            parent_scope_id=outer_scope,
+            registrant=ULID1,
+            instances=(FanoutInstance(scope_id=inner_scope, item_index=0, root_task_id=ULID2),),
+        ),
+    )
+
+    assert await state.close_scope_task(run, outer_scope, ULID1, terminal_id=ULID1) == ScopeCloseResult(
+        remaining=1
+    )
+    inner_done = await state.close_scope_task(run, inner_scope, ULID2, terminal_id=ULID2)
+    assert inner_done.completed_fanout == inner
+    # The inner collector (id = inner) runs in the outer scope and ends it.
+    outer_done = await state.close_scope_task(run, outer_scope, inner, terminal_id=inner)
+    assert outer_done.completed_fanout == outer
+    assert await state.get_fanout_terminals(run, outer) == [inner]
+
+
+@pytest.mark.asyncio
+async def test_reopening_a_retried_task_drops_the_terminals_its_failure_fired(task_adapter):
+    """X failed, E handled it and ended the arm; resuming X removes E from the terminals."""
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    # ULID1 = X (stuck, stays pending); ULID2 = E, fired by X.
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=None, fired_by=ULID1)
+    await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2)
+    assert await state.get_fanout_terminals(run, fanout) == [ULID2]
+
+    await state.reopen_scope_task(run, scope, ULID1)
+    assert await state.get_fanout_terminals(run, fanout) == []
+    # X then succeeds and ends the arm itself.
+    closed = await state.close_scope_task(run, scope, ULID1, terminal_id=ULID1)
+    assert closed.completed_fanout == fanout
+    assert await state.get_fanout_terminals(run, fanout) == [ULID1]
+
+
+@pytest.mark.asyncio
+async def test_a_closed_task_registered_again_is_pending_again(task_adapter):
+    """An error handler re-fired by a second failure of its source."""
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=None, fired_by=ULID1)
+    await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2)
+    await state.reopen_scope_task(run, scope, ULID1)
+
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=None, fired_by=ULID1)
+    assert await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2) == ScopeCloseResult(remaining=1)
+
+
+@pytest.mark.asyncio
+async def test_scope_tracking_counts_as_alive(task_adapter):
+    """A run whose fan-outs have no explicit join has scope tracking only, and is resumable."""
+    state, _ = task_adapter
+    run = ULID()
+    await state.init_fanout(run, _fanout(ULID(), (ULID(), 0, ULID1)))
+    assert await state.dag_run_fan_in_alive(run) is True
+
+
+@pytest.mark.asyncio
+async def test_resubmitting_a_closed_task_makes_it_pending_in_its_run_again(task_adapter):
+    """Redis re-adds it to the pending set; SQL must reopen its row rather than ignore the conflict."""
+    state, submit = task_adapter
+    task = make_task(ULID2, submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    await submit.submit_task(task)
+    assert await state.close_dag_run_task(ULID1, ULID2) == 0
+
+    pipe = state.pipeline(transaction=True)
+    state.stage_submit_task(pipe, task)
+    await pipe.execute()
+    assert await state.close_dag_run_task(ULID1, ULID2) == 0
+
+
+# ── DAG run tracking version ──────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["submit_task", "stage_submit_task"])
+async def test_a_new_run_records_the_current_tracking_version(task_adapter, path):
+    """Every way a run gets created writes the version it is tracked under."""
+    state, submit = task_adapter
+    task = make_task(ULID2, submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    if path == "submit_task":
+        await submit.submit_task(task)
+    else:
+        pipe = state.pipeline(transaction=True)
+        state.stage_submit_task(pipe, task)
+        await pipe.execute()
+    assert await state.get_dag_run_tracking_version(ULID1) == DAG_RUN_TRACKING_VERSION
+
+
+@pytest.mark.asyncio
+async def test_an_unregistered_run_has_no_tracking_version(task_adapter):
+    state, _ = task_adapter
+    assert await state.get_dag_run_tracking_version(ULID()) is None
+
+
+@pytest.mark.asyncio
+async def test_reinitialising_a_fan_in_starts_it_over(task_adapter):
+    """An error path fired a second time re-initialises its joins; they must fire again."""
+    state, _ = task_adapter
+    run, key = ULID(), "dag:fan-in:reinit"
+    await state.init_fan_in(run, key, {ULID1, ULID2})
+    assert await state.fan_in_complete(run, key, ULID1) == 1
+    assert await state.fan_in_complete(run, key, ULID2) == 0
+
+    await state.init_fan_in(run, key, {ULID1, ULID2})
+    assert await state.fan_in_complete(run, key, ULID1) == 1
+    assert await state.fan_in_complete(run, key, ULID2) == 0

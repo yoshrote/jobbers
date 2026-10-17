@@ -30,6 +30,7 @@ from jobbers.state_manager import (
     StateManager,
     TaskException,
     TaskRateLimitedError,
+    UnsupportedDagRunTrackingError,
     UserCancellationError,
 )
 from tests.conftest import DummyCronDAGScheduler, DummyTaskSubmit
@@ -3106,3 +3107,52 @@ async def test_record_terminal_task_saga_mode_still_records_everything(saga_stat
     assert saga_state_manager.task_state.registered_dag_run_tasks == [(dag_run_id, placeholder.id, False)]
     dlq = await saga_state_manager.dead_queue.get_by_ids([str(placeholder.id)])
     assert len(dlq) == 1
+
+
+# ── DAG run tracking version ──────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_scope_operations_proceed_for_a_run_on_the_current_tracking_version(state_manager_real_ta):
+    sm = state_manager_real_ta
+    task = Task(id=ULID1, name="t", queue="default", dag_run_id=ULID2, submitted_at=FROZEN_TIME)
+    await sm.submit_tasks_batch([task])
+
+    await sm.require_scope_tracking(ULID2)  # does not raise
+    assert ULID2 in sm._tracked_runs, "checked once per process, then cached"
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_no_tracking_version_is_an_error(state_manager_real_ta):
+    """Absent is not "assume the current scheme": there is no legacy path to fall back to."""
+    sm = state_manager_real_ta
+    with pytest.raises(UnsupportedDagRunTrackingError, match="no tracking version"):
+        await sm.require_scope_tracking(ULID())
+    with pytest.raises(UnsupportedDagRunTrackingError):
+        await sm.close_scope_task(ULID(), ULID(), ULID1, terminal_id=ULID1)
+
+
+@pytest.mark.asyncio
+async def test_a_run_on_an_unknown_tracking_version_is_an_error(redis, state_manager_real_ta):
+    sm = state_manager_real_ta
+    task = Task(id=ULID1, name="t", queue="default", dag_run_id=ULID2, submitted_at=FROZEN_TIME)
+    await sm.submit_tasks_batch([task])
+    await redis.hset(sm.task_state.DAG_RUN_META(dag_run_id=ULID2), "tracking_version", 99)
+
+    with pytest.raises(UnsupportedDagRunTrackingError, match="version 99"):
+        await sm.require_scope_tracking(ULID2)
+
+
+@pytest.mark.asyncio
+async def test_a_fanout_that_starts_its_own_run_skips_the_check(state_manager_real_ta):
+    """The run does not exist yet; its arms create it, on the current version."""
+    from jobbers.models.dag import FanoutInit, FanoutInstance
+
+    sm = state_manager_real_ta
+    fanout = FanoutInit(
+        fanout_id=ULID(),
+        parent_scope_id=None,
+        registrant=ULID1,
+        instances=(FanoutInstance(scope_id=ULID(), item_index=0, root_task_id=ULID()),),
+    )
+    await sm.init_fanout(ULID(), fanout, new_run=True)  # does not raise

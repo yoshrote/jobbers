@@ -12,9 +12,11 @@ from ulid import ULID
 from jobbers.models.dag import (
     DAGTaskSpec,
     DynamicFanOutCallback,
+    ErrorCallback,
     FanInCallback,
     FanInCardinalityError,
     FromParent,
+    RouterCallback,
     SimpleCallback,
 )
 from jobbers.models.task_status import TaskStatus
@@ -849,6 +851,196 @@ def test_parse_nested_fanout_correct_collectors() -> None:
     )
 
 
+# ── Fan-out arms as scopes ───────────────────────────────────────────────────
+# An arm (everything between a '-->>' and its '--o') is a scope of its own. Each case
+# below parsed without error before arms were scoped, and silently lost an edge or
+# produced a DAG that could not complete.
+
+
+@pytest.mark.parametrize(
+    ("diagram", "match"),
+    [
+        pytest.param(
+            'flowchart TD\n A["a"] -->> X["x"]\n X --> Y["y"]\n Y --o C["c"]\n Z["z"] --> Y\n',
+            "crosses a fan-out arm boundary",
+            id="edge-into-an-arm-from-outside",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] -->> X["x"]\n X --> Y["y"]\n Y --o C["c"]\n C --> D["d"]\n D -.-> X\n',
+            "crosses a fan-out arm boundary",
+            id="error-edge-into-an-arm",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] -->> X["x"]\n X --> M["m"]\n M --o C["c"]\n X --> C\n',
+            "only through '--o'",
+            id="arm-node-reaches-collector-by-chain-edge",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] -->> X["x"]\n B["b"] -->> X\n X --o C["c"]\n',
+            "in the arms of both",
+            id="two-fanouts-share-an-arm",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] --> B["b"]\n B --o C["c"]\n',
+            "not inside a fan-out arm",
+            id="fan-in-edge-outside-an-arm",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] -->> X["x"]\n X --o C1["c1"]\n X --> Y["y"]\n Y --o C2["c2"]\n',
+            "different collectors",
+            id="arm-with-two-collectors",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] --> B["b"]\n B --> C["c"]\n C --> B\n',
+            "Cycle through node",
+            id="cycle",
+        ),
+    ],
+)
+def test_arm_scope_violations_are_rejected(diagram: str, match: str) -> None:
+    with pytest.raises(MermaidParseError, match=match):
+        parse_mermaid_dag(diagram)
+
+
+@pytest.mark.parametrize(
+    "diagram",
+    [
+        pytest.param(
+            'flowchart TD\n A["a"] -->> B["b"]\n B -->> Y["y"]\n Y --o IC["ic"]\n IC --o OC["oc"]\n B --> Q["q"]\n',
+            id="nested-dispatcher-with-a-successor",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] -->> B["b"]\n B -->> Y["y"]\n Y --o IC["ic"]\n IC --> Z["z"]\n Z --o OC["oc"]\n',
+            id="chain-after-a-nested-collector",
+        ),
+    ],
+)
+def test_work_beside_or_after_a_nested_fanout_stays_in_the_arm(diagram: str) -> None:
+    """
+    A nested fan-out need not be its arm's tail.
+
+    These were parse errors while a nested dispatcher handed its arm's obligation to its
+    collector: anything beside or after them ran untracked. The nested collector is now
+    pending in the enclosing arm instance, so the arm closes only when all of it is done.
+    """
+    (root,) = parse_mermaid_dag(diagram)
+    outer = root.to_spec().dag_callbacks[0]
+    assert isinstance(outer, DynamicFanOutCallback)
+    assert outer.collector.name == "oc"
+
+
+@pytest.mark.parametrize(
+    "diagram",
+    [
+        pytest.param('flowchart TD\n A["a"] -.-> E["e"]\n', id="top-level-leaf"),
+        pytest.param('flowchart TD\n A["a"] -->> X["x"]\n X --o C["c"]\n X -.-> E["e"]\n', id="arm-terminal"),
+        pytest.param('flowchart TD\n A["a"] -->> X["x"]\n X --o C["c"]\n C -.-> E["e"]\n', id="collector"),
+    ],
+)
+def test_an_error_edge_on_a_leaf_is_carried_by_its_own_callback(diagram: str) -> None:
+    """
+    A leaf has no success callback for its '-.->' to ride on, so it gets an ErrorCallback.
+
+    Round-trips through the generator too: the leaf is still drawn as the arm's last step
+    (`--o` to the collector), with its error edge beside it.
+    """
+
+    def _error_handlers(spec: DAGTaskSpec) -> list[str]:
+        found: list[str] = []
+
+        def walk(s: DAGTaskSpec) -> None:
+            for cb in s.dag_callbacks:
+                if isinstance(cb, ErrorCallback):
+                    found.append(cb.error_callback.name)
+                if isinstance(cb, DynamicFanOutCallback):
+                    walk(cb.arm_root)
+                    walk(cb.collector)
+
+        walk(spec)
+        return found
+
+    spec = parse_mermaid_dag(diagram)[0].to_spec()
+    assert _error_handlers(spec) == ["e"]
+    again = parse_mermaid_dag(dag_spec_to_mermaid(spec))[0].to_spec()
+    assert _error_handlers(again) == ["e"]
+
+
+def test_a_leaf_error_callback_fires_on_failure_and_not_on_success() -> None:
+    (root,) = parse_mermaid_dag('flowchart TD\n A["a"] -.-> E["e"]\n')
+    task = root.to_task()
+    assert [t.name for t in task.generate_error_callbacks()] == ["e"]
+    assert all(not isinstance(cb, SimpleCallback) for cb in task.dag_callbacks)
+
+
+def test_an_error_edge_mid_arm_is_kept() -> None:
+    spec = parse_mermaid_dag(
+        'flowchart TD\n A["a"] -->> X["x"]\n X --> Y["y"]\n Y --o C["c"]\n X -.-> E["e"]\n'
+    )[0].to_spec()
+    fanout = spec.dag_callbacks[0]
+    assert isinstance(fanout, DynamicFanOutCallback)
+    (chain,) = fanout.arm_root.dag_callbacks
+    assert chain.error_callback is not None
+    assert chain.error_callback.name == "e"
+
+
+def test_a_nested_fanout_mid_arm_is_accepted() -> None:
+    """X --> B; B -->> ...: B is X's chain terminal, and its collector closes the arm."""
+    spec = parse_mermaid_dag("""
+    flowchart TD
+        A["split"] -->> X["prepare"]
+        X --> B["fan_again"]
+        B -->> Y["leaf"]
+        Y --o IC["inner_collect"]
+        IC --o OC["outer_collect"]
+    """)[0].to_spec()
+    outer = spec.dag_callbacks[0]
+    assert isinstance(outer, DynamicFanOutCallback)
+    assert outer.arm_root.name == "prepare"
+    assert outer.collector.name == "outer_collect"
+    (to_b,) = outer.arm_root.dag_callbacks
+    assert isinstance(to_b, SimpleCallback)
+    inner = to_b.task.dag_callbacks[0]
+    assert isinstance(inner, DynamicFanOutCallback)
+    assert inner.collector.name == "inner_collect"
+
+
+def test_converging_per_item_branches_inside_an_arm_are_not_a_fan_in() -> None:
+    """Only one candidate runs per item, so 'M' has one parent per arm instance."""
+    spec = parse_mermaid_dag("""
+    flowchart TD
+        A["fetch"] -->> R{"route_by_region"}
+        R --> US["process:us"]
+        R --> EU["process:eu"]
+        US --> M["merge_record"]
+        EU --> M
+        M --o C["aggregate"]
+    """)[0].to_spec()
+    fanout = spec.dag_callbacks[0]
+    assert isinstance(fanout, DynamicFanOutCallback)
+    for candidate in fanout.arm_router.candidates:
+        (cb,) = candidate.dag_callbacks
+        assert isinstance(cb, SimpleCallback)
+        assert cb.task.name == "merge_record"
+
+
+def test_a_router_branch_through_a_fanout_converges_as_an_alternative() -> None:
+    """The fan-out's collector is in branch B, so C and S are alternatives into D."""
+    spec = parse_mermaid_dag("""
+    flowchart TD
+        A["classify"] --> R{"route_by_size"}
+        R --> B["split"]
+        R --> S["small"]
+        B -->> X["part"]
+        X --o C["collect"]
+        C --> D["report"]
+        S --> D
+    """)[0].to_spec()
+    (router_cb,) = spec.dag_callbacks
+    assert isinstance(router_cb, RouterCallback)
+    small = next(c for c in router_cb.router.candidates if c.name == "small")
+    assert [type(c) for c in small.dag_callbacks] == [SimpleCallback]
+
+
 # ── Generator — dynamic fan-out (-->> / --o) ────────────────────────────────
 
 
@@ -1100,3 +1292,43 @@ def test_generator_fanout_expanded_nested_no_spurious_edge() -> None:
     inner_cb2 = outer_cb2.arm_root.dag_callbacks[0]
     assert isinstance(inner_cb2, DynamicFanOutCallback)
     assert inner_cb2.collector.name == "aggregate_batch"
+
+
+# ── joins and error paths ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "diagram",
+    [
+        pytest.param(
+            'flowchart TD\n A["a"] --> B["b"]\n A -.-> E["e"]\n E --> C["c"]\n B --> C\n',
+            id="error-path-and-success-path",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] --> B["b"]\n X["x"] --> Y["y"]\n A -.-> E["e"]\n X -.-> F["f"]\n'
+            ' E --> C["c"]\n F --> C\n',
+            id="two-different-failures",
+        ),
+    ],
+)
+def test_a_join_mixing_an_error_path_with_anything_else_is_rejected(diagram: str) -> None:
+    """
+    An error path runs only if its source fails, so a join over it cannot be sized.
+
+    This used to parse, with the join's set silently sized to the other predecessors:
+    the error path's close was a no-op and the join never ran on failure.
+    """
+    with pytest.raises(MermaidParseError, match="conditional predecessor"):
+        parse_mermaid_dag(diagram)
+
+
+def test_a_join_wholly_inside_one_error_path_is_accepted() -> None:
+    (root,) = parse_mermaid_dag(
+        'flowchart TD\n A["a"] --> B["b"]\n A -.-> E["e"]\n E --> E1["e1"]\n E --> E2["e2"]\n'
+        ' E1 --> K["k"]\n E2 --> K\n'
+    )
+    (chain,) = root.to_spec().dag_callbacks
+    assert chain.error_callback is not None
+    branches = {c.task.name: c.task for c in chain.error_callback.dag_callbacks}
+    assert set(branches) == {"e1", "e2"}
+    assert all(isinstance(b.dag_callbacks[0], FanInCallback) for b in branches.values())

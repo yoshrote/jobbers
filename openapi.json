@@ -1957,12 +1957,16 @@
                 },
                 {
                   "$ref": "#/components/schemas/RouterCallback"
+                },
+                {
+                  "$ref": "#/components/schemas/ErrorCallback"
                 }
               ],
               "discriminator": {
                 "propertyName": "type",
                 "mapping": {
                   "dynamic_fanout": "#/components/schemas/DynamicFanOutCallback",
+                  "error": "#/components/schemas/ErrorCallback",
                   "fan_in": "#/components/schemas/FanInCallback",
                   "router": "#/components/schemas/RouterCallback",
                   "simple": "#/components/schemas/SimpleCallback"
@@ -2121,11 +2125,6 @@
             "title": "Fan In Ttl",
             "default": 86400
           },
-          "propagate_fan_in": {
-            "type": "boolean",
-            "title": "Propagate Fan In",
-            "default": true
-          },
           "error_callback": {
             "anyOf": [
               {
@@ -2142,7 +2141,26 @@
           "collector"
         ],
         "title": "DynamicFanOutCallback",
-        "description": "Declarative dynamic fan-out driven by the dispatcher task's result data.\n\nThe processor reads arm parameters from the dispatcher task's results and\nspawns one arm instance per entry.\n\n``arm_root`` is a template ``DAGTaskSpec`` for the root of each arm chain.\nEach entry in ``dispatcher.results[items_key]`` (a list of dicts) is\nshallow-merged into the arm root's parameters (entry values take precedence\nover the template's static parameters).\n\n``collector`` is submitted once all arm terminals have completed (fan-in).\n\n``propagate_fan_in`` mirrors the same field on ``DynamicFanOut``: when\n``True`` (the default), if this dispatcher is itself an arm of an outer\nfan-in, the outer fan-in responsibility is transferred to ``collector``\nso the outer fan-in waits for the collector rather than the dispatcher.\n\nThis callback type is produced by the mermaid parser when it encounters a\n``-->>`` fan-out edge.  Task functions that need runtime control over arm\nstructure should continue to use ``DynamicFanOut`` / ``TaskResult`` instead."
+        "description": "Declarative dynamic fan-out driven by the dispatcher task's result data.\n\nThe processor reads arm parameters from the dispatcher task's results and\nspawns one arm instance per entry.\n\n``arm_root`` is a template ``DAGTaskSpec`` for the root of each arm chain.\nEach entry in ``dispatcher.results[items_key]`` (a list of dicts) is\nshallow-merged into the arm root's parameters (entry values take precedence\nover the template's static parameters).\n\n``collector`` is submitted once every arm instance has finished: each instance\nis tracked as a scope (``Task.scope_id``) that closes when it has no pending\nwork left. The collector keeps its spec id; it is also the fan-out's id.\n\nThis callback type is produced by the mermaid parser when it encounters a\n``-->>`` fan-out edge.  Task functions that need runtime control over arm\nstructure should continue to use ``DynamicFanOut`` / ``TaskResult`` instead."
+      },
+      "ErrorCallback": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "error",
+            "title": "Type",
+            "default": "error"
+          },
+          "error_callback": {
+            "$ref": "#/components/schemas/DAGTaskSpec"
+          }
+        },
+        "type": "object",
+        "required": [
+          "error_callback"
+        ],
+        "title": "ErrorCallback",
+        "description": "Submit ``error_callback`` when the parent task fails permanently; nothing on success.\n\nEvery other callback carries an optional ``error_callback`` alongside its success\npath, so a node's ``-.->`` edge normally rides on one of them. A node with no\nsuccess path -- a leaf, an arm's last step, a collector with nothing after it -- has\nnothing to carry one, and this callback is how its error handler is recorded.\n``generate_error_callbacks`` treats it like any other (deduplicating by spec id), and\n``generate_callbacks`` ignores it."
       },
       "FanInCallback": {
         "properties": {
@@ -2341,6 +2359,16 @@
             "$ref": "#/components/schemas/RouterSpec"
           },
           "error_callback": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DAGTaskSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "degraded_callback": {
             "anyOf": [
               {
                 "$ref": "#/components/schemas/DAGTaskSpec"
@@ -2630,12 +2658,16 @@
                 },
                 {
                   "$ref": "#/components/schemas/RouterCallback"
+                },
+                {
+                  "$ref": "#/components/schemas/ErrorCallback"
                 }
               ],
               "discriminator": {
                 "propertyName": "type",
                 "mapping": {
                   "dynamic_fanout": "#/components/schemas/DynamicFanOutCallback",
+                  "error": "#/components/schemas/ErrorCallback",
                   "fan_in": "#/components/schemas/FanInCallback",
                   "router": "#/components/schemas/RouterCallback",
                   "simple": "#/components/schemas/SimpleCallback"
@@ -2715,6 +2747,26 @@
               }
             ],
             "title": "Dag Run Name"
+          },
+          "scope_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 26,
+                "minLength": 26,
+                "pattern": "[0-7][0123456789ABCDEFGHJKMNPQRSTVWXYZ]{25}"
+              },
+              {
+                "type": "string",
+                "maxLength": 16,
+                "minLength": 16,
+                "contentMediaType": "application/octet-stream"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope Id"
           }
         },
         "type": "object",

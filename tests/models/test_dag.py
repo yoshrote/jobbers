@@ -10,6 +10,7 @@ from jobbers.models.dag import (
     DAGTaskSpec,
     DynamicFanOut,
     DynamicFanOutCallback,
+    ErrorCallback,
     FanInCallback,
     FanInCardinalityError,
     FromParent,
@@ -394,79 +395,6 @@ def test_dag_node_fan_in_predecessors_chain_before_merge():
     assert preds[expected_key] == {b1.id, b2.id}
 
 
-# ── DAGNode.find_terminals ────────────────────────────────────────────────────
-
-
-def test_find_terminals_single_node():
-    """A node with no successors is its own terminal."""
-    node = DAGNode("task")
-    assert DAGNode.find_terminals([node]) == [node]
-
-
-def test_find_terminals_linear_chain():
-    """find_terminals follows .then() chains to the leaf node."""
-    root = DAGNode("a")
-    mid = DAGNode("b")
-    leaf = DAGNode("c")
-    root.then(mid.then(leaf))
-    assert DAGNode.find_terminals([root]) == [leaf]
-
-
-def test_find_terminals_diamond():
-    """find_terminals resolves to the merge target for a diamond sub-graph."""
-    root = DAGNode("root")
-    b1 = DAGNode("branch_1")
-    b2 = DAGNode("branch_2")
-    merger = DAGNode("merge_node")
-    root.then(b1, b2)
-    DAGNode.merge(b1, b2, into=merger)
-    assert DAGNode.find_terminals([root]) == [merger]
-
-
-def test_find_terminals_multiple_roots():
-    """Each root contributes its own terminal(s) without cross-contamination."""
-    root_a = DAGNode("a")
-    leaf_a = DAGNode("a_leaf")
-    root_a.then(leaf_a)
-    root_b = DAGNode("b")  # single-step arm
-    terminals = DAGNode.find_terminals([root_a, root_b])
-    assert {t.id for t in terminals} == {leaf_a.id, root_b.id}
-
-
-def test_find_terminals_deduplicates_shared_merge_target():
-    """Two branches that converge on the same merge node produce one terminal entry."""
-    b1 = DAGNode("b1")
-    b2 = DAGNode("b2")
-    merger = DAGNode("merger")
-    root = DAGNode("root")
-    root.then(b1, b2)
-    DAGNode.merge(b1, b2, into=merger)
-    terminals = DAGNode.find_terminals([root])
-    assert terminals == [merger]
-
-
-def test_find_terminals_treats_nested_dispatcher_as_its_own_terminal():
-    """
-    An arm that is itself a nested dispatcher is intentionally its own terminal here.
-
-    This is by design, not a gap: the outer collector's FanInCallback is wired to this
-    node provisionally; if the nested DynamicFanOutCallback's own propagate_fan_in is
-    True (the default), _handle_declarative_fanout delegates that FanInCallback to the
-    nested collector at runtime once this node actually executes and reveals its nested
-    fan-out. If propagate_fan_in is False, this node completing — not its nested tree
-    completing — is exactly what the caller asked to close the outer fan-in.
-    """
-    dispatcher = DAGNode("dispatcher")
-    dispatcher.add_fanout_callback(
-        DynamicFanOutCallback(
-            arm_root=make_spec("inner_arm"),
-            collector=make_spec("inner_collector"),
-            items_key="items",
-        )
-    )
-    assert DAGNode.find_terminals([dispatcher]) == [dispatcher]
-
-
 # ── error callbacks ───────────────────────────────────────────────────────────
 
 
@@ -685,3 +613,36 @@ def test_merge_single_predecessor_never_raises(register_collector):
 
     merged = DAGNode.merge(branch, into=collector)
     assert merged is collector
+
+
+# ── ErrorCallback (error handlers on leaf nodes) ──────────────────────────────
+
+
+def test_on_error_gives_a_leaf_an_error_callback():
+    leaf = DAGNode("leaf")
+    handler = DAGNode("handler")
+    leaf.on_error(handler)
+    (cb,) = leaf.to_spec().dag_callbacks
+    assert isinstance(cb, ErrorCallback)
+    assert cb.error_callback.id == handler.id
+
+
+def test_a_fresh_copy_remaps_an_error_callback():
+    leaf = DAGNode("leaf").on_error(DAGNode("handler"))
+    spec = leaf.to_spec()
+    copied, id_map = spec.fresh_copy()
+    (cb,) = copied.dag_callbacks
+    assert isinstance(cb, ErrorCallback)
+    assert cb.error_callback.id == id_map[spec.dag_callbacks[0].error_callback.id]
+    assert cb.error_callback.id != spec.dag_callbacks[0].error_callback.id
+
+
+def test_rebuilding_a_spec_keeps_its_error_callback():
+    """`_spec_to_dag_node` rebuilds fan-out arms and collectors; their leaf handlers must survive."""
+    from jobbers.task_processor import _spec_to_dag_node
+
+    spec = DAGNode("leaf").on_error(DAGNode("handler")).to_spec()
+    rebuilt = _spec_to_dag_node(spec).to_spec()
+    (cb,) = rebuilt.dag_callbacks
+    assert isinstance(cb, ErrorCallback)
+    assert cb.error_callback.name == "handler"

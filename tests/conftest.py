@@ -18,10 +18,18 @@ from jobbers.adapters.redis import (
     RedisTaskSubmit,
 )
 from jobbers.adapters.redis_json import RedisJSONTaskState, RedisJSONTaskSubmit
-from jobbers.adapters.sql import SQLRoutingBackend
+from jobbers.adapters.sql import (
+    SQLCronDAGScheduler,
+    SQLDeadQueue,
+    SQLRoutingBackend,
+    SQLTaskScheduler,
+    SQLTaskState,
+    SQLTaskSubmit,
+)
+from jobbers.constants import DAG_RUN_TRACKING_VERSION
 from jobbers.migrations.runner import run_migrations
 from jobbers.models.cron_dag import CronDAGEntry
-from jobbers.models.dag import DAGRunDetail, DagRunStatus
+from jobbers.models.dag import DAGRunDetail, DagRunStatus, ScopeCloseResult
 from jobbers.models.queue_config import QueueConfig
 from jobbers.models.task import Task
 from jobbers.models.task_status import TaskStatus
@@ -79,6 +87,8 @@ class DummyTaskState:
         self._cancelling: set[ULID] = set()
         # (dag_run_id, task_id, closed) for every register_dag_run_task call.
         self.registered_dag_run_tasks: list[tuple[ULID, ULID, bool]] = []
+        # Every scope operation, in call order (see the scope methods below).
+        self.scope_calls: list[tuple[object, ...]] = []
 
     # ── TaskStateProtocol: reads ──────────────────────────────────────────────
 
@@ -191,6 +201,38 @@ class DummyTaskState:
     async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int = 86400) -> None:
         """No-op: saga-mode tests exercising this only assert on the task-save/enqueue sequence."""
 
+    # Arm-instance scopes: recorded, not modelled. Scope semantics (counts, terminals,
+    # cascade) are covered against the real adapters in test_task_state_common.py; an
+    # orchestration test only needs to see that the calls were made.
+    async def get_dag_run_tracking_version(self, dag_run_id: ULID) -> int | None:
+        return DAG_RUN_TRACKING_VERSION
+
+    async def init_fanout(self, dag_run_id: ULID, fanout: object, ttl: int = 86400) -> None:
+        self.scope_calls.append(("init_fanout", dag_run_id, fanout))
+
+    async def register_scope_tasks(
+        self,
+        dag_run_id: ULID,
+        scope_id: ULID,
+        task_ids: list[ULID],
+        *,
+        registrant: ULID | None,
+        fired_by: ULID | None = None,
+    ) -> None:
+        self.scope_calls.append(("register", scope_id, list(task_ids), registrant, fired_by))
+
+    async def close_scope_task(
+        self, dag_run_id: ULID, scope_id: ULID, task_id: ULID, *, terminal_id: ULID | None
+    ) -> ScopeCloseResult:
+        self.scope_calls.append(("close", scope_id, task_id, terminal_id))
+        return ScopeCloseResult(remaining=1)
+
+    async def get_fanout_terminals(self, dag_run_id: ULID, fanout_id: ULID) -> list[ULID]:
+        return []
+
+    async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
+        self.scope_calls.append(("reopen", scope_id, task_id))
+
     async def ensure_index(self) -> None:
         raise NotImplementedError("DummyTaskState.ensure_index")
 
@@ -295,11 +337,6 @@ class AtomicDummyTaskState(DummyTaskState):
     ) -> None:
         """Record membership as the unstaged call does, so either mode is assertable the same way."""
         self.registered_dag_run_tasks.append((dag_run_id, task_id, closed))
-
-    async def delegate_fan_in(
-        self, dag_run_id: ULID, fan_in_key: str, old_id: object, new_id: object
-    ) -> None:
-        pass  # no in-memory fan-in tracking; tests that exercise this go through real adapters
 
 
 class DummyTaskSubmit:
@@ -591,6 +628,33 @@ async def state_manager_real_ta(redis, dummy_routing_backend):
         dead_queue=RedisDeadQueue(redis, task_state),
         task_scheduler=RedisTaskScheduler(redis, task_state, dummy_routing_backend.get_all_queues),
         cron_dag_scheduler=RedisCronDAGScheduler(redis),
+        cancellation_bus=RedisCancellationBus(redis),
+        routing_notifications=RedisRoutingNotifications(redis),
+    )
+    sm.get_queue_config = sm.routing.get_queue_config
+    sm.get_queues = sm.routing.get_queues
+    sm.get_all_queues = sm.routing.get_all_queues
+    return sm
+
+
+@pytest_asyncio.fixture
+async def state_manager_sql(redis, dummy_routing_backend, session_factory):
+    """
+    StateManager backed by the SQL adapters over in-memory SQLite.
+
+    The SQL counterpart of ``state_manager_real_ta``: real row locks, real transactions,
+    real scope tables. Every store is SQL, so it runs in atomic pipeline mode, as an
+    all-SQL deployment does. The cancellation bus and routing notifications stay on
+    FakeRedis; there are no SQL implementations of those.
+    """
+    task_state = SQLTaskState(session_factory)
+    sm = StateManager(
+        dummy_routing_backend,
+        task_state=task_state,
+        task_submit=SQLTaskSubmit(session_factory),
+        dead_queue=SQLDeadQueue(session_factory),
+        task_scheduler=SQLTaskScheduler(session_factory, dummy_routing_backend.get_all_queues),
+        cron_dag_scheduler=SQLCronDAGScheduler(session_factory),
         cancellation_bus=RedisCancellationBus(redis),
         routing_notifications=RedisRoutingNotifications(redis),
     )

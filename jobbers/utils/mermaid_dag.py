@@ -133,6 +133,7 @@ from jobbers.models.dag import (
     DAGNode,
     DAGTaskSpec,
     DynamicFanOutCallback,
+    ErrorCallback,
     FanInCallback,
     RouterCallback,
     RouterSpec,
@@ -175,6 +176,20 @@ class FanInEdge(NamedTuple):
 
     src: str
     dst: str
+
+
+class _Arm(NamedTuple):
+    """
+    A fan-out's arm: the subgraph between its ``-->>`` and its ``--o`` collector.
+
+    ``entries`` are the arm roots (the ``-->>`` target, or a per-item router's
+    candidates); ``members`` are the task nodes in this arm's scope, which excludes
+    any nested fan-out's own arm but includes that nested fan-out's collector.
+    """
+
+    entries: list[str]
+    collector: str
+    members: set[str]
 
 
 # ── Regex patterns ─────────────────────────────────────────────────────────────
@@ -577,6 +592,23 @@ def _validate_router_edges(
                 "all-or-nothing: a routing failure abandons the whole fan-out. Put the "
                 "'-.->' on the dispatcher instead to handle the dispatcher's own failure."
             )
+        # A degraded node is owned by its router the same way a candidate is: its ULID is
+        # pre-assigned and it is submitted only when that router falls back. A second
+        # router (or any task) pointing at it would submit the same id again, and making
+        # that safe would need an implicit fan-in nobody declared. Two routers that both
+        # want a fallback get one degraded node each.
+        for did in sorted(e.dst for e in error_edges if e.src == rid):
+            others = sorted(
+                f"'{src}' ({arrow})"
+                for src, dst, arrow in all_edges
+                if dst == did and not (src == rid and arrow == "-.->")
+            )
+            if others:
+                raise MermaidParseError(
+                    f"Degraded node '{did}' of router '{rid}' also has incoming edge(s) from "
+                    f"{', '.join(others)}. A degraded node is submitted only when its router "
+                    "falls back; give each router its own degraded node."
+                )
         # Likewise a candidate is submitted only by its router, under an id the router
         # pre-assigns. Any other path into it would submit that same id a second time.
         for cid in candidates:
@@ -765,61 +797,6 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
     for rid, cand_ids in router_candidates.items():
         _check_candidate_uniqueness(rid, [dag_nodes[c] for c in cand_ids])
 
-    router_edges: set[tuple[str, str]] = {
-        (e.src, e.dst) for e in success_edges if e.src in router_ids or e.dst in router_ids
-    }
-
-    # Tag every node reachable from a candidate with the (router, candidate)
-    # branch it belongs to. Two nodes tagged with different candidates of the
-    # same router are mutually exclusive -- only one of them ever runs -- which
-    # is what lets converging branches skip fan-in promotion below.
-    branch_tags: dict[str, set[tuple[str, str]]] = {}
-    for rid, cand_ids in router_candidates.items():
-        for cid in cand_ids:
-            seen: set[str] = set()
-            frontier = [cid]
-            while frontier:
-                nid = frontier.pop()
-                if nid in seen:
-                    continue
-                seen.add(nid)
-                branch_tags.setdefault(nid, set()).add((rid, cid))
-                frontier.extend(e.dst for e in success_edges if e.src == nid and e.src not in router_ids)
-
-    # Nodes that are part of a fanout arm subgraph: arm roots and any nodes reachable
-    # from them via --> edges up to (but not including) the collector.
-    # A '-->>' edge into a router makes that router's candidates the arm roots.
-    arm_root_ids: set[str] = set()
-    for fo in fanout_edges:
-        if fo.dst in router_ids:
-            arm_root_ids.update(router_candidates[fo.dst])
-        else:
-            arm_root_ids.add(fo.dst)
-    collector_ids: set[str] = {fi.dst for fi in fanin_edges}
-
-    # Identify arm-internal edges: --> edges whose source is an arm root or
-    # reachable from one, and whose destination is not a collector.
-    # We do a BFS from each arm root through --> edges to find all arm nodes.
-    arm_node_ids: set[str] = set(arm_root_ids)
-    changed = True
-    while changed:
-        changed = False
-        for edge in success_edges:
-            if edge.src in arm_node_ids and edge.dst not in collector_ids:
-                if edge.dst not in arm_node_ids:
-                    arm_node_ids.add(edge.dst)
-                    changed = True
-
-    # Compute in-degrees for fan-in detection among non-arm, non-fanout edges.
-    # Router selection edges are excluded: a candidate's predecessor is the
-    # router, which is not a task and never decrements a fan-in set.
-    predecessors: dict[str, list[str]] = {nid: [] for nid in all_ids}
-    for edge in success_edges:
-        if (edge.src, edge.dst) in router_edges:
-            continue
-        if edge.src not in arm_node_ids and edge.dst not in arm_node_ids:
-            predecessors[edge.dst].append(edge.src)
-
     # Build error-callback map: source → error target (at most one per source).
     error_map: dict[str, str] = {}
     for edge in error_edges:
@@ -829,10 +806,178 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
             )
         error_map[edge.src] = edge.dst
 
-    # Fan-in collectors: destinations with ≥ 2 incoming non-arm success edges --
-    # except where every predecessor is a distinct branch of the same router.
-    # Those are mutually exclusive: exactly one runs, so promoting them to a
-    # fan-in would leave the collector waiting on branches that never execute.
+    # Each router's parent, and each parent's routers in declaration order. A '-->' into a
+    # rhombus is simple mode (a router takes exactly one incoming edge, see
+    # _validate_router_edges); a per-item router is reached by '-->>' instead and becomes
+    # its fan-out's arm router.
+    router_parents: dict[str, str] = {e.dst: e.src for e in success_edges if e.dst in router_ids}
+    router_children: dict[str, list[str]] = {}
+    for rid, parent_id in router_parents.items():
+        router_children.setdefault(parent_id, []).append(rid)
+
+    # Chain successors: the task nodes a node's own '-->' edges point at. Selection edges
+    # into a router are not chain edges -- the router's candidates are reached through it.
+    chain_successors: dict[str, list[str]] = {nid: [] for nid in all_ids}
+    for edge in success_edges:
+        if edge.src not in router_ids and edge.dst not in router_ids:
+            chain_successors[edge.src].append(edge.dst)
+
+    # ── Fan-out arms ──────────────────────────────────────────────────────────
+    # Everything between a '-->>' and its '--o' is the arm: a subgraph instantiated once
+    # per item at runtime. Each arm is a scope of its own, and the rules about what may
+    # cross its boundary are checked against scopes below rather than shape by shape.
+    #
+    # An arm is found by walking from its entry -- the '-->>' target, or a per-item
+    # router's candidates -- through '-->' and '-.->' edges. A nested dispatcher inside
+    # the arm is one compound node: its own arm is a separate (inner) scope, and the walk
+    # resumes at its collector, which belongs to this arm. '--o' edges are the exits.
+    arms: dict[str, _Arm] = {}
+    arms_in_progress: set[str] = set()
+
+    def _arm(dispatcher_id: str) -> _Arm:
+        if dispatcher_id in arms:
+            return arms[dispatcher_id]
+        if dispatcher_id in arms_in_progress:
+            raise MermaidParseError(f"Fan-out from '{dispatcher_id}' feeds back into its own arm.")
+        arms_in_progress.add(dispatcher_id)
+        fo = fanout_dispatchers[dispatcher_id]
+        entries = router_candidates[fo.dst] if fo.dst in router_ids else [fo.dst]
+        members: dict[str, None] = {}
+        collectors: set[str] = set()
+        for entry in entries:
+            entry_collectors: set[str] = set()
+            frontier = [entry]
+            while frontier:
+                nid = frontier.pop()
+                if nid in fanin_map:
+                    entry_collectors.add(fanin_map[nid].dst)
+                if nid in members:
+                    continue
+                members[nid] = None
+                if nid in error_map:
+                    frontier.append(error_map[nid])
+                frontier.extend(chain_successors[nid])
+                # A router inside the arm is part of the arm: its candidates (and its
+                # degraded node) run in the same arm instance. At runtime the chosen
+                # candidate is registered in the instance's scope before the router's
+                # parent closes, so the collector waits for the routed branch too.
+                for rid in router_children.get(nid, []):
+                    frontier.extend(router_candidates[rid])
+                    if rid in error_map:
+                        frontier.append(error_map[rid])
+                # A nested fan-out is one compound step of this arm: its own arm is a
+                # separate scope, and its collector belongs to this one, so the walk
+                # resumes there. Its collector is pending in this arm's instance until it
+                # has run, which keeps the arm open; work after the dispatcher or after
+                # the collector is ordinary work in this arm.
+                if nid in fanout_dispatchers:
+                    frontier.append(_arm(nid).collector)
+            if not entry_collectors:
+                raise MermaidParseError(
+                    f"Fan-out from '{dispatcher_id}' has no '--o'' fan-in boundary edge"
+                    + (f" on the arm starting at '{entry}'" if len(entries) > 1 else "")
+                    + ". Add a '--o' edge from the arm terminal to a collector node."
+                )
+            collectors |= entry_collectors
+        if len(collectors) > 1:
+            raise MermaidParseError(
+                f"Fan-out from '{dispatcher_id}' reaches different collectors "
+                f"{sorted(collectors)}. Every path through an arm must end at the same "
+                "'--o' collector."
+            )
+        (collector_id,) = collectors
+        if collector_id in members:
+            raise MermaidParseError(
+                f"Collector '{collector_id}' is reached by a '-->' edge from inside the arm of "
+                f"'{dispatcher_id}'. Arm nodes reach their collector only through '--o'."
+            )
+        arms_in_progress.discard(dispatcher_id)
+        arms[dispatcher_id] = _Arm(entries, collector_id, set(members))
+        return arms[dispatcher_id]
+
+    # scope: task node -> the dispatcher whose arm it is in (innermost); absent = top level.
+    scope: dict[str, str] = {}
+    for dispatcher_id in fanout_dispatchers:
+        for nid in _arm(dispatcher_id).members:
+            owner = scope.setdefault(nid, dispatcher_id)
+            if owner != dispatcher_id:
+                raise MermaidParseError(
+                    f"Node '{nid}' is in the arms of both '{owner}' and '{dispatcher_id}'. "
+                    "Each fan-out needs its own arm nodes."
+                )
+
+    def _where(nid: str) -> str:
+        return f"the arm of '{scope[nid]}'" if nid in scope else "the top level"
+
+    # The only ways into an arm are its '-->>' and out of it its '--o'. Any other edge
+    # across the boundary has no meaning -- an arm is cloned per item, so an edge between
+    # it and a node outside would join one node to N copies -- and was silently dropped.
+    for src, dst, arrow in [(e.src, e.dst, "-->") for e in success_edges] + [
+        (e.src, e.dst, "-.->") for e in error_edges
+    ]:
+        if src in router_ids or dst in router_ids:
+            continue
+        if scope.get(src) != scope.get(dst):
+            raise MermaidParseError(
+                f"Edge '{src} {arrow} {dst}' crosses a fan-out arm boundary ('{src}' is in "
+                f"{_where(src)}, '{dst}' in {_where(dst)}). An arm is entered only by "
+                "'-->>' and left only by '--o'."
+            )
+    for fi in fanin_edges:
+        if fi.src not in scope:
+            raise MermaidParseError(
+                f"'{fi.src} --o {fi.dst}' is not inside a fan-out arm. '--o' closes an arm started by '-->>'."
+            )
+
+    # ── Fan-in classification ─────────────────────────────────────────────────
+    # Tag every node on a *conditional* path -- one that runs only in some outcomes -- with
+    # the (decision, branch) it belongs to:
+    #
+    # - a router's candidate: (router, candidate). Two nodes tagged with different
+    #   candidates of the same router are mutually exclusive -- only one of them ever runs
+    #   -- which is what lets converging branches skip fan-in promotion below.
+    # - an error path: (f"-.->{source}", handler). It runs only if its source fails, so a
+    #   join mixing it with anything else cannot be sized: in `A --> B; A -.-> E; E --> C;
+    #   B --> C`, C's set would wait for one of B and E forever. Before this tag existed,
+    #   the set was silently sized to the success path alone and E's close was a no-op.
+    #   A decision key per source keeps two different error paths from being mistaken for
+    #   alternatives of one decision.
+    #
+    # A dispatcher is followed through to its collector: the fan-out runs only if its
+    # branch does.
+    branch_tags: dict[str, set[tuple[str, str]]] = {}
+
+    def _tag_branch(decision: str, branch: str) -> None:
+        seen: set[str] = set()
+        frontier = [branch]
+        while frontier:
+            nid = frontier.pop()
+            if nid in seen:
+                continue
+            seen.add(nid)
+            branch_tags.setdefault(nid, set()).add((decision, branch))
+            frontier.extend(chain_successors[nid])
+            if nid in fanout_dispatchers:
+                frontier.append(arms[nid].collector)
+
+    for rid, cand_ids in router_candidates.items():
+        for cid in cand_ids:
+            _tag_branch(rid, cid)
+    for src, handler in error_map.items():
+        if src not in router_ids:  # a router's '-.->' is its degraded path, not an error path
+            _tag_branch(f"-.->{src}", handler)
+
+    # Predecessors over chain edges. Every chain edge joins two nodes in one scope (checked
+    # above), so this one map and one classification cover the top level and every arm.
+    predecessors: dict[str, list[str]] = {nid: [] for nid in all_ids}
+    for src, succs in chain_successors.items():
+        for dst in succs:
+            predecessors[dst].append(src)
+
+    # Fan-in collectors: destinations with ≥ 2 predecessors -- except where every
+    # predecessor is a distinct branch of the same router. Those are mutually exclusive:
+    # exactly one runs, so promoting them to a fan-in would leave the collector waiting on
+    # branches that never execute. Inside an arm, that is converging per-item branches.
     fan_in_collectors: set[str] = set()
     for dst, srcs in predecessors.items():
         if len(srcs) < 2:
@@ -844,9 +989,9 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
             conditional = sorted(src for src in srcs if src in branch_tags)
             other = sorted(set(srcs) - set(conditional))
             raise MermaidParseError(
-                f"Node '{dst}' mixes router branch predecessor(s) {conditional} with "
-                f"{other or 'other router branches'}. A fan-in set cannot be sized when "
-                "its predecessors are not all guaranteed to run."
+                f"Node '{dst}' mixes conditional predecessor(s) {conditional} -- on a router "
+                f"branch or an error path -- with {other or 'other conditional branches'}. A "
+                "fan-in set cannot be sized when its predecessors are not all guaranteed to run."
             )
         fan_in_collectors.add(dst)
 
@@ -857,97 +1002,27 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
     for dst in fan_in_collectors:
         validate_fan_in_cardinality(tuple(dag_nodes[src] for src in predecessors[dst]), dag_nodes[dst])
 
-    # Wire non-arm success edges.
-    for edge in success_edges:
-        if (edge.src, edge.dst) in router_edges:
-            continue  # selection edges become RouterCallbacks below
-        if edge.src in arm_node_ids or edge.dst in arm_node_ids:
-            continue  # arm-internal edges are wired into the arm spec below
-        error_nid = error_map.get(edge.src)
+    # An error callback normally rides on another callback -- a chain successor, a
+    # fan-out or a router. A node with none of those (a leaf, an arm's last step, a
+    # collector with nothing after it) gets an ErrorCallback of its own instead, so its
+    # '-.->' edge is never dropped.
+    for edge in error_edges:
+        src = edge.src
+        if src in router_ids:
+            continue  # a router's degraded edge
+        if not (chain_successors[src] or src in fanout_dispatchers or src in router_children):
+            dag_nodes[src].on_error(dag_nodes[edge.dst])
+
+    # ── Wiring ────────────────────────────────────────────────────────────────
+    # Chain edges are live references (`.then()` / `merge()`), so their order is free.
+    for src, succs in chain_successors.items():
+        error_nid = error_map.get(src)
         on_error = dag_nodes[error_nid] if error_nid else None
-        if edge.dst in fan_in_collectors:
-            DAGNode.merge(dag_nodes[edge.src], into=dag_nodes[edge.dst], on_error=on_error)
-        else:
-            dag_nodes[edge.src].then(dag_nodes[edge.dst], on_error=on_error)
-
-    # Wire arm-internal success edges.
-    arm_predecessors: dict[str, list[str]] = {nid: [] for nid in arm_node_ids}
-    for edge in success_edges:
-        if (edge.src, edge.dst) in router_edges:
-            continue
-        if edge.src in arm_node_ids and edge.dst in arm_node_ids:
-            arm_predecessors[edge.dst].append(edge.src)
-
-    arm_fan_in_collectors: set[str] = {dst for dst, srcs in arm_predecessors.items() if len(srcs) >= 2}
-    for dst in arm_fan_in_collectors:
-        validate_fan_in_cardinality(tuple(dag_nodes[src] for src in arm_predecessors[dst]), dag_nodes[dst])
-    for edge in success_edges:
-        if (edge.src, edge.dst) in router_edges:
-            continue
-        if edge.src not in arm_node_ids or edge.dst not in arm_node_ids:
-            continue
-        error_nid = error_map.get(edge.src)
-        on_error = dag_nodes[error_nid] if error_nid else None
-        if edge.dst in arm_fan_in_collectors:
-            DAGNode.merge(dag_nodes[edge.src], into=dag_nodes[edge.dst], on_error=on_error)
-        else:
-            dag_nodes[edge.src].then(dag_nodes[edge.dst], on_error=on_error)
-
-    # Build DynamicFanOutCallback on each dispatcher node.
-    # The arm_root spec and collector spec are serialised from their DAGNodes.
-    #
-    # For nested fanouts (arm_root is itself a dispatcher) two things are required:
-    #
-    # 1. Collector finding: the outer collector is found by following the --o chain —
-    #    inner_terminal --o inner_collector --o outer_collector.
-    # 2. Processing order: inner dispatchers must be processed before outer ones so that
-    #    arm_root.to_spec() captures the inner DynamicFanOutCallback already added to
-    #    the arm_root DAGNode.
-    def _find_arm_collector(arm_root_id: str) -> str | None:
-        # If arm_root is also a dispatcher, find its inner collector then follow the
-        # next --o edge to reach this dispatcher's outer collector.
-        if arm_root_id in fanout_dispatchers:
-            inner_root = fanout_dispatchers[arm_root_id].dst
-            inner_col = _find_arm_collector(inner_root)
-            if inner_col is not None and inner_col in fanin_map:
-                return fanin_map[inner_col].dst
-            return None
-        # Non-dispatcher arm root: BFS through success edges to find the terminal
-        # with a --o edge into a collector.
-        bfs_seen: set[str] = set()
-        queue = [arm_root_id]
-        while queue:
-            node = queue.pop(0)
-            if node in bfs_seen:
-                continue
-            bfs_seen.add(node)
-            if node in fanin_map and fanin_map[node].dst in collector_ids:
-                return fanin_map[node].dst
-            for edge in success_edges:
-                if edge.src == node and edge.dst not in collector_ids:
-                    queue.append(edge.dst)
-        return None
-
-    def _topo_dispatchers() -> list[str]:
-        """Return dispatcher IDs innermost-first so arm_root.to_spec() sees nested callbacks."""
-        result: list[str] = []
-        visiting: set[str] = set()
-        done: set[str] = set()
-
-        def _visit(did: str) -> None:
-            if did in done or did in visiting:
-                return
-            visiting.add(did)
-            arm_root_id = fanout_dispatchers[did].dst
-            if arm_root_id in fanout_dispatchers:
-                _visit(arm_root_id)
-            visiting.discard(did)
-            done.add(did)
-            result.append(did)
-
-        for did in fanout_dispatchers:
-            _visit(did)
-        return result
+        for dst in succs:
+            if dst in fan_in_collectors:
+                DAGNode.merge(dag_nodes[src], into=dag_nodes[dst], on_error=on_error)
+            else:
+                dag_nodes[src].then(dag_nodes[dst], on_error=on_error)
 
     def _router_spec(rid: str) -> RouterSpec:
         """Serialise a router node and its candidate subtrees."""
@@ -959,102 +1034,72 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
             candidates=[dag_nodes[cid].to_spec() for cid in router_candidates[rid]],
         )
 
-    for dispatcher_id in _topo_dispatchers():
-        fo = fanout_dispatchers[dispatcher_id]
-        # A '-->>' into a router routes each item individually; the candidates
-        # are the possible arm roots. Collector discovery starts from whichever
-        # of them is present, since all candidates must reach the same collector.
-        arm_search_id = router_candidates[fo.dst][0] if fo.dst in router_ids else fo.dst
-        collector_id = _find_arm_collector(arm_search_id)
-        if collector_id is None:
-            raise MermaidParseError(
-                f"Fan-out from '{dispatcher_id}' has no '--o'' fan-in boundary edge. "
-                "Add a '--o' edge from the arm terminal to a collector node."
-            )
-        if fo.dst in router_ids:
-            for cid in router_candidates[fo.dst]:
-                if _find_arm_collector(cid) != collector_id:
-                    raise MermaidParseError(
-                        f"Router '{fo.dst}' routes a fan-out whose candidates reach different "
-                        "collectors. Every candidate's arm must end at the same '--o' collector."
-                    )
-        collector_node = dag_nodes[collector_id]
-        error_nid = error_map.get(dispatcher_id)
-        on_error_spec = dag_nodes[error_nid].to_spec() if error_nid else None
-        cb = DynamicFanOutCallback(
-            arm_root=None if fo.dst in router_ids else dag_nodes[fo.dst].to_spec(),
-            arm_router=_router_spec(fo.dst) if fo.dst in router_ids else None,
-            collector=collector_node.to_spec(),
-            items_key=fo.items_key,
-            error_callback=on_error_spec,
-        )
-        dag_nodes[dispatcher_id].add_fanout_callback(cb)
-
-    # Simple-mode routers: a plain '-->' into a rhombus node. A router takes exactly one
-    # incoming edge (_validate_router_edges), so a '-->' into one is unambiguously simple
-    # mode -- a per-item router is reached by '-->>' and handled as an arm router above.
+    # Fan-out and router callbacks are not live: each *snapshots* the nodes it carries with
+    # `to_spec()`. So they are attached bottom-up -- a node's callbacks only once
+    # everything downstream of it is finished -- and a snapshot cannot miss a callback
+    # attached later, whatever order the diagram declares its edges in.
     #
-    # The two '-.->' edges in play here are different obligations and both are carried:
-    # the parent's own ('A -.-> E') fires when A fails permanently, in which case the
-    # routing never ran at all; the router's ('R -.-> D') fires when the routing itself
-    # fails after A completed. Folding them into one field made 'A -.-> E' unreachable
-    # and made E stand in for a failed *routing*, which is not what the edge says.
-    simple_router_edges = [e for e in success_edges if e.dst in router_ids]
+    # The two '-.->' edges in play on a router are different obligations and both are
+    # carried: the parent's own ('A -.-> E') fires when A fails permanently, in which case
+    # the routing never ran at all; the router's ('R -.-> D') fires when the routing
+    # itself fails after A completed.
+    def _downstream(nid: str) -> list[str]:
+        out = list(chain_successors[nid])
+        if nid in error_map:
+            out.append(error_map[nid])
+        if nid in fanout_dispatchers:
+            arm = arms[nid]
+            out += [*arm.entries, arm.collector]
+        for rid in router_children.get(nid, []):
+            out += router_candidates[rid]
+            if rid in error_map:
+                out.append(error_map[rid])
+        return out
 
-    def _branch_nodes(nid: str, seen: set[str]) -> None:
-        """Collect every node reachable from *nid*, descending through nested routers."""
-        if nid in seen:
+    finished: set[str] = set()
+    finishing: set[str] = set()
+
+    def _finish(nid: str) -> None:
+        if nid in finished:
             return
-        seen.add(nid)
-        if nid in router_ids:
-            for cid in router_candidates[nid]:
-                _branch_nodes(cid, seen)
-            return
-        for e in success_edges:
-            if e.src == nid:
-                _branch_nodes(e.dst, seen)
-
-    def _candidate_subtree(rid: str) -> set[str]:
-        seen: set[str] = set()
-        for cid in router_candidates[rid]:
-            _branch_nodes(cid, seen)
-        return seen
-
-    # Routers must be wired innermost-first, for the same reason dispatchers are
-    # (_topo_dispatchers): `_router_spec` snapshots each candidate with `to_spec()`, so a
-    # router hanging off a candidate has to be attached to that candidate's DAGNode
-    # *before* the enclosing router's snapshot is taken. Wired in edge order instead, an
-    # outer router declared first captured its candidates while they were still bare, and
-    # the nested router vanished from the submitted spec -- no parse error, no rhombus in
-    # the rendered diagram, just a branch that stopped at the candidate.
-    #
-    # Nesting depth is how many other routers' candidate subtrees a router's parent sits
-    # in; `_candidate_subtree` descends through nested routers, so a doubly-nested router
-    # counts both ancestors and still sorts ahead of its parent. The sort is stable, so
-    # siblings keep declaration order.
-    subtrees = {e.dst: _candidate_subtree(e.dst) for e in simple_router_edges}
-    nesting_depth = {
-        e.dst: sum(1 for rid, nodes in subtrees.items() if rid != e.dst and e.src in nodes)
-        for e in simple_router_edges
-    }
-    for edge in sorted(simple_router_edges, key=lambda e: -nesting_depth[e.dst]):
-        parent_error_nid = error_map.get(edge.src)
-        degraded_nid = error_map.get(edge.dst)
-        dag_nodes[edge.src].add_router_callback(
-            RouterCallback(
-                router=_router_spec(edge.dst),
-                error_callback=dag_nodes[parent_error_nid].to_spec() if parent_error_nid else None,
-                degraded_callback=dag_nodes[degraded_nid].to_spec() if degraded_nid else None,
+        if nid in finishing:
+            raise MermaidParseError(f"Cycle through node '{nid}'. A DAG cannot loop back on itself.")
+        finishing.add(nid)
+        for child in _downstream(nid):
+            _finish(child)
+        error_nid = error_map.get(nid)
+        if nid in fanout_dispatchers:
+            fo = fanout_dispatchers[nid]
+            dag_nodes[nid].add_fanout_callback(
+                DynamicFanOutCallback(
+                    arm_root=None if fo.dst in router_ids else dag_nodes[fo.dst].to_spec(),
+                    arm_router=_router_spec(fo.dst) if fo.dst in router_ids else None,
+                    collector=dag_nodes[arms[nid].collector].to_spec(),
+                    items_key=fo.items_key,
+                    error_callback=dag_nodes[error_nid].to_spec() if error_nid else None,
+                )
             )
-        )
+        for rid in router_children.get(nid, []):
+            degraded_nid = error_map.get(rid)
+            dag_nodes[nid].add_router_callback(
+                RouterCallback(
+                    router=_router_spec(rid),
+                    error_callback=dag_nodes[error_nid].to_spec() if error_nid else None,
+                    degraded_callback=dag_nodes[degraded_nid].to_spec() if degraded_nid else None,
+                )
+            )
+        finishing.discard(nid)
+        finished.add(nid)
 
-    # Roots: dispatcher nodes and top-level nodes with no incoming non-arm success edges
-    # that are not error targets and not arm nodes and not collectors. Router nodes and
-    # everything inside a router branch are excluded -- a branch is submitted by the
-    # router at runtime, never as a DAG root.
-    error_targets: set[str] = set(error_map.values())
-    excluded = arm_node_ids | collector_ids | error_targets | router_ids | set(branch_tags)
-    roots = [dag_nodes[nid] for nid in all_ids if not predecessors.get(nid) and nid not in excluded]
+    for nid in all_ids:
+        _finish(nid)
+
+    # Roots: top-level nodes with no predecessors that are not a collector, an error
+    # target, or inside a router branch -- a branch is submitted by its router at runtime,
+    # an error target by its source's failure, a collector by its fan-out.
+    collector_ids = {arm.collector for arm in arms.values()}
+    excluded = collector_ids | set(error_map.values()) | set(branch_tags) | set(scope)
+    roots = [dag_nodes[nid] for nid in all_ids if not predecessors[nid] and nid not in excluded]
 
     if not roots:
         raise MermaidParseError(
@@ -1150,11 +1195,30 @@ def dag_spec_to_mermaid(
 
         arm_successors = [cb for cb in s.dag_callbacks if isinstance(cb, (SimpleCallback, FanInCallback))]
         nested_fanouts = [cb for cb in s.dag_callbacks if isinstance(cb, DynamicFanOutCallback)]
+        routers = [cb for cb in s.dag_callbacks if isinstance(cb, RouterCallback)]
 
-        if not arm_successors and not nested_fanouts:
+        # A leaf's own error handler: not a successor, so the node is still the arm's leaf.
+        for err_cb in (cb for cb in s.dag_callbacks if isinstance(cb, ErrorCallback)):
+            _add_edge(sid, str(err_cb.error_callback.id), "-.->")
+            _walk(err_cb.error_callback)
+
+        if not arm_successors and not nested_fanouts and not routers:
             # Leaf: arm ends here — connect to the outer collector.
             _add_edge(sid, str(collector.id), "--o")
             return
+
+        # A router inside the arm: its candidates (and degraded node) are arm paths that
+        # end at this arm's collector, exactly like chain successors.
+        for router_cb in routers:
+            _emit_router(sid, router_cb.router, "-->")
+            if router_cb.error_callback is not None:
+                _add_edge(sid, str(router_cb.error_callback.id), "-.->")
+                _walk(router_cb.error_callback)
+            if router_cb.degraded_callback is not None:
+                _add_edge(str(router_cb.router.id), str(router_cb.degraded_callback.id), "-.->")
+                _walk_arm(router_cb.degraded_callback, collector)
+            for candidate in router_cb.router.candidates:
+                _walk_arm(candidate, collector)
 
         for arm_cb in arm_successors:
             child_id = str(arm_cb.task.id)
@@ -1286,6 +1350,11 @@ def dag_spec_to_mermaid(
                     _walk_compact_arm(cb.arm_root)
                     _add_edge(arm_id, col_id, "--o")
                 _walk(cb.collector)
+                continue
+
+            if isinstance(cb, ErrorCallback):
+                _add_edge(sid, str(cb.error_callback.id), "-.->")
+                _walk(cb.error_callback)
                 continue
 
             if not isinstance(cb, (SimpleCallback, FanInCallback)):

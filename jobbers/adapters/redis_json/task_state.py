@@ -25,6 +25,7 @@ from jobbers.adapters.redis_json._helpers import (
     _pack,
     _set_schema_version,
 )
+from jobbers.constants import DAG_RUN_TRACKING_VERSION
 from jobbers.models.dag import DAGRunDetail, DagRunStatus, DAGRunSummary
 from jobbers.models.task import PaginationOrder, Task, TaskPagination
 
@@ -234,6 +235,7 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
                 "completed": 0,
                 "failed": 0,
                 "degraded": 0,
+                "tracking_version": DAG_RUN_TRACKING_VERSION,
             },
             nx=True,
         )
@@ -316,6 +318,13 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
             task_ids=task_ids,
         )
 
+    async def get_dag_run_tracking_version(self, dag_run_id: ULID) -> int | None:
+        """Return the run's ``tracking_version`` meta field, or None if absent."""
+        meta = await self.data_store.json().get(self.DAG_RUN_META(dag_run_id=dag_run_id))
+        if not isinstance(meta, dict) or meta.get("tracking_version") is None:
+            return None
+        return int(meta["tracking_version"])
+
     async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
         """Idempotently record that cancellation was requested for this run (JSON.SET NX)."""
         now = dt.datetime.now(dt.UTC).timestamp()
@@ -358,6 +367,7 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
             pipe.delete(self.DAG_RUN_CLOSED(dag_run_id=dag_run_id))
             pipe.delete(self.DAG_RUN_FANIN(dag_run_id=dag_run_id))
             pipe.delete(self.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id))
+            pipe.delete(*self._scope_keys(dag_run_id))
             pipe.delete(self.DAG_RUN_META(dag_run_id=dag_run_id))
         await pipe.execute()
 

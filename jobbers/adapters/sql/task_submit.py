@@ -13,6 +13,7 @@ from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from jobbers.adapters.sql.task_state import _row_to_task, _task_to_row, _upsert_task
+from jobbers.constants import DAG_RUN_TRACKING_VERSION
 from jobbers.migrations.schema import (
     dag_run_pending,
     dag_runs,
@@ -52,8 +53,10 @@ async def _register_dag_run(session: AsyncSession, task: Task) -> None:
                 status=DagRunStatus.RUNNING.value,
                 completed_count=0,
                 failed_count=0,
+                tracking_version=DAG_RUN_TRACKING_VERSION,
             )
         )
+    already_member = False
     async with session.begin_nested() as sp:
         try:
             await session.execute(
@@ -61,6 +64,15 @@ async def _register_dag_run(session: AsyncSession, task: Task) -> None:
             )
         except IntegrityError:
             await sp.rollback()
+            already_member = True
+    if already_member:
+        # A task resubmitted after it closed -- an error handler re-fired by a second
+        # failure of its source -- is pending again, as on Redis.
+        await session.execute(
+            update(dag_run_pending)
+            .where(dag_run_pending.c.dag_run_id == dag_run_id_str, dag_run_pending.c.task_id == task_id_str)
+            .values(closed=False)
+        )
 
 
 class SQLTaskSubmit:

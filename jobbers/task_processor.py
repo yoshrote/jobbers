@@ -1,7 +1,7 @@
 import asyncio
 import datetime as dt
 import logging
-from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, cast, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, get_args, get_origin, get_type_hints
 
 from opentelemetry import metrics
 from ulid import ULID
@@ -13,7 +13,10 @@ from jobbers.models.dag import (
     DAGTaskSpec,
     DynamicFanOut,
     DynamicFanOutCallback,
+    ErrorCallback,
     FanInCallback,
+    FanoutInit,
+    FanoutInstance,
     FromParent,
     RouterCallback,
     RouterPlaceholderParams,
@@ -32,7 +35,6 @@ from jobbers.state_manager import (
     CancelReason,
     StaleTaskCancelledError,
     StateManager,
-    TaskRateLimitedError,
     UserCancellationError,
 )
 from jobbers.utils.di import DependencyResolver
@@ -57,9 +59,10 @@ def _spec_to_dag_node(root: DAGTaskSpec) -> DAGNode:
     Walks all ``SimpleCallback`` and ``FanInCallback`` entries recursively,
     creates one ``DAGNode`` per spec (preserving its pre-assigned ULID), and
     wires them with ``.then()`` / ``DAGNode.merge()`` to match the original
-    graph structure.  ``DynamicFanOutCallback`` entries are reattached as-is
-    via ``add_fanout_callback`` (not recursed into) — nested declarative
-    fanouts are driven by the processor when those tasks execute.
+    graph structure.  ``DynamicFanOutCallback`` and ``RouterCallback`` entries are
+    reattached as-is (not recursed into) — nested declarative fan-outs and routers
+    are driven by the processor when those tasks execute. Dropping them here is
+    what made a router on a fan-out's collector vanish at runtime.
     """
     # First pass: collect every reachable spec and create a matching DAGNode.
     all_specs: dict[ULID, DAGTaskSpec] = {}
@@ -77,6 +80,8 @@ def _spec_to_dag_node(root: DAGTaskSpec) -> DAGNode:
                 _collect(cb.task)
                 if cb.error_callback:
                     _collect(cb.error_callback)
+            elif isinstance(cb, ErrorCallback):
+                _collect(cb.error_callback)
 
     _collect(root)
 
@@ -94,6 +99,10 @@ def _spec_to_dag_node(root: DAGTaskSpec) -> DAGNode:
                 fan_in_preds.setdefault(cb.task.id, []).append(_FanInPred(node, err_node))
             elif isinstance(cb, DynamicFanOutCallback):
                 node.add_fanout_callback(cb)
+            elif isinstance(cb, RouterCallback):
+                node.add_router_callback(cb)
+            elif isinstance(cb, ErrorCallback):
+                node.on_error(all_nodes[cb.error_callback.id])
 
     for collector_id, preds in fan_in_preds.items():
         collector_node = all_nodes[collector_id]
@@ -251,6 +260,8 @@ async def submit_router_choice(
     parent: Task,
     router: RouterSpec,
     chosen: DAGTaskSpec,
+    *,
+    registrant: ULID,
 ) -> Task:
     """
     Submit the candidate a router picked, initialising any fan-ins inside that branch.
@@ -260,7 +271,8 @@ async def submit_router_choice(
     picking the same candidate writes the same task id.
 
     Shared by the inline path (``TaskProcessor._handle_router``) and the
-    ``jobbers__rerun_router`` system task.
+    ``jobbers__rerun_router`` system task. *registrant* is the task the choice counts as a
+    successor of in its arm scope: the parent inline, the re-running task on a resume.
     """
     task = parent._build_callback_task(chosen, [parent.id])
     # Fan-in sets inside the chosen branch are initialised now rather than at
@@ -276,7 +288,7 @@ async def submit_router_choice(
         await asyncio.gather(
             *(state_manager.init_fan_in(task.dag_run_id, key, ids) for key, ids in fan_ins.items())
         )
-    await state_manager.submit_tasks_batch([task])
+    await state_manager.submit_in_scope([task], registrant=registrant)
     return task
 
 
@@ -327,6 +339,7 @@ def build_router_placeholder(
         parent_ids=[parent.id],
         dag_run_id=parent.dag_run_id,
         dag_run_name=parent.dag_run_name,
+        scope_id=parent.scope_id,
         task_config=get_task_config(RERUN_ROUTER_TASK, 0),
     )
     placeholder.errors.append(str(exc))
@@ -587,54 +600,106 @@ class TaskProcessor:
             # bookkeeping (finalize_dag_run_task) still runs normally afterwards.
             return
 
-        # Each of this task's fan-in obligations can be handed to exactly one successor,
-        # and `delegated` is the record of which have gone. A fan-out collector, a router
-        # placeholder and a degraded node all want to take one over, and more than one of
-        # them can occur on a single task -- two routers, or a fan-out plus a failing
-        # router. Letting a second successor claim a key already claimed is silently
-        # broken rather than noisy: `delegate_fan_in` is a no-op once the parent's id is
-        # gone from the set, so the second successor ends up holding the FanInCallback
-        # without being a member, and the collector fires early on an incomplete
-        # `parent_ids`. So every handler below is told what is still *unclaimed* and
-        # reports back what it took.
-        fan_in_cbs = [c for c in task.dag_callbacks if isinstance(c, FanInCallback)]
-        delegated: set[str] = set()
-
-        def unclaimed() -> list[FanInCallback]:
-            return [c for c in fan_in_cbs if c.fan_in_key not in delegated]
-
-        # Handle declarative DynamicFanOutCallbacks embedded in the task spec.
-        # These are produced by the mermaid parser; task functions that return
-        # DynamicFanOut directly use the dynamic_fanout path below instead.
+        # Declarative DynamicFanOutCallbacks embedded in the task spec are produced by the
+        # mermaid parser; task functions that return DynamicFanOut directly use the
+        # dynamic_fanout path instead. Neither touches this task's own join obligations:
+        # an edge out of a dispatcher means "after the dispatcher", like any other edge.
         for cb in task.dag_callbacks:
             if isinstance(cb, DynamicFanOutCallback):
-                claimable = unclaimed() if cb.propagate_fan_in else []
-                delegated |= await self._handle_declarative_fanout(task, cb, claimable)
+                await self._handle_declarative_fanout(task, cb)
 
         if dynamic_fanout is not None:
-            claimable = unclaimed() if dynamic_fanout.propagate_fan_in else []
-            await self._handle_dynamic_fanout(task, dynamic_fanout, claimable)
-            delegated |= {c.fan_in_key for c in claimable}
+            await self._handle_dynamic_fanout(task, dynamic_fanout)
 
-        # Router callbacks: run the router and submit whichever candidate it picks. A
-        # router that fails hands its branch to a placeholder or a degraded node, which
-        # takes over this task's fan-in obligation -- those keys come back here so
-        # generate_callbacks below doesn't also try to discharge them.
+        # Router callbacks: run the router and submit whichever candidate it picks, or a
+        # placeholder / degraded node if it fails. Each is just more work in this task's
+        # scope; none of them takes over anything from this task.
         for cb in task.dag_callbacks:
             if isinstance(cb, RouterCallback):
-                delegated |= await self._handle_router(task, cb, unclaimed())
+                await self._handle_router(task, cb)
 
         if task.has_callbacks():
-            callbacks = await task.generate_callbacks(
-                self.state_manager.task_state, skip_fan_in_keys=frozenset(delegated)
-            )
-            await self.state_manager.submit_tasks_batch(callbacks)
+            callbacks = await task.generate_callbacks(self.state_manager.task_state)
+            await self.state_manager.submit_in_scope(callbacks, registrant=task.id)
+
+        # Last, once everything this task spawned is registered: close it in its arm
+        # scope. Here rather than in finalize_dag_run_task, because closing the last open
+        # instance submits the fan-out's collector, and the collector must be pending in
+        # the run before this task closes out of it -- or the run could see zero pending
+        # tasks and be marked complete and swept with the collector still to come.
+        await self._close_in_scope(task)
 
     async def post_process_error(self, task: Task) -> None:
-        """Submit error callback tasks for a permanently-failed task."""
+        """
+        Submit error callback tasks for a permanently-failed task.
+
+        Inside a fan-out arm the error callbacks are registered in the failed task's scope,
+        tagged with the failure that fired them, and with no registrant: the failed task
+        never closes (it is stuck), so the arm stays open until the run is resumed. An
+        error handler reacts to the failure; it does not resolve it.
+        """
         error_callbacks = task.generate_error_callbacks()
-        if error_callbacks:
-            await self.state_manager.submit_tasks_batch(error_callbacks)
+        if not error_callbacks:
+            return
+        # Joins on an error path are initialised when the path fires, as a router's chosen
+        # branch initialises its own when it is chosen: an error path may never run, and
+        # it may run again after a resume, re-initialising (resetting) the same sets.
+        if task.dag_run_id is not None:
+            error_specs = [cb.error_callback for cb in task.dag_callbacks if cb.error_callback is not None]
+            fan_ins: dict[str, set[ULID]] = {}
+            for spec in {s.id: s for s in error_specs}.values():
+                for key, ids in collect_fan_in_keys(spec).items():
+                    fan_ins.setdefault(key, set()).update(ids)
+            await asyncio.gather(
+                *(self.state_manager.init_fan_in(task.dag_run_id, key, ids) for key, ids in fan_ins.items())
+            )
+        await self.state_manager.submit_in_scope(error_callbacks, registrant=None, fired_by=task.id)
+
+    async def _close_in_scope(self, task: Task) -> None:
+        """
+        Close a completed task in its fan-out arm scope, and submit the collector it finishes.
+
+        The task becomes one of the arm's terminals -- a parent of the fan-out's collector
+        -- unless it spawned a successor in the arm (the storage tracks that from
+        registration) or it feeds an explicit join, whose collector continues its path.
+
+        A ``jobbers__rerun_router`` task whose router declined reports the router's parent
+        as the terminal instead of itself: the parent's results are what reached the end
+        of that path, exactly as when the router declines inline.
+        """
+        if task.scope_id is None or task.dag_run_id is None:
+            return
+        feeds_join = any(isinstance(cb, FanInCallback) for cb in task.dag_callbacks)
+        terminal_id: ULID | None = None
+        if not feeds_join:
+            terminal_id = task.id
+            if task.name == RERUN_ROUTER_TASK:
+                terminal_id = RouterPlaceholderParams.model_validate(task.parameters).parent_id
+        result = await self.state_manager.close_scope_task(
+            task.dag_run_id, task.scope_id, task.id, terminal_id=terminal_id
+        )
+        if result.completed_fanout is not None:
+            await self._submit_collector(task.dag_run_id, result.completed_fanout)
+
+    async def _submit_collector(self, dag_run_id: ULID, fanout_id: ULID) -> None:
+        """
+        Submit a fan-out's collector now that every arm instance has finished.
+
+        The collector was pre-saved at dispatch (its id is the fan-out's id) and, for a
+        nested fan-out, already registered pending in the enclosing scope. Its parents are
+        the arms' terminals, in item order.
+        """
+        collector = await self.state_manager.task_state.get_task(fanout_id)
+        if collector is None:
+            logger.error(
+                "Fan-out %s in DAG run %s finished, but its pre-saved collector is gone; "
+                "it cannot be submitted.",
+                fanout_id,
+                dag_run_id,
+            )
+            return
+        collector.parent_ids = await self.state_manager.get_fanout_terminals(dag_run_id, fanout_id)
+        await self.state_manager.submit_tasks_batch([collector])
 
     async def _handle_post_process_failure(self, task: Task, exc: Exception) -> None:
         """
@@ -662,17 +727,9 @@ class TaskProcessor:
         """Thin instance wrapper over :func:`select_candidate` (kept for call-site brevity)."""
         return select_candidate(router, results, parent, mode)
 
-    async def _handle_router(
-        self, parent: Task, cb: RouterCallback, fan_in_cbs: list[FanInCallback]
-    ) -> set[str]:
+    async def _handle_router(self, parent: Task, cb: RouterCallback) -> None:
         """
         Run a router declared in a ``RouterCallback`` and submit the task it picks.
-
-        *fan_in_cbs* are the parent's fan-in obligations still unclaimed by an earlier
-        successor; only a failure uses them, to hand one branch's worth over.
-
-        Returns the set of the parent's ``fan_in_key``s that this router delegated to a
-        successor, which the caller must not then decrement itself.
 
         A ``RouterError`` is contained here rather than allowed to escape
         ``post_process``: the parent's own unrelated callbacks are none of this router's
@@ -681,18 +738,16 @@ class TaskProcessor:
         try:
             chosen = select_candidate(cb.router, parent.results, parent, mode=RouterMode.SIMPLE)
         except RouterError as exc:
-            return await self._handle_router_failure(parent, cb, exc, fan_in_cbs)
+            await self._handle_router_failure(parent, cb, exc)
+            return
         if chosen is None:
-            return set()
+            return
         try:
-            await submit_router_choice(self.state_manager, parent, cb.router, chosen)
+            await submit_router_choice(self.state_manager, parent, cb.router, chosen, registrant=parent.id)
         except RouterError as exc:
-            return await self._handle_router_failure(parent, cb, exc, fan_in_cbs)
-        return set()
+            await self._handle_router_failure(parent, cb, exc)
 
-    async def _handle_router_failure(
-        self, parent: Task, cb: RouterCallback, exc: RouterError, fan_in_cbs: list[FanInCallback]
-    ) -> set[str]:
+    async def _handle_router_failure(self, parent: Task, cb: RouterCallback, exc: RouterError) -> None:
         """
         Turn a router failure into a placeholder task, and optionally a degraded path.
 
@@ -706,61 +761,55 @@ class TaskProcessor:
         rhombus (``degraded_callback`` -- *not* the parent's own ``error_callback``, which
         belongs to a parent that failed and so never routed at all):
 
-        - no ``R -.->`` (**halt**) -- the placeholder is ``FAILED``, inherits the parent's
-          fan-in obligation, and the run becomes resumable via ``POST /dags/{id}/resume``.
-        - ``R -.->`` present (**fall back**) -- the degraded node is submitted and inherits
-          the obligation instead; the placeholder is written ``COMPLETED`` as an inert
-          record, and the run reports ``degraded``.
+        - no ``R -.->`` (**halt**) -- the placeholder is ``FAILED`` and the run becomes
+          resumable via ``POST /dags/{id}/resume``. Inside a fan-out arm it is pending in
+          the arm's scope, so the arm stays open until the resume.
+        - ``R -.->`` present (**fall back**) -- the degraded node is submitted in the
+          parent's scope; the placeholder is written ``COMPLETED`` as an inert record, and
+          the run reports ``degraded``.
 
-        Returns the parent fan_in_keys delegated away, for the caller's skip set.
+        Neither touches the parent's join obligations: those belong to the parent and are
+        discharged when it completes, whatever the router does.
         """
         router_failures.add(1, {"router": cb.router.router, "reason": exc.reason, "mode": RouterMode.SIMPLE})
         logger.warning("Router '%s' on task %s failed (%s): %s", cb.router.router, parent.id, exc.reason, exc)
         fell_back = cb.degraded_callback is not None
         placeholder = build_router_placeholder(parent, cb.router, exc, fell_back=fell_back)
 
-        # The successor that takes over the branch inherits the parent's fan-in obligation:
-        # whoever stands in for the routing must be what the collector waits on, or the
-        # collector either fires early (nothing waits) or never (parent already discharged).
-        # *fan_in_cbs* is what the caller has left unclaimed, so a second failing router on
-        # the same parent takes over nothing and the first successor stays the sole member.
-
         if not fell_back:
-            placeholder.dag_callbacks = list(fan_in_cbs)
-            await self.state_manager.record_terminal_task(placeholder)
-            await self._delegate_fan_ins(parent, placeholder.id, fan_in_cbs)
-            return {c.fan_in_key for c in fan_in_cbs}
+            await self._record_halt_placeholder(parent, placeholder)
+            return
 
         router_fallbacks.add(1, {"router": cb.router.router})
         assert cb.degraded_callback is not None  # noqa: S101 — fell_back is exactly this check
         fallback = parent._build_callback_task(cb.degraded_callback, [parent.id])
-        fallback.dag_callbacks = list(fallback.dag_callbacks) + list(fan_in_cbs)
         # Submit the degraded path *before* closing the placeholder: closing it can drive
         # the run's pending count to zero, and a zero there marks the run complete and
         # sweeps it. The fallback must already be pending when that check happens.
-        await self.state_manager.submit_tasks_batch([fallback])
-        await self._delegate_fan_ins(parent, fallback.id, fan_in_cbs)
+        await self.state_manager.submit_in_scope([fallback], registrant=parent.id)
         await self.state_manager.record_terminal_task(placeholder, outcome="degraded")
-        return {c.fan_in_key for c in fan_in_cbs}
 
-    async def _delegate_fan_ins(
-        self, parent: Task, successor_id: ULID, fan_in_cbs: list[FanInCallback]
-    ) -> None:
-        """Swap *parent* for *successor_id* in each fan-in set, so the collector waits on it."""
-        if not fan_in_cbs or parent.dag_run_id is None:
-            return
-        await asyncio.gather(
-            *(
-                self.state_manager.task_state.delegate_fan_in(
-                    parent.dag_run_id, c.fan_in_key, parent.id, successor_id
-                )
-                for c in fan_in_cbs
+    async def _record_halt_placeholder(self, parent: Task, placeholder: Task) -> None:
+        """
+        Write a FAILED placeholder, pending in the parent's arm scope if it has one.
+
+        Pending because a stuck task never closes: that is what holds the arm, and so its
+        fan-out's collector, until the run is resumed and the routing retried.
+        """
+        if parent.scope_id is not None and parent.dag_run_id is not None:
+            await self.state_manager.register_scope_tasks(
+                parent.dag_run_id, parent.scope_id, [placeholder.id], registrant=parent.id
             )
-        )
+        await self.state_manager.record_terminal_task(placeholder)
 
     async def _handle_declarative_fanout(
-        self, parent: Task, cb: DynamicFanOutCallback, fan_in_cbs: list[FanInCallback]
-    ) -> set[str]:
+        self,
+        parent: Task,
+        cb: DynamicFanOutCallback,
+        *,
+        registrant: ULID | None = None,
+        raise_router_errors: bool = False,
+    ) -> None:
         """
         Drive a declarative fan-out declared in a ``DynamicFanOutCallback``.
 
@@ -770,22 +819,17 @@ class TaskProcessor:
         each item is routed on its own, so different items can start different
         tasks on different queues. Either way the entry's params are
         shallow-merged into the chosen template (entry values win), and
-        ``cb.collector`` is used as-is for the fan-in collector.
-
-        *fan_in_cbs* are the parent's still-unclaimed fan-in obligations, which the
-        collector (or, if the routing fails, the placeholder) takes over. Returns the
-        ``fan_in_key``s actually taken, for the caller's skip set.
+        ``cb.collector`` is used as-is for the collector.
 
         A per-item routing failure abandons the **whole** fan-out -- no arms, no
         collector -- and leaves a placeholder in its stead. All-or-nothing rather than
-        per-item salvage is what makes the re-run clean: a partially submitted fan-out
-        would need the collector's set resized against arms that already exist, while
-        nothing submitted means a resume just re-drives the callback from scratch. See
-        ``_handle_per_item_router_failure``.
+        per-item salvage is what makes the re-run clean: nothing submitted means a resume
+        just re-drives the callback from scratch. See ``_handle_per_item_router_failure``.
 
-        Delegates to ``_handle_dynamic_fanout`` so that all fan-in wiring,
-        pre-save, and arm submission are handled identically to the programmatic
-        path.
+        *registrant* and *raise_router_errors* are for the ``jobbers__rerun_router`` task
+        re-driving an abandoned fan-out: the collector counts as *its* successor, and a
+        second routing failure fails that task (stuck, resumable again) rather than
+        writing a placeholder over the task that is running.
         """
         items = parent.results.get(cb.items_key)
         if not isinstance(items, list):
@@ -797,9 +841,10 @@ class TaskProcessor:
             )
             items = []
 
-        # Build arm DAGNodes, merging per-item params into the arm template.
-        arm_nodes: list[DAGNode] = []
-        for item_params in items:
+        # Build arm DAGNodes, merging per-item params into the arm template. Each keeps
+        # its item's position, which orders the collector's parents.
+        arms: list[tuple[int, DAGNode]] = []
+        for item_index, item_params in enumerate(items):
             merge_from = item_params if isinstance(item_params, dict) else {}
             if cb.arm_router is not None:
                 try:
@@ -807,7 +852,10 @@ class TaskProcessor:
                         cb.arm_router, merge_from, parent, mode=RouterMode.PER_ITEM
                     )
                 except RouterError as exc:
-                    return await self._handle_per_item_router_failure(parent, cb, exc, fan_in_cbs)
+                    if raise_router_errors:
+                        raise
+                    await self._handle_per_item_router_failure(parent, cb, exc)
+                    return
                 if template is None:
                     continue  # router declined this item; it contributes no arm
             else:
@@ -816,27 +864,23 @@ class TaskProcessor:
             cloned, _ = template.fresh_copy()
             merged_params = {**template.parameters, **merge_from}
             cloned = cloned.model_copy(update={"parameters": merged_params})
-            # Rebuild a DAGNode from the spec so _handle_dynamic_fanout can walk it.
-            arm_nodes.append(_spec_to_dag_node(cloned))
+            # Rebuild a DAGNode from the spec so the arm's own joins can be found.
+            arms.append((item_index, _spec_to_dag_node(cloned)))
 
-        collector_node = _spec_to_dag_node(cb.collector.fresh_copy()[0])
-
-        fanout = DynamicFanOut(
-            arms=arm_nodes,
-            collector=collector_node,
-            fan_in_ttl=cb.fan_in_ttl,
-            propagate_fan_in=cb.propagate_fan_in,
-        )
-        await self._handle_dynamic_fanout(parent, fanout, fan_in_cbs)
-        return {c.fan_in_key for c in fan_in_cbs}
+        # The collector keeps the ids it was given, unlike the arms. Arms are cloned
+        # because one template becomes N instances; the collector runs once per fan-out.
+        # Its ids are already unique where they need to be: a nested fan-out's spec is
+        # re-minted with every outer arm instance, and a cron run copies its whole spec.
+        # And they must not change: `submit_dag` initialises any join downstream of the
+        # collector (`C --> K; J --> K`) with the collector's spec id
+        # (`collect_fan_in_keys`), so a re-minted collector closed a set that was never
+        # initialised, and the join never fired.
+        collector_node = _spec_to_dag_node(cb.collector)
+        await self._dispatch_fanout(parent, arms, collector_node, cb.fan_in_ttl, registrant=registrant)
 
     async def _handle_per_item_router_failure(
-        self,
-        parent: Task,
-        cb: DynamicFanOutCallback,
-        exc: RouterError,
-        fan_in_cbs: list[FanInCallback],
-    ) -> set[str]:
+        self, parent: Task, cb: DynamicFanOutCallback, exc: RouterError
+    ) -> None:
         """
         Abandon a per-item fan-out whose router failed, leaving a placeholder behind.
 
@@ -845,14 +889,15 @@ class TaskProcessor:
         would have to stand in for *some* items and not others, with no collector sizable
         for the mix.
 
-        Reached before anything has been submitted -- no arm, no collector, no fan-in set
-        initialised -- so the only state this leaves is the placeholder itself. That is
-        what lets a resume re-drive the callback from the top with freshly minted ids
-        instead of reconciling against a half-built fan-out.
+        Reached before anything has been submitted -- no arm, no collector, no scope
+        recorded -- so the only state this leaves is the placeholder itself. That is what
+        lets a resume re-drive the callback from the top with freshly minted ids instead
+        of reconciling against a half-built fan-out.
 
         The placeholder carries ``cb`` so ``jobbers__rerun_router`` can rebuild the whole
-        fan-out, not just one selection, and inherits the parent's unclaimed fan-in
-        obligations exactly as the simple-mode halt placeholder does.
+        fan-out, not just one selection. In a nested fan-out it is pending in the
+        dispatcher's arm scope, holding that arm open exactly as the fan-out's collector
+        would have.
         """
         assert cb.arm_router is not None  # noqa: S101 -- only the arm_router path raises
         router_failures.add(
@@ -869,65 +914,43 @@ class TaskProcessor:
         placeholder = build_router_placeholder(
             parent, cb.arm_router, exc, fell_back=False, fanout_callback=cb
         )
-        placeholder.dag_callbacks = list(fan_in_cbs)
-        await self.state_manager.record_terminal_task(placeholder)
-        await self._delegate_fan_ins(parent, placeholder.id, fan_in_cbs)
-        return {c.fan_in_key for c in fan_in_cbs}
+        await self._record_halt_placeholder(parent, placeholder)
 
-    async def _delegate_outer_fan_in(
-        self,
-        collector_task: Task,
-        dag_run_id: ULID,
-        parent_id: ULID,
-        collector_id: ULID,
-        outer_fan_in_cbs: list[FanInCallback],
-    ) -> None:
-        """
-        Transfer outer_fan_in_cbs onto collector_task and delegate them to collector_id.
-
-        Atomically swaps parent_id for collector_id in each outer fan-in set, so the
-        outer fan-in waits for the collector rather than the task that just
-        dispatched it. No-op if outer_fan_in_cbs is empty.
-        """
-        if not outer_fan_in_cbs:
-            return
-        collector_task.dag_callbacks = list(collector_task.dag_callbacks) + cast(
-            "list[SimpleCallback | FanInCallback | DynamicFanOutCallback | RouterCallback]",
-            outer_fan_in_cbs,
-        )
-        await asyncio.gather(
-            *(
-                self.state_manager.task_state.delegate_fan_in(
-                    dag_run_id, cb.fan_in_key, parent_id, collector_id
-                )
-                for cb in outer_fan_in_cbs
-            )
-        )
-
-    async def _handle_dynamic_fanout(
-        self,
-        parent: Task,
-        fanout: DynamicFanOut,
-        outer_fan_in_cbs: list[FanInCallback],
-    ) -> None:
+    async def _handle_dynamic_fanout(self, parent: Task, fanout: DynamicFanOut) -> None:
         """
         Wire and submit a runtime fan-out produced by a task function.
 
-        Finds the terminal (leaf) nodes of each arm, calls `DAGNode.merge` to
-        attach `FanInCallback`s to those terminals, initialises all fan-in sets
-        (both intermediate sets within multi-step arms and the collector set),
-        pre-saves the collector so it exists when the first terminal finishes,
-        then submits all arm-root tasks atomically.
-
-        When *outer_fan_in_cbs* is non-empty the collector is a grandcollector:
-        those callbacks are transferred to it and the parent's ID is swapped for
-        the collector's ID in each outer fan-in set so the outer fan-in waits for
-        the grandcollector rather than this task.
-
         **Best practice:** assign arm tasks to queues without rate limiting.
         Once a DAG is executing there is no safe recourse if a submission is
-        rejected — the fan-in would be initialised but never complete.
+        rejected — the fan-out would be recorded but never complete.
         Rate limits on arm queues are bypassed with a warning logged.
+        """
+        await self._dispatch_fanout(
+            parent, list(enumerate(fanout.arms)), fanout.collector, fanout.fan_in_ttl, registrant=None
+        )
+
+    async def _dispatch_fanout(
+        self,
+        parent: Task,
+        arms: list[tuple[int, DAGNode]],
+        collector: DAGNode,
+        ttl: int,
+        *,
+        registrant: ULID | None,
+    ) -> None:
+        """
+        Dispatch a fan-out: one arm instance (scope) per arm, and the collector waiting on them.
+
+        Each arm is submitted with a fresh ``scope_id``, and everything it spawns inherits
+        it. The collector is pre-saved and recorded against the fan-out (its id is the
+        fan-out's id); ``_close_in_scope`` submits it when the last instance has no
+        pending work left, with the instances' terminals as its parents. It needs no
+        wiring to the arms, so whatever an arm does at runtime -- route, fan out again,
+        fail over to an error handler -- the collector waits for all of it.
+
+        For a nested fan-out (the dispatcher is itself in an arm) the collector is also
+        registered pending in the dispatcher's scope, which keeps the enclosing arm open
+        until this fan-out's collector has run.
         """
         # Fan-in tracking is scoped per DAG run. A task fanning out without already
         # being part of one starts a fresh run for the fanned-out sub-graph, with no
@@ -935,69 +958,47 @@ class TaskProcessor:
         # the dispatching task.
         dag_run_id = parent.dag_run_id or ULID()
         dag_run_name = parent.dag_run_name or f"{parent.name} (fan-out)"
+        registrant = registrant or parent.id
 
-        if not fanout.arms:
-            # Degenerate case: no arms — submit the collector immediately. Outer fan-in
-            # callbacks still need to be delegated to it, exactly as in the normal path
-            # below, otherwise an outer fan-in waiting on *parent* never gets closed.
-            solo = fanout.collector.to_task(dag_run_id=dag_run_id, dag_run_name=dag_run_name)
-            await self._delegate_outer_fan_in(
-                solo, dag_run_id, parent.id, fanout.collector.id, outer_fan_in_cbs
-            )
-            try:
-                await self.state_manager.submit_task(solo)
-            except TaskRateLimitedError:
-                logger.error(
-                    "Collector %s for dynamic fan-out from task %s was rejected by rate "
-                    "limiting; the fan-out cannot complete. Assign arm/collector queues "
-                    "without rate limiting.",
-                    solo.id,
-                    parent.id,
-                )
+        collector_task = collector.to_task(dag_run_id=dag_run_id, dag_run_name=dag_run_name)
+        collector_task.scope_id = parent.scope_id
+
+        if not arms:
+            # Degenerate case: no arms -- submit the collector immediately, as a plain
+            # successor of the dispatcher.
+            await self.state_manager.submit_in_scope([collector_task], registrant=registrant)
             return
 
-        # 1. Find the terminal (leaf) nodes of each arm before wiring the collector.
-        #    For single-step arms these are the arm roots themselves.
-        terminals = DAGNode.find_terminals(fanout.arms)
-
-        # 2. Collect intermediate fan-in sets within multi-step arm sub-chains.
-        #    fan_in_predecessors() walks the builder graph and returns all FanInCallback
-        #    key→predecessor-id mappings present *before* we wire the collector.
-        all_fan_ins: dict[str, set[ULID]] = {}
-        for arm in fanout.arms:
-            for k, v in arm.fan_in_predecessors().items():
-                all_fan_ins.setdefault(k, set()).update(v)
-
-        # 3. Wire the collector fan-in to the terminal nodes (not the arm roots).
-        fan_in_key = f"dag:fan-in:{fanout.collector.id}"
-        DAGNode.merge(*terminals, into=fanout.collector)
-        terminal_ids = {t.id for t in terminals}
-        all_fan_ins[fan_in_key] = terminal_ids
-
-        # 4. Build tasks: submit arm roots, collector waits for terminal IDs.
-        arm_tasks = [
-            arm.to_task(parent_id=parent.id, dag_run_id=dag_run_id, dag_run_name=dag_run_name)
-            for arm in fanout.arms
-        ]
-        collector_task = fanout.collector.to_task(dag_run_id=dag_run_id, dag_run_name=dag_run_name)
-        collector_task.parent_ids = list(terminal_ids)
-
-        # 5. Delegation: transfer outer fan-in callbacks to the collector and
-        #    atomically swap parent's ID → collector's ID in each outer fan-in set.
-        #    Outer callbacks only exist when the parent was already part of dag_run_id.
-        await self._delegate_outer_fan_in(
-            collector_task, dag_run_id, parent.id, fanout.collector.id, outer_fan_in_cbs
-        )
-
-        # 6. Initialise all fan-in sets, pre-save the collector, submit arm roots.
-        await asyncio.gather(
-            *(
-                self.state_manager.init_fan_in(dag_run_id, k, ids, ttl=fanout.fan_in_ttl)
-                for k, ids in all_fan_ins.items()
+        arm_tasks: list[Task] = []
+        instances: list[FanoutInstance] = []
+        arm_fan_ins: dict[str, set[ULID]] = {}
+        for item_index, arm in arms:
+            # Joins inside the arm template (a static fan-in within each instance).
+            for key, ids in arm.fan_in_predecessors().items():
+                arm_fan_ins.setdefault(key, set()).update(ids)
+            arm_task = arm.to_task(parent_id=parent.id, dag_run_id=dag_run_id, dag_run_name=dag_run_name)
+            arm_task.scope_id = ULID()
+            arm_tasks.append(arm_task)
+            instances.append(
+                FanoutInstance(scope_id=arm_task.scope_id, item_index=item_index, root_task_id=arm_task.id)
             )
+
+        await asyncio.gather(
+            *(self.state_manager.init_fan_in(dag_run_id, k, ids, ttl=ttl) for k, ids in arm_fan_ins.items())
         )
-        # Pre-save the collector so it exists in the store when the first terminal completes.
+        # Pre-save the collector: _submit_collector reads it back when the fan-out finishes.
         await self.state_manager.save_task(collector_task)
+        await self.state_manager.init_fanout(
+            dag_run_id,
+            FanoutInit(
+                fanout_id=collector_task.id,
+                parent_scope_id=parent.scope_id,
+                registrant=registrant,
+                instances=tuple(instances),
+            ),
+            ttl=ttl,
+            new_run=parent.dag_run_id is None,
+        )
 
         # Warn if any arm queue has rate limiting — we bypass it below.
         arm_queues = list({at.queue for at in arm_tasks})

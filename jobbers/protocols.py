@@ -39,7 +39,14 @@ if TYPE_CHECKING:
     from ulid import ULID
 
     from jobbers.models.cron_dag import CronDAGEntry
-    from jobbers.models.dag import DAGRunDetail, DagRunOutcome, DAGRunPagination, DAGRunSummary
+    from jobbers.models.dag import (
+        DAGRunDetail,
+        DagRunOutcome,
+        DAGRunPagination,
+        DAGRunSummary,
+        FanoutInit,
+        ScopeCloseResult,
+    )
     from jobbers.models.queue_config import QueueConfig
     from jobbers.models.task import Task, TaskPagination
     from jobbers.models.task_status import TaskStatus
@@ -234,7 +241,16 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     # Task blob CRUD
     async def save_task(self, task: Task) -> None: ...
     async def get_task(self, task_id: ULID) -> Task | None: ...
-    async def get_tasks_bulk(self, task_ids: list[ULID]) -> list[Task | None]: ...
+    async def get_tasks_bulk(self, task_ids: list[ULID]) -> list[Task | None]:
+        """
+        Fetch several tasks at once: one entry per requested id, **in request order**.
+
+        A missing task is ``None`` in its position. The order is relied on:
+        ``Task.parent_results()`` follows it, and ``FromParent(many=True)`` lists values
+        in that order, which is what keeps a collector's inputs in item order.
+        """
+        ...
+
     async def task_exists(self, task_id: ULID) -> bool: ...
     async def get_active_tasks(self, queues: set[str]) -> list[Task]: ...
     def get_stale_tasks(self, queues: set[str], stale_time: dt.timedelta) -> AsyncGenerator[Task, None]: ...
@@ -278,22 +294,97 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     ) -> None: ...
     async def fan_in_complete(self, dag_run_id: ULID, fan_in_key: str, task_id: ULID) -> int: ...
     async def get_fan_in_members(self, dag_run_id: ULID, fan_in_key: str) -> list[ULID]: ...
-    async def delegate_fan_in(self, dag_run_id: ULID, fan_in_key: str, old_id: ULID, new_id: ULID) -> None:
-        """
-        Atomically replace *old_id* with *new_id* in the tracking and permanent members data for *fan_in_key*.
-
-        Used when a dynamic fanout arm itself returns a nested ``DynamicFanOut``
-        with ``propagate_fan_in=True``: the arm's ID is swapped for the
-        grandcollector's ID so the outer fan-in waits for the grandcollector.
-        """
-        ...
-
     async def dag_run_fan_in_alive(self, dag_run_id: ULID) -> bool:
-        """Whether this run's fan-in tracking is still present (not expired/swept)."""
+        """
+        Whether this run's fan-in and arm-scope tracking is still present (not expired/swept).
+
+        True if either kind of tracking exists: a run whose fan-outs have no explicit join
+        records scopes but no fan-in sets, and is just as resumable.
+        """
         ...
 
     async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int = 86400) -> None:
-        """Extend (never shrink) this run's fan-in tracking TTL. No-op if it doesn't exist."""
+        """Extend (never shrink) this run's fan-in and scope tracking TTL. No-op if it doesn't exist."""
+        ...
+
+    # Arm-instance scopes. Each fan-out arm instance is a scope (Task.scope_id); a fan-out
+    # completes when every one of its instances has no pending task left, and its
+    # collector's parents are the tasks that ended each instance (its "terminals"). Only
+    # tasks *inside* a fan-out arm have a scope; the top level of a run is tracked by the
+    # run's own pending set, so none of these are called with a None scope.
+    async def get_dag_run_tracking_version(self, dag_run_id: ULID) -> int | None:
+        """
+        Return the run's tracking version, written when the run was created.
+
+        ``None`` when the run has no version recorded -- it predates versioning, or is not
+        registered at all. Callers go through ``StateManager.require_scope_tracking``, which
+        treats that as an error rather than guessing at a legacy path.
+        """
+        ...
+
+    async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int = 86400) -> None:
+        """
+        Record a dispatching fan-out: its open-instance count, and one scope per instance.
+
+        Each instance starts with its root task pending. When ``fanout.parent_scope_id`` is
+        set (a nested fan-out), the collector is also registered pending in that scope,
+        with ``fanout.registrant`` marked as having a successor -- that is what keeps the
+        enclosing arm open until this fan-out's collector has run. One transaction.
+        """
+        ...
+
+    async def register_scope_tasks(
+        self,
+        dag_run_id: ULID,
+        scope_id: ULID,
+        task_ids: list[ULID],
+        *,
+        registrant: ULID | None,
+        fired_by: ULID | None = None,
+    ) -> None:
+        """
+        Mark *task_ids* pending in *scope_id*. Called before they are submitted.
+
+        *registrant* is the task that spawned them; it is marked as having a successor so
+        that its own close does not record it as a terminal. ``None`` for error callbacks,
+        whose source failed and never closes.
+
+        *fired_by* is set for an error callback: the failed task whose failure fired it. A
+        terminal recorded for such a task is dropped again when that source is retried
+        (``reopen_scope_task``).
+
+        Idempotent per task while it is pending. A task that already closed in the scope
+        is pending again -- an error handler re-fired by a second failure.
+        """
+        ...
+
+    async def close_scope_task(
+        self, dag_run_id: ULID, scope_id: ULID, task_id: ULID, *, terminal_id: ULID | None
+    ) -> ScopeCloseResult:
+        """
+        Close *task_id* in its scope, recording a terminal if it ended its path.
+
+        The task is recorded as a terminal -- under *terminal_id*, usually its own id --
+        unless it was marked as a registrant. ``terminal_id=None`` means it is never a
+        terminal (a task feeding an explicit join). When the scope's pending count reaches
+        zero, its fan-out's open-instance count drops; the close that takes that to zero
+        reports the fan-out in ``completed_fanout``. Atomic, and idempotent: closing a task
+        that is not pending reports ``remaining=-1`` and changes nothing.
+        """
+        ...
+
+    async def get_fanout_terminals(self, dag_run_id: ULID, fanout_id: ULID) -> list[ULID]:
+        """Return the fan-out's terminals in item order, then id order within an instance: the collector's parents."""
+        ...
+
+    async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
+        """
+        Prepare a stuck task in *scope_id* to be retried by a resume.
+
+        Drops the terminals recorded for error callbacks it fired (they stop being the
+        arm's outputs once the failure is being retried) and clears any registrant mark
+        left from its failed attempt. The task itself never closed, so it is still pending.
+        """
         ...
 
     # DAG run index
@@ -575,11 +666,10 @@ class AtomicDagRunProtocol(AtomicDagRunTerminalProtocol, Protocol):  # pragma: n
     single pipelined round trip instead of two separate EVALSHA calls.
 
     Not part of AtomicTaskStateProtocol itself -- an adapter can be atomic-pipeline-
-    eligible (stage_save, stage_requeue, etc.) without implementing this. SQL's
-    close_dag_run_task takes a row lock as a mutex and reports -1 for a task that was
-    not pending; reproducing that as a staged op is a change to the run-completion and
-    sweep path, so SQLTaskState implements only the narrower
-    AtomicDagRunTerminalProtocol above.
+    eligible (stage_save, stage_requeue, etc.) without implementing this. All three
+    task-state adapters implement it. The staged close's result must be
+    ``[removed, remaining]`` (``[0, -1]`` when the task was not pending), which is what
+    StateManager reads back from the transaction's result list.
     """
 
     async def stage_close_dag_run_task(

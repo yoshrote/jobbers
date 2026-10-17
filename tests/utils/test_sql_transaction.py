@@ -92,3 +92,19 @@ async def test_execute_with_no_staged_ops_is_a_noop(session_factory):
     batch = SQLTransactionBatch(session_factory)
     result = await batch.execute()
     assert result == []
+
+
+@pytest.mark.asyncio
+async def test_execute_returns_one_result_per_staged_op(session_factory):
+    """Like a Redis pipeline: staged ops' return values come back in staging order."""
+    batch = SQLTransactionBatch(session_factory)
+
+    async def _nothing(s):
+        return None
+
+    async def _value(s):
+        return [1, 0]
+
+    batch.add_op(_nothing)
+    batch.add_op(_value)
+    assert await batch.execute() == [None, [1, 0]]

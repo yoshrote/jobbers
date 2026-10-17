@@ -317,7 +317,13 @@ flowchart TD
     D --o C
 ```
 
-`B` dispatches an inner fan-out over `R`.  `R` instances fan into `D` (inner collector); `D` instances fan into `C` (outer collector).  `propagate_fan_in=True` (the default) ensures `D` does not decrement the outer fan-in set until its own inner arms complete.
+`B` dispatches an inner fan-out over `R`.  `R` instances fan into `D` (inner collector); `D` instances fan into `C` (outer collector).  Each outer arm instance stays open until its `D` has run, so `C` waits for every inner fan-out.
+
+A nested fan-out can sit anywhere in its arm. It can come later in the chain
+(`A -->> X; X --> B; B -->> R; R --o D; D --o C`); `B` can have other successors beside its fan-out
+(`B --> Q`); and work can follow the inner collector (`D --> Z; Z --o C`). The outer collector waits for
+all of it, because each arm instance is tracked as a unit: it is finished when nothing in it is still
+running or waiting to run.
 
 ### Node IDs in live diagrams
 
@@ -328,7 +334,17 @@ In system-generated diagrams (task detail view), arm nodes are expanded with the
 - Each dispatcher node may have **at most one** `-->>` edge.  Multiple fan-out edges from the same source are rejected with a parse error.
 - Each arm terminal may have **at most one** `--o` edge.
 - `--o` cannot be used as a generic Mermaid circle-head arrow in Jobbers diagrams; it always means "fan-in boundary".
-- Error callbacks (`-.->`) on the dispatcher work as normal.  Per-arm error callbacks are not expressible in the diagram; use the Python `DynamicFanOut` / `DAGNode` API directly if per-arm error handling is needed.
+- An arm is its own scope: everything reachable from the `-->>` target through `-->` and `-.->`
+  edges, up to the `--o` edges. The arm is entered only by its `-->>` and left only by `--o`. Any
+  other edge across that boundary is a parse error, for example `Z --> Y` from outside into the arm,
+  or `X --> C` from an arm node to the collector. Each arm is cloned once per item, so an edge
+  between it and an outside node has no meaning.
+- Every `--o` leaving one arm must reach the same collector. A node belongs to at most one arm, so
+  two fan-outs cannot share arm nodes. `--o` outside an arm is a parse error.
+- Error callbacks (`-.->`) work on any node: the dispatcher, any node inside an arm (including its
+  last step), and a collector. Inside an arm, the error handler runs inside that arm instance. As for
+  any failure in an arm, the arm stays open until the failed task is resumed; see
+  [When an arm fails](dag-composition.md#when-an-arm-fails).
 
 ---
 
@@ -459,6 +475,33 @@ The router receives one item at a time. Returning `None` for an item drops it â€
 no arm. `C`'s fan-in is sized from the arms actually spawned, so it still fires exactly once. Every
 candidate's arm must terminate at the same `--o` collector.
 
+### Routers and fan-outs together
+
+Outside an arm, a router and a fan-out compose freely:
+
+| Shape | Example |
+| ----- | ------- |
+| Route after a fan-out completes | `A -->> X; X --o C; C --> R; R --> D` |
+| Fan out from a router's choice | `A --> R; R --> B; B -->> X; X --o C` |
+| Route on a fan-out's error node | `A -->> X; X --o C; A -.-> E; E --> R` |
+| Fan out from a degraded node | `R -.-> D; D -->> X; X --o C` |
+| Route after a nested fan-out's outer collector | `A -->> B; B -->> X; X --o IC; IC --o OC; OC --> R` |
+
+Edge declaration order does not matter. **Inside an arm**, routers work too:
+
+| Shape | Example |
+| ----- | ------- |
+| Route each item into its arm (per-item) | `A -->> R; R --> US; R --> EU; US --o C; EU --o C` |
+| Route partway through an arm | `A -->> X; X --> R; R --> F; R --> S; F --o C; S --o C` |
+
+The collector waits for whichever branch each arm's router picked. If a router inside an arm
+declines (returns `None`), that arm ends at the router's parent, and the parent's results are what the
+collector receives for it.
+
+**An edge out of a dispatcher means "after the dispatcher"**, like any other edge. In
+`B -->> X; X --o C; B --> J`, `J` runs as soon as `B` completes, alongside the fan-out, and reads
+`B`'s results. To make something wait for the fan-out, start its edge at the collector: `C --> J`.
+
 ### Failure handling
 
 A router that raises, is unregistered, or makes a selection matching zero or several candidates
@@ -515,6 +558,11 @@ for some items and not others.
   parent its own router node.
 - A candidate's only incoming edge is its router's. Another path into it (`A --> B`, `A -->> B`,
   `X --o B`, `X -.-> B` where `B` is a candidate) is a parse error for the same reason.
+- A degraded node's only incoming edge is its router's `-.->`. Two routers cannot share one
+  (`R1 -.-> D; R2 -.-> D`), and neither can a router and a task (`R -.-> D; X --> D` or `X -.-> D`):
+  `D`'s id is pre-assigned, so two failures would submit it twice, and making that safe would need an
+  implicit fan-in. Draw one degraded node per router. Together with the candidate rule, this means no
+  task is reachable from two routers, whether as a choice or as a fallback.
 - Candidates must be tasks: router chaining (`R1 --> R2`) is not supported. A candidate may itself
   feed a router (`R1 --> B; B --> R2`) â€” that is a task between the two, not chaining, and nests to
   any depth.
@@ -533,13 +581,15 @@ for some items and not others.
 | Feature | Status |
 | ------- | ------ |
 | Multiple `-.->` error edges from the same source node | **Parse error.** The parser rejects diagrams with more than one error edge per source. |
-| Per-arm error callbacks | **Not expressible.** Use the `DAGNode` API directly. |
+| An edge crossing a fan-out arm boundary, other than `-->>` in and `--o` out | **Parse error.** An arm is cloned per item. |
 | Multiple arm template chains from one dispatcher | **Not supported.** Each dispatcher has a single arm template. |
 | Router chaining (`R1 --> R2`) | **Parse error.** Candidates must be task nodes. |
 | A router selecting several candidates | **Not supported.** One candidate, or none. |
 | A router with two incoming edges | **Parse error.** Exactly one parent; one router node per parent. |
 | A candidate with an incoming edge besides its router's | **Parse error.** It would be submitted twice. |
+| A degraded node shared by two routers, or with any other incoming edge | **Parse error.** It would be submitted twice; give each router its own degraded node. |
 | A node fed by both a router branch and an unconditional edge | **Parse error.** The fan-in set cannot be sized. |
+| A join mixing an error path with any other predecessor (`A --> B; A -.-> E; E --> C; B --> C`) | **Parse error.** An error path runs only if its source fails, so the join's set cannot be sized. A join wholly inside one error path is fine. |
 | A degraded edge on a per-item router (`A -->> R; R -.-> D`) | **Parse error.** The fan-out is all-or-nothing; see Failure handling. |
 
 ---
