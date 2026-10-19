@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import re
 from typing import Annotated
 
 import pytest
@@ -749,7 +748,6 @@ def test_parse_fanout_single_step_arm() -> None:
     assert isinstance(cb, DynamicFanOutCallback)
     assert cb.arm_root.name == "process_record"
     assert cb.collector.name == "aggregate_results"
-    assert cb.items_key == "items"
 
 
 @pytest.mark.parametrize("edge", ["A -->> B", 'A --"batches">> B'])
@@ -1302,74 +1300,6 @@ def test_generator_fanout_expanded_nested_no_spurious_edge() -> None:
     inner_cb2 = outer_cb2.arm_root.dag_callbacks[0]
     assert isinstance(inner_cb2, DynamicFanOutCallback)
     assert inner_cb2.collector.name == "aggregate_batch"
-
-
-# The line shapes frontend/src/utils/dagViews.js (parsePlanDiagram) relies on. They are
-# deliberately written out here rather than imported: a generator change that breaks one
-# must fail this test, so it gets mirrored in the JS parser.
-_CONTRACT_TASK_LINE = re.compile(r'^    (\w+)\["(.*)"\](?::::(\w+))?$')
-_CONTRACT_ROUTER_LINE = re.compile(r'^    (\w+)\{"(.*)"\}:::(\w+)$')
-_CONTRACT_EDGE_LINE = re.compile(r"^    (\w+) (==>|-->|--o|-\.->)(?:\|(\w+)\|)? (\w+)$")
-_CONTRACT_START_LINE = re.compile(r"^    (\w+)\(\((\w*)\)\)$")
-
-
-@pytest.mark.parametrize("with_statuses", [False, True])
-def test_generator_line_format_contract(with_statuses: bool) -> None:
-    """Every line the generator emits is one of the shapes the frontend parser reads."""
-    text = """
-    flowchart TD
-        A["fetch@2(limit=5, tag='a b')"]
-        start((start)) -->|heavy| A
-        R{"pick_branch(threshold=3)"}
-        B["small"]
-        C["large"]
-        D["fallback"]
-        E["on_fetch_failed"]
-        X["process_item"]
-        Y["collect"]
-        A --> R
-        R --> B
-        R -->|heavy| C
-        R -.-> D
-        A -.-> E
-        B ==> X
-        X --o Y
-    """
-    spec = parse_mermaid_dag(text)[0].to_spec()
-    statuses = {str(spec.id): TaskStatus.COMPLETED} if with_statuses else None
-    diagram = dag_spec_to_mermaid(spec, task_statuses=statuses)
-
-    lines = diagram.splitlines()
-    assert lines[0] == "flowchart TD"
-    kinds: dict[str, int] = {"task": 0, "router": 0, "start": 0, "edge": 0, "labelled": 0, "classDef": 0}
-    for line in lines[1:]:
-        if not line.strip():
-            continue
-        if _CONTRACT_TASK_LINE.match(line):
-            kinds["task"] += 1
-        elif _CONTRACT_ROUTER_LINE.match(line):
-            kinds["router"] += 1
-        elif _CONTRACT_START_LINE.match(line):
-            kinds["start"] += 1
-        elif edge := _CONTRACT_EDGE_LINE.match(line):
-            kinds["edge"] += 1
-            kinds["labelled"] += edge.group(3) is not None
-        elif line.startswith("    classDef "):
-            kinds["classDef"] += 1
-        else:
-            pytest.fail(f"generator line outside the frontend parser's contract: {line!r}")
-    assert kinds["task"] == 7
-    assert kinds["router"] == 1
-    assert kinds["start"] == 1
-    assert kinds["edge"] == 8  # seven, plus the start marker's
-    assert kinds["labelled"] == 2  # the root's queue and C's
-    assert kinds["classDef"] > 0
-
-    # Labels lead with name[@version], which is what the parser matches tasks on; the
-    # queue is never in a label, only on the edges into the node.
-    first = next(m for line in lines if (m := _CONTRACT_TASK_LINE.match(line)))
-    assert first.group(2).startswith("fetch@2(")
-    assert f"    start -->|heavy| {spec.id}" in lines
 
 
 # ── joins and error paths ─────────────────────────────────────────────────────

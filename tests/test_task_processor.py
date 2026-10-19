@@ -1307,7 +1307,7 @@ def test_spec_to_dag_node_preserves_nested_dynamic_fanout_callback():
     """
     arm_spec = DAGTaskSpec(id=ULID(), name="inner_arm", queue="default", version=1, parameters={})
     collector_spec = DAGTaskSpec(id=ULID(), name="inner_collector", queue="default", version=1, parameters={})
-    inner_fanout_cb = DynamicFanOutCallback(arm_root=arm_spec, collector=collector_spec, items_key="items")
+    inner_fanout_cb = DynamicFanOutCallback(arm_root=arm_spec, collector=collector_spec)
 
     dispatcher_spec = DAGTaskSpec(
         id=ULID(),
@@ -1353,9 +1353,7 @@ async def test_handle_declarative_fanout_preserves_nested_dispatch_on_arm_task()
     inner_collector_spec = DAGTaskSpec(
         id=ULID(), name="inner_collector", queue="default", version=1, parameters={}
     )
-    inner_fanout_cb = DynamicFanOutCallback(
-        arm_root=inner_arm_spec, collector=inner_collector_spec, items_key="items"
-    )
+    inner_fanout_cb = DynamicFanOutCallback(arm_root=inner_arm_spec, collector=inner_collector_spec)
 
     # The outer arm template ("process_batch") is itself a nested dispatcher.
     outer_arm_root = DAGTaskSpec(
@@ -1369,9 +1367,7 @@ async def test_handle_declarative_fanout_preserves_nested_dispatch_on_arm_task()
     outer_collector_spec = DAGTaskSpec(
         id=ULID(), name="aggregate_all", queue="default", version=1, parameters={}
     )
-    outer_cb = DynamicFanOutCallback(
-        arm_root=outer_arm_root, collector=outer_collector_spec, items_key="items"
-    )
+    outer_cb = DynamicFanOutCallback(arm_root=outer_arm_root, collector=outer_collector_spec)
 
     state_manager = _make_state_manager()
     state_manager.init_fan_in = AsyncMock()

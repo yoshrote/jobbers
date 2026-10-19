@@ -328,7 +328,7 @@ def test_router_fanout_arms_may_be_multi_step_chains() -> None:
         ),
         pytest.param(
             'flowchart TD\n A["t"] --> R{"route:heavy"}\n R --> B["b"]\n',
-            "names a queue",
+            "label the edges to its candidates",
             id="router-with-queue",
         ),
         pytest.param(

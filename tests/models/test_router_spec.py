@@ -286,7 +286,6 @@ def test_simple_params_reject_a_fanout_callback():
     fanout = DynamicFanOutCallback(
         arm_root=DAGTaskSpec(name="arm"),
         collector=DAGTaskSpec(name="collect"),
-        items_key="items",
     )
     with pytest.raises(ValidationError, match="fanout_callback"):
         _params(mode=RouterMode.SIMPLE, fanout_callback=fanout)
@@ -297,14 +296,14 @@ def test_per_item_params_round_trip_the_fanout_callback():
     fanout = DynamicFanOutCallback(
         arm_root=DAGTaskSpec(name="arm"),
         collector=DAGTaskSpec(name="collect"),
-        items_key="records",
+        fan_in_ttl=1234,
     )
     dumped = _params(mode=RouterMode.PER_ITEM, fanout_callback=fanout).model_dump(mode="json")
 
     restored = RouterPlaceholderParams.model_validate(dumped)
     assert restored.mode is RouterMode.PER_ITEM
     assert restored.fanout_callback is not None
-    assert restored.fanout_callback.items_key == "records"
+    assert restored.fanout_callback.fan_in_ttl == 1234
     assert restored.fanout_callback.collector.name == "collect"
 
 

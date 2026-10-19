@@ -825,7 +825,7 @@ async def test_per_item_router_failure_leaves_a_resumable_placeholder(state_mana
     # could make this COMPLETED the way a simple-mode fallback does.
     assert placeholder.status == TaskStatus.FAILED
     assert placeholder.parameters["mode"] == RouterMode.PER_ITEM
-    assert placeholder.parameters["fanout_callback"]["items_key"] == "items"
+    assert "items_key" not in placeholder.parameters["fanout_callback"]
     assert any("no such region" in e for e in placeholder.errors)
 
     detail = await state_manager_real_ta.task_state.get_dag_run(task.dag_run_id)

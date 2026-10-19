@@ -1,10 +1,9 @@
 /**
- * Views of a DAG run, built on the frontend from two things the API already returns:
+ * Views of a DAG run, built on the frontend from what GET /task-status returns for each id
+ * in GET /dags/{id}:
  *
- *   - the plan: the DAG as submitted, the `dag_diagram` text a root task's
- *     GET /task-status carries (backend `dag_spec_to_mermaid`);
- *   - the run's tasks: GET /task-status for each id in GET /dags/{id}, which include
- *     `version`, `parent_ids` and `scope_id`.
+ *   - the plan: each root task's `dag_callbacks`, the DAG as submitted, as data;
+ *   - each task's `status`, `parent_ids`, `scope_id` and its own `dag_callbacks`.
  *
  * Three views:
  *
@@ -18,18 +17,10 @@
  * uncoloured; only conditional nodes (router candidates, error and degraded paths) wait
  * for a task before they appear.
  *
- * Only the generator's own output is parsed, never hand-written diagrams: one line per node,
- * one `src ARROW[|queue|] dst` line per edge. A node's queue is the label on the edges into
- * it; a root on a non-default queue is labelled from a `start((start))` marker, which is not
- * a task. `test_generator_line_format_contract` in tests/utils/test_mermaid_dag.py pins that
- * format on the backend side.
- *
- * Arm instance ids are minted at runtime (each instance is a fresh copy of the arm
- * template), so they do not appear in the plan. A task is matched to its plan node by
- * walking down from a matched parent and picking the successor with the same
- * (name, version, queue) -- the selector a router's RouteTo uses. Two successors of one node
- * that agree on all three cannot be told apart; the first wins and the task is reported as
- * ambiguous.
+ * Placing tasks is exact. A task outside any fan-out arm has its plan node's id. An arm
+ * instance is a fresh copy of its arm template -- same shape, new ids -- and its root task
+ * stores that copy as its `dag_callbacks`, so walking the template and the copy side by side
+ * maps every id in the instance back to the template node it was cloned from.
  */
 
 export const VIEWS = Object.freeze({ PLAN: 'plan', SUMMARY: 'summary', EXECUTION: 'execution' })
@@ -37,15 +28,8 @@ export const VIEWS = Object.freeze({ PLAN: 'plan', SUMMARY: 'summary', EXECUTION
 // The task that stands in for a failed router node (see jobbers/system_tasks.py).
 export const RERUN_ROUTER_TASK = 'jobbers__rerun_router'
 
-const TASK_LINE = /^\s+(\w+)\["(.*)"\](?::::\w+)?\s*$/
-const ROUTER_LINE = /^\s+(\w+)\{"(.*)"\}(?::::\w+)?\s*$/
-const START_LINE = /^\s+(\w+)\(\(\w*\)\)\s*$/
-const EDGE_LINE = /^\s+(\w+) (==>|-->|--o|-\.->)(?:\|(\w+)\|)? (\w+)\s*$/
-const STATUS_SUFFIX = /\{[^}]*\}\s*$/
-const LABEL_HEAD = /^([A-Za-z_]\w*)(?:@(\d+))?/
-
-// The start marker the views draw for a root that does not run on the default queue,
-// matching the generator's.
+// The start marker drawn for a root that does not run on the default queue, matching the
+// backend generator's.
 const START_ID = 'start'
 
 // `|queue|` for an edge into a node on `queue`; nothing for the default queue.
@@ -54,6 +38,16 @@ const queueLabel = (queue) => (queue && queue !== 'default' ? `|${queue}|` : '')
 // Edge kinds a node's visibility propagates along. The rest -- router_choice, error,
 // degraded -- are conditional: their target appears only once a task exists for it.
 const UNCONDITIONAL = new Set(['chain', 'router'])
+
+const ARROWS = {
+  chain: '-->',
+  router: '-->',
+  router_choice: '-->',
+  error: '-.->',
+  degraded: '-.->',
+  fan_out: '==>',
+  collect: '--o',
+}
 
 // ── Status colouring ─────────────────────────────────────────────────────────
 
@@ -117,25 +111,39 @@ function statusSuffix(tasks) {
 
 const escapeLabel = (label) => label.replace(/"/g, '#quot;')
 
-// ── Parsing the plan ─────────────────────────────────────────────────────────
+// ── Labels ───────────────────────────────────────────────────────────────────
 
-function edgeKind(edge, nodes) {
-  const srcRouter = nodes.get(edge.src)?.kind === 'router'
-  const dstRouter = nodes.get(edge.dst)?.kind === 'router'
-  switch (edge.arrow) {
-    case '==>': return 'fan_out'
-    case '--o':  return 'collect'
-    case '-.->': return srcRouter ? 'degraded' : 'error'
-    default:     return srcRouter ? 'router_choice' : dstRouter ? 'router' : 'chain'
-  }
+// Display only: the plan is never re-parsed, so complex values are shown as JSON rather
+// than in the generator's base64 form.
+function serializeParams(params) {
+  return Object.entries(params ?? {})
+    .map(([k, v]) => {
+      if (v === null) return `${k}=null`
+      if (typeof v === 'boolean' || typeof v === 'number') return `${k}=${v}`
+      if (typeof v === 'string') return /[, "]/.test(v) ? `${k}="${v}"` : `${k}=${v}`
+      return `${k}=${JSON.stringify(v)}`
+    })
+    .join(', ')
 }
 
+function specLabel(name, version, params) {
+  let label = version ? `${name}@${version}` : name
+  const p = serializeParams(params)
+  if (p) label += `(${p})`
+  return label
+}
+
+const labelHead = (node) => (node.version ? `${node.name}@${node.version}` : node.name)
+
+// ── Building the plan ────────────────────────────────────────────────────────
+
 /**
- * Parse one or more plan diagrams (a run with several roots has one each) into a graph.
+ * The plan of a run from its root task specs (`{id, name, version, queue, parameters,
+ * dag_callbacks}`), as a graph.
  *
- * Returns `{nodes, edges, out, roots, topLevel, fanouts, armOf}`:
+ * Returns `{nodes, edges, out, roots, topLevel, fanouts, armOf, specOf}`:
  *   - `nodes`: Map id -> {id, kind: 'task'|'router', label, name, version, queue}
- *   - `edges`: [{src, dst, arrow, kind}], kind one of chain | router | router_choice |
+ *   - `edges`: [{src, dst, kind, arrow}], kind one of chain | router | router_choice |
  *     error | degraded | fan_out | collect
  *   - `fanouts`: Map dispatcher id -> {dispatcher, router, entries, collector, members}.
  *     `router` is a per-item rhombus (`D ==> R`), which sits beside the dispatcher, not in
@@ -144,62 +152,106 @@ function edgeKind(edge, nodes) {
  *     not that nested fan-out's arm.
  *   - `armOf`: Map node id -> dispatcher id of the innermost arm it belongs to. A node
  *     absent from it is at the top level of the run, as listed in `topLevel`.
+ *   - `specOf`: Map task node id -> its spec, for pairing arm instances with templates.
+ *
+ * Edges are drawn the way the backend generator draws them: an arm's leaves join its
+ * collector with `--o`, and an error handler is never an arm leaf.
  */
-export function parsePlanDiagram(...texts) {
+export function buildPlan(...rootSpecs) {
   const nodes = new Map()
   const edges = []
-  const seenEdges = new Set()
-  const starts = new Set()
-  const queueOf = new Map() // node id -> the queue its incoming edges are labelled with
+  const edgeSeen = new Set()
+  const specOf = new Map()
+  const visited = new Set()
 
-  for (const text of texts) {
-    if (!text) continue
-    for (const line of text.split('\n')) {
-      let m
-      if ((m = EDGE_LINE.exec(line))) {
-        const [, src, arrow, queue, dst] = m
-        if (queue) queueOf.set(dst, queue)
-        const key = `${src} ${arrow} ${dst}`
-        if (!seenEdges.has(key)) {
-          seenEdges.add(key)
-          edges.push({ src, arrow, dst })
-        }
-      } else if ((m = START_LINE.exec(line))) {
-        starts.add(m[1])
-      } else if ((m = TASK_LINE.exec(line)) || (m = ROUTER_LINE.exec(line))) {
-        if (nodes.has(m[1])) continue
-        const kind = TASK_LINE.test(line) ? 'task' : 'router'
-        const label = m[2].replace(STATUS_SUFFIX, '').trim()
-        const head = LABEL_HEAD.exec(label)
-        nodes.set(m[1], {
-          id: m[1],
-          kind,
-          label,
-          name: head?.[1] ?? label,
-          version: head?.[2] != null ? Number(head[2]) : 0,
-        })
+  const addTask = (s) => {
+    specOf.set(s.id, s)
+    nodes.set(s.id, {
+      id: s.id,
+      kind: 'task',
+      label: specLabel(s.name, s.version, s.parameters),
+      name: s.name,
+      version: s.version ?? 0,
+      queue: s.queue ?? 'default',
+    })
+  }
+  const addRouter = (r) => {
+    nodes.set(r.id, {
+      id: r.id,
+      kind: 'router',
+      label: specLabel(r.router, r.version, r.parameters),
+      name: r.router,
+      version: r.version ?? 0,
+      queue: null,
+    })
+  }
+  const addEdge = (src, dst, kind) => {
+    const key = `${src} ${kind} ${dst}`
+    if (edgeSeen.has(key)) return
+    edgeSeen.add(key)
+    edges.push({ src, dst, kind, arrow: ARROWS[kind] })
+  }
+
+  // `collector` is the enclosing arm's collector id, or null outside an arm.
+  function walk(s, collector) {
+    if (visited.has(s.id)) return
+    visited.add(s.id)
+    addTask(s)
+    const cbs = s.dag_callbacks ?? []
+    for (const cb of cbs) {
+      if (cb.error_callback) {
+        addEdge(s.id, cb.error_callback.id, 'error')
+        walk(cb.error_callback, null)
       }
     }
+    const successors = cbs.filter((cb) => cb.type === 'simple' || cb.type === 'fan_in')
+    const routers = cbs.filter((cb) => cb.type === 'router')
+    const fanouts = cbs.filter((cb) => cb.type === 'dynamic_fanout')
+    if (collector && !successors.length && !routers.length && !fanouts.length) {
+      addEdge(s.id, collector, 'collect')
+      return
+    }
+    for (const cb of routers) {
+      addRouter(cb.router)
+      addEdge(s.id, cb.router.id, 'router')
+      for (const c of cb.router.candidates) {
+        addEdge(cb.router.id, c.id, 'router_choice')
+        walk(c, collector)
+      }
+      if (cb.degraded_callback) {
+        addEdge(cb.router.id, cb.degraded_callback.id, 'degraded')
+        walk(cb.degraded_callback, collector)
+      }
+    }
+    for (const cb of successors) {
+      addEdge(s.id, cb.task.id, 'chain')
+      walk(cb.task, collector)
+    }
+    for (const cb of fanouts) {
+      if (cb.arm_router) {
+        addRouter(cb.arm_router)
+        addEdge(s.id, cb.arm_router.id, 'fan_out')
+        for (const c of cb.arm_router.candidates) {
+          addEdge(cb.arm_router.id, c.id, 'router_choice')
+          walk(c, cb.collector.id)
+        }
+      } else {
+        addEdge(s.id, cb.arm_root.id, 'fan_out')
+        walk(cb.arm_root, cb.collector.id)
+      }
+      // The collector continues the enclosing arm, if there is one.
+      walk(cb.collector, collector)
+    }
   }
-  for (const node of nodes.values()) {
-    node.queue = node.kind === 'task' ? (queueOf.get(node.id) ?? 'default') : null
-  }
-  // A start marker's edges only carry a root's queue; they are not part of the graph.
-  const graphEdges = edges.filter((e) => !starts.has(e.src))
-  edges.length = 0
-  edges.push(...graphEdges)
+  for (const root of rootSpecs) walk(root, null)
 
   const out = new Map([...nodes.keys()].map((id) => [id, []]))
-  const incoming = new Set()
-  for (const edge of edges) {
-    edge.kind = edgeKind(edge, nodes)
-    out.get(edge.src)?.push(edge)
-    incoming.add(edge.dst)
-  }
-  const roots = [...nodes.keys()].filter((id) => !incoming.has(id))
+  for (const edge of edges) out.get(edge.src)?.push(edge)
+  const roots = rootSpecs.map((s) => s.id)
 
   const fanouts = new Map()
   const armOf = new Map()
+  const routerDispatcher = new Map()
   const isRouter = (id) => nodes.get(id)?.kind === 'router'
   const choicesOf = (r) => (out.get(r) ?? []).filter((e) => e.kind === 'router_choice').map((e) => e.dst)
 
@@ -230,7 +282,6 @@ export function parsePlanDiagram(...texts) {
     return collector
   }
 
-  const routerDispatcher = new Map()
   function buildFanout(dispatcher, target) {
     if (fanouts.has(dispatcher)) return fanouts.get(dispatcher)
     const router = isRouter(target) ? target : null
@@ -244,64 +295,105 @@ export function parsePlanDiagram(...texts) {
   const topLevel = new Set()
   walkScope(roots, topLevel, null)
 
-  return { nodes, edges, out, roots, topLevel, fanouts, armOf }
+  return { nodes, edges, out, roots, topLevel, fanouts, armOf, specOf }
 }
+
+/** A task record as the spec it was built from. */
+export const taskSpec = (t) => ({
+  id: t.id,
+  name: t.name,
+  version: t.version ?? 0,
+  queue: t.queue ?? 'default',
+  parameters: t.parameters ?? {},
+  dag_callbacks: t.dag_callbacks ?? [],
+})
 
 // ── Matching tasks to plan nodes ─────────────────────────────────────────────
 
-// The plan nodes a child of a task at node `n` can be an instance of.
-function successorNodes(plan, n, task) {
-  const placeholder = task.name === RERUN_ROUTER_TASK
-  const next = []
-  for (const e of plan.out.get(n) ?? []) {
-    const intoRouter = plan.nodes.get(e.dst)?.kind === 'router'
-    if (intoRouter && (e.kind === 'router' || e.kind === 'fan_out')) {
-      if (placeholder) {
-        next.push(e.dst)
-        continue
-      }
-      for (const re of plan.out.get(e.dst) ?? []) {
-        if (re.kind === 'router_choice' || re.kind === 'degraded') next.push(re.dst)
-      }
-    } else {
-      next.push(e.dst)
-    }
-  }
-  // A fan-out over zero items submits its collector straight off the dispatcher.
-  const fo = plan.fanouts.get(n)
-  if (fo?.collector) next.push(fo.collector)
+// What a spec is, apart from its id: two specs with the same signature are the same node
+// of a template. Parameters are part of it, so siblings that differ only in parameters
+// still pair up correctly.
+const specSig = (s) => `${s.name}@${s.version ?? 0}:${s.queue ?? 'default'}:${JSON.stringify(s.parameters ?? {})}`
+const routerSig = (r) => `${r.router}@${r.version ?? 0}:${JSON.stringify(r.parameters ?? {})}:${r.candidates.map(specSig).join('|')}`
 
-  const unique = [...new Set(next)]
-  if (placeholder) {
-    const routerName = task.parameters?.router_spec?.router
-    return unique.filter((id) => {
-      const node = plan.nodes.get(id)
-      return node?.kind === 'router' && (routerName == null || node.name === routerName)
-    })
+function callbackSig(cb) {
+  switch (cb.type) {
+    case 'simple':
+    case 'fan_in': return `${cb.type}:${specSig(cb.task)}`
+    case 'error': return `error:${specSig(cb.error_callback)}`
+    case 'router': return `router:${routerSig(cb.router)}`
+    case 'dynamic_fanout':
+      return `fanout:${cb.arm_router ? routerSig(cb.arm_router) : specSig(cb.arm_root)}:${specSig(cb.collector)}`
+    default: return `${cb.type}`
   }
-  return unique.filter((id) => {
+}
+
+// Pair two lists of specs by signature, each instance spec used at most once.
+function pairBySig(templates, instances, sig, visit) {
+  const unused = [...instances]
+  for (const t of templates) {
+    const i = unused.findIndex((x) => sig(x) === sig(t))
+    if (i !== -1) visit(t, unused.splice(i, 1)[0])
+  }
+}
+
+/**
+ * Walk template spec `t` and its fresh copy `inst` side by side, recording each copy id's
+ * template id in `nodeOf`. Callbacks are matched by what they point at, not by position:
+ * an instance's callbacks are rebuilt at runtime and need not keep the template's order.
+ */
+function pairSpecs(t, inst, nodeOf) {
+  if (!t || !inst) return
+  nodeOf.set(inst.id, t.id)
+  const optional = (a, b) => {
+    if (a && b) pairSpecs(a, b, nodeOf)
+  }
+  pairBySig(t.dag_callbacks ?? [], inst.dag_callbacks ?? [], callbackSig, (tc, ic) => {
+    optional(tc.error_callback, ic.error_callback)
+    switch (tc.type) {
+      case 'simple':
+      case 'fan_in':
+        pairSpecs(tc.task, ic.task, nodeOf)
+        break
+      case 'router':
+        nodeOf.set(ic.router.id, tc.router.id)
+        pairBySig(tc.router.candidates, ic.router.candidates, specSig, (a, b) => pairSpecs(a, b, nodeOf))
+        optional(tc.degraded_callback, ic.degraded_callback)
+        break
+      case 'dynamic_fanout':
+        if (tc.arm_router) {
+          nodeOf.set(ic.arm_router.id, tc.arm_router.id)
+          pairBySig(tc.arm_router.candidates, ic.arm_router.candidates, specSig, (a, b) => pairSpecs(a, b, nodeOf))
+        } else {
+          optional(tc.arm_root, ic.arm_root)
+        }
+        pairSpecs(tc.collector, ic.collector, nodeOf)
+        break
+      default:
+        break
+    }
+  })
+}
+
+// The arm entry an instance root task was cloned from: the one entry of a plain fan-out, or
+// the router candidate it was routed to. Candidates are distinct on (name, version, queue)
+// -- the parser rejects any two a RouteTo could not tell apart -- so the match is exact.
+function entryFor(plan, fo, task) {
+  return fo.entries.find((id) => {
     const node = plan.nodes.get(id)
-    return (
-      node?.kind === 'task' &&
-      node.name === task.name &&
-      node.queue === (task.queue ?? 'default') &&
-      (task.version == null || node.version === task.version)
-    )
+    return node.name === task.name && node.version === (task.version ?? 0) && node.queue === (task.queue ?? 'default')
   })
 }
 
 /**
  * Match each task to the plan node it is an instance of.
  *
- * A task whose id is a plan node id is that node (the top level of a run, a fan-out's
- * collector, and a router placeholder, which takes its router node's id). Everything else
- * is reached from a matched parent. Returns `{nodeOf: Map taskId -> nodeId, ambiguous:
- * Set taskId}`. A task left out of `nodeOf` matches nothing in the plan -- an arm of a
- * fan-out a task function returned at runtime, say.
+ * Returns `{nodeOf: Map id -> plan node id}`. It also holds ids of instance nodes that have
+ * no task yet. A task left out of it matches nothing in the plan: an arm of a fan-out a task
+ * function returned at runtime, say, which no spec describes.
  */
 export function mapTasks(plan, tasks) {
-  const nodeOf = new Map()
-  const ambiguous = new Set()
+  const nodeOf = new Map([...plan.nodes.keys()].map((id) => [id, id]))
   const childrenOf = new Map()
   for (const t of tasks) {
     for (const p of t.parent_ids ?? []) {
@@ -310,25 +402,31 @@ export function mapTasks(plan, tasks) {
     }
   }
 
+  const queued = new Set()
   const queue = []
-  for (const t of tasks) {
-    if (plan.nodes.has(t.id)) {
-      nodeOf.set(t.id, t.id)
+  const enqueue = (t) => {
+    if (!queued.has(t.id)) {
+      queued.add(t.id)
       queue.push(t)
     }
   }
-  while (queue.length) {
-    const parent = queue.shift()
+  for (const t of tasks) if (plan.nodes.has(t.id)) enqueue(t)
+
+  // Parents before children, so an instance is paired once its dispatcher is placed. An
+  // index rather than shift(): this runs over every task of a run.
+  for (let i = 0; i < queue.length; i++) {
+    const parent = queue[i]
+    const fo = plan.fanouts.get(nodeOf.get(parent.id))
     for (const child of childrenOf.get(parent.id) ?? []) {
-      if (nodeOf.has(child.id)) continue
-      const candidates = successorNodes(plan, nodeOf.get(parent.id), child)
-      if (!candidates.length) continue
-      if (candidates.length > 1) ambiguous.add(child.id)
-      nodeOf.set(child.id, candidates[0])
-      queue.push(child)
+      if (!nodeOf.has(child.id) && fo && child.scope_id && child.scope_id !== (parent.scope_id ?? null)) {
+        // An arm instance's root: pair its stored copy with the arm template.
+        const entry = entryFor(plan, fo, child)
+        if (entry) pairSpecs(plan.specOf.get(entry), taskSpec(child), nodeOf)
+      }
+      if (nodeOf.has(child.id)) enqueue(child)
     }
   }
-  return { nodeOf, ambiguous }
+  return { nodeOf }
 }
 
 // ── Rendering ────────────────────────────────────────────────────────────────
@@ -362,8 +460,6 @@ function renderPlan(plan) {
   lines.push(CLASS_DEFS)
   return lines.join('\n')
 }
-
-const labelHead = (node) => (node.version ? `${node.name}@${node.version}` : node.name)
 
 class RunRenderer {
   constructor(plan, tasks, nodeOf, enumerate) {
@@ -455,10 +551,10 @@ class RunRenderer {
     }
   }
 
-  // Draw a context's nodes, edges and fan-outs. Returns false if it drew nothing.
+  // Draw a context's nodes, edges and fan-outs. Returns the nodes it showed (empty if none).
   renderContext(ctx, indent) {
     const shown = this.visible(ctx)
-    if (!shown.size) return false
+    if (!shown.size) return shown
     const members = this.order.filter((n) => shown.has(n))
     for (const n of members) this.declare(ctx, n, indent)
 
@@ -474,7 +570,7 @@ class RunRenderer {
       }
     }
     for (const n of members) if (this.plan.fanouts.has(n)) this.renderFanout(ctx, n, indent)
-    return true
+    return shown
   }
 
   renderFanout(ctx, dispatcher, indent) {
@@ -501,17 +597,18 @@ class RunRenderer {
     const sub = (subCtx, id, title, link) => {
       const start = this.lines.length
       this.lines.push(`${indent}subgraph ${id} ["${title}"]`)
-      if (this.renderContext(subCtx, indent + '    ')) {
+      const shown = this.renderContext(subCtx, indent + '    ')
+      if (shown.size) {
         this.lines.push(`${indent}end`)
         drawn.push(id)
-        link()
+        link(shown)
       } else {
         this.lines.length = start
       }
     }
-    const linkEntries = (subCtx, arrow) => () => {
+    const linkEntries = (subCtx, arrow) => (shown) => {
       for (const entry of fo.entries) {
-        if (!this.visible(subCtx).has(entry)) continue
+        if (!shown.has(entry)) continue
         const queue = this.plan.nodes.get(entry).queue
         this.edge(srcKey, fo.router ? '-->' : arrow, this.keyOf(subCtx, entry), queue)
       }
@@ -589,7 +686,7 @@ class RunRenderer {
 /**
  * Mermaid text for one view of a run.
  *
- * @param plan    the result of `parsePlanDiagram`
+ * @param plan    the result of `buildPlan`
  * @param tasks   task records as GET /task-status returns them
  * @param view    one of `VIEWS`
  * @param mapping the result of `mapTasks(plan, tasks)`, if the caller already has it

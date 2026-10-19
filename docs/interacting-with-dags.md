@@ -74,7 +74,7 @@ Returns the run's `name`, aggregate `status` (`running`, `complete`, `degraded`,
 
 ### Viewing a run
 
-The backend draws only the **plan**, the DAG as submitted: a root task's `dag_diagram` from `GET /task-status/{task_id}`. The run page in the admin UI (`/dags/{dag_run_id}`) combines that plan with each task's `GET /task-status` record (`version`, `parent_ids`, `scope_id`, `status`) and offers three views:
+The backend serves only the **plan**, the DAG as submitted: a root task's `dag_callbacks` from `GET /task-status/{task_id}` (as data; `dag_diagram` is the same plan as mermaid text, for copying). The backend has no rendering modes. The run page in the admin UI (`/dags/{dag_run_id}`) combines that plan with each task's `GET /task-status` record (`status`, `parent_ids`, `scope_id`, and its own `dag_callbacks`) and offers three views:
 
 | View | Fan-outs | Router candidates | Error / degraded paths |
 | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ The backend draws only the **plan**, the DAG as submitted: a root task's `dag_di
 
 In Summary and Execution, an unconditional node that hasn't run yet is still drawn, uncoloured. Only conditional nodes (router candidates, error callbacks, degraded paths) wait for a task before they appear.
 
-Arm-instance ids are minted when the fan-out dispatches, so they never appear in the plan. The UI places each task by starting from its parent's node and picking the successor with the same name, version and queue, which is the same selector a router's `RouteTo` uses. If one node has two successors that agree on all three, the UI can't tell them apart: it picks the first and warns above the diagram. Arms of a fan-out that a task function returns at runtime aren't in the plan at all. They're drawn off their parents, and Summary groups siblings that share a name into one node. The code is in `frontend/src/utils/dagViews.js`.
+Placing tasks is exact. A task outside a fan-out arm has its plan node's id. An arm instance is a fresh copy of the arm template, with the same shape and new ids, and its root task stores that copy as its `dag_callbacks`. So the UI walks the template and the copy side by side and maps every instance id back to the template node it was cloned from. Callbacks are paired by what they point at rather than by position. For a per-item router, the instance root is matched to the candidate it was routed to by name, version and queue, which the parser guarantees are distinct. Arms of a fan-out that a task function returns at runtime aren't in the plan at all. They're drawn off their parents, and Summary groups siblings that share a name into one node. The code is in `frontend/src/utils/dagViews.js`.
 
 ---
 

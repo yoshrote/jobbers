@@ -4,7 +4,7 @@ import { Link, useParams } from 'react-router-dom'
 import { cancelDag, getDag, getDagResumeCheck, getTaskStatus, resumeDag } from '../api/client'
 import DagStatusBadge from '../components/DagStatusBadge'
 import StatusBadge from '../components/StatusBadge'
-import { VIEWS, mapTasks, parsePlanDiagram, renderView } from '../utils/dagViews'
+import { VIEWS, buildPlan, mapTasks, renderView, taskSpec } from '../utils/dagViews'
 
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
@@ -20,11 +20,10 @@ const VIEW_OPTIONS = [
   { value: VIEWS.EXECUTION, label: 'Execution', title: 'What ran, with every fan-out arm instance drawn' },
 ]
 
-// The run's roots carry its plan. Arm tasks carry a dag_diagram too (each is a copy of the
-// arm template), so only parentless tasks count.
-function planDiagrams(tasks) {
-  const roots = tasks.filter((t) => t.dag_diagram && !(t.parent_ids?.length))
-  return roots.map((t) => t.dag_diagram)
+// The run's roots carry its plan, as the specs they were submitted with. Arm tasks carry
+// specs too (each is a copy of its arm template), so only top-level parentless tasks count.
+function rootSpecs(tasks) {
+  return tasks.filter((t) => !t.parent_ids?.length && !t.scope_id).map(taskSpec)
 }
 
 function MermaidDiagram({ diagram }) {
@@ -87,15 +86,19 @@ export default function DagDetail() {
 
   useEffect(() => { load() }, [dagRunId]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Re-rendered locally on a view change; nothing is refetched.
-  const { diagram, ambiguous } = useMemo(() => {
-    const texts = planDiagrams(tasks)
-    if (!texts.length) return { diagram: null, ambiguous: 0 }
-    const plan = parsePlanDiagram(...texts)
+  // The plan and the task placement depend only on the tasks; a view change re-renders
+  // from them locally, with nothing refetched or re-placed.
+  const placed = useMemo(() => {
     const known = tasks.filter((t) => !t.error)
-    const mapping = mapTasks(plan, known)
-    return { diagram: renderView(plan, known, view, mapping), ambiguous: mapping.ambiguous.size }
-  }, [tasks, view])
+    const roots = rootSpecs(known)
+    if (!roots.length) return null
+    const plan = buildPlan(...roots)
+    return { plan, known, mapping: mapTasks(plan, known) }
+  }, [tasks])
+  const diagram = useMemo(
+    () => (placed ? renderView(placed.plan, placed.known, view, placed.mapping) : null),
+    [placed, view],
+  )
 
   async function handleCancel() {
     if (!window.confirm('Cancel this DAG run? Non-terminal tasks will be stopped.')) return
@@ -178,12 +181,6 @@ export default function DagDetail() {
               ))}
             </div>
           </div>
-          {ambiguous > 0 && view !== VIEWS.PLAN && (
-            <p className="empty-msg">
-              {ambiguous} task(s) could not be placed with certainty: a node has two successors with the
-              same name, version and queue.
-            </p>
-          )}
           <MermaidDiagram diagram={diagram} />
         </div>
       )}

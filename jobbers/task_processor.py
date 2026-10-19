@@ -9,6 +9,7 @@ from ulid import ULID
 from jobbers.constants import RERUN_ROUTER_TASK
 from jobbers.context import _current_task as _current_task_cv
 from jobbers.models.dag import (
+    FANOUT_ITEMS_KEY,
     DAGNode,
     DAGTaskSpec,
     DynamicFanOut,
@@ -813,7 +814,7 @@ class TaskProcessor:
         """
         Drive a declarative fan-out declared in a ``DynamicFanOutCallback``.
 
-        Reads ``parent.results[cb.items_key]`` (a list of dicts) and spawns one
+        Reads ``parent.results["items"]`` (a list of dicts) and spawns one
         arm instance per entry. With ``cb.arm_root`` set, every arm clones that
         one template. With ``cb.arm_router`` set instead (mermaid ``A ==> R``),
         each item is routed on its own, so different items can start different
@@ -831,13 +832,13 @@ class TaskProcessor:
         second routing failure fails that task (stuck, resumable again) rather than
         writing a placeholder over the task that is running.
         """
-        items = parent.results.get(cb.items_key)
+        items = parent.results.get(FANOUT_ITEMS_KEY)
         if not isinstance(items, list):
             logger.warning(
                 "DynamicFanOutCallback on task %s: results[%r] is missing or not a list; "
                 "submitting collector immediately.",
                 parent.id,
-                cb.items_key,
+                FANOUT_ITEMS_KEY,
             )
             items = []
 

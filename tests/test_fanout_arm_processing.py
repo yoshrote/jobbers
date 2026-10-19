@@ -11,7 +11,7 @@ are about ordering and atomicity a stub cannot vouch for.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -658,3 +658,111 @@ async def test_a_join_on_an_error_path_fires_each_time_the_path_does(scoped_sm):
         rejoin = await _one(sm, dag_run_id, "rejoin")
         assert rejoin.status == TaskStatus.SUBMITTED, f"attempt {attempt}: the join fires"
         await _complete(processor, rejoin)
+
+
+# ── what the run views rely on ────────────────────────────────────────────────
+#
+# frontend/src/utils/dagViews.js places an arm instance's tasks by walking the arm template
+# and the instance root's stored `dag_callbacks` side by side. That holds only if the stored
+# copy has the template's shape under new ids, and the tasks that run carry the copy's ids.
+
+
+def _spec_shape(spec: dict[str, Any], *, with_params: bool = True) -> tuple[Any, ...]:
+    """Reduce a spec to what it runs and the shape of everything it can lead to, without ids."""
+    params = repr(sorted(spec.get("parameters", {}).items())) if with_params else None
+    return (spec["name"], spec["version"], spec["queue"], params, _callbacks_shape(spec["dag_callbacks"]))
+
+
+def _callbacks_shape(callbacks: list[dict[str, Any]]) -> tuple[Any, ...]:
+    """Reduce callbacks to their shape, without ids or order (the runtime need not keep the order)."""
+
+    def one(cb: dict[str, Any]) -> tuple[Any, ...]:
+        specs = [cb.get(k) for k in ("task", "error_callback", "degraded_callback", "arm_root", "collector")]
+        routers = [cb.get(k) for k in ("router", "arm_router") if cb.get(k)]
+        return (
+            cb["type"],
+            tuple(_spec_shape(x) if x else None for x in specs),
+            tuple(
+                (r["router"], r["version"], tuple(sorted(map(repr, map(_spec_shape, r["candidates"])))))
+                for r in routers
+            ),
+        )
+
+    return tuple(sorted(map(repr, map(one, callbacks))))
+
+
+def _ids(obj: Any) -> set[str]:
+    """Collect every id in a dumped spec tree."""
+    found: set[str] = set()
+    if isinstance(obj, dict):
+        if "id" in obj:
+            found.add(str(obj["id"]))
+        for value in obj.values():
+            found |= _ids(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            found |= _ids(value)
+    return found
+
+
+def _dumped(task: Task) -> list[dict[str, Any]]:
+    return [cb.model_dump(mode="json") for cb in task.dag_callbacks]
+
+
+def _arm_template(dispatcher: Task) -> dict[str, Any]:
+    (fanout,) = (cb for cb in _dumped(dispatcher) if cb["type"] == "dynamic_fanout")
+    return fanout
+
+
+@pytest.mark.asyncio
+async def test_an_arm_instance_stores_its_template_under_new_ids(scoped_sm):
+    """Each instance root's callbacks are the template's, and the routed choice takes a copy id."""
+
+    @register_router(name="route_by_size", version=0)
+    def route_by_size(results):
+        return "fast" if results["small"] else "slow"
+
+    sm = scoped_sm
+    processor = TaskProcessor(sm)
+    diagram = ROUTER_IN_ARM + '    X -.->|ops| N["notify"]\n'
+    dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(diagram), name="t")
+    template = _arm_template(root)["arm_root"]
+    await _complete(processor, root, {"items": [{"i": 0}, {"i": 1}]})
+
+    classified = sorted((await _by_name(sm, dag_run_id))["classify"], key=lambda t: t.parameters["i"])
+    for instance in classified:
+        assert _callbacks_shape(_dumped(instance)) == _callbacks_shape(template["dag_callbacks"])
+        assert not _ids(_dumped(instance)) & _ids(template), "an instance reuses a template id"
+
+    await _complete(processor, classified[0], {"small": True})
+    fast = await _one(sm, dag_run_id, "fast")
+    assert str(fast.id) in _ids(_dumped(classified[0]))
+    assert fast.scope_id == classified[0].scope_id
+
+
+@pytest.mark.asyncio
+async def test_a_nested_instance_stores_its_inner_template_and_collector(scoped_sm):
+    """An inner instance copies the outer instance's inner arm, and the inner collector runs under the outer copy's id."""
+    sm = scoped_sm
+    processor = TaskProcessor(sm)
+    dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(NESTED_FANOUT), name="t")
+    await _complete(processor, root, {"items": [{"i": 0}]})
+
+    fan_again = await _one(sm, dag_run_id, "fan_again")
+    outer_copy = _arm_template(fan_again)
+    inner_template = _arm_template(root)["arm_root"]
+    assert _callbacks_shape(_dumped(fan_again)) == _callbacks_shape(inner_template["dag_callbacks"])
+
+    await _complete(processor, fan_again, {"items": [{"j": 0}, {"j": 1}]})
+    for leaf in (await _by_name(sm, dag_run_id))["leaf"]:
+        assert leaf.parent_ids == [fan_again.id]
+        assert leaf.scope_id != fan_again.scope_id
+        assert _spec_shape({**outer_copy["arm_root"], "parameters": {}}, with_params=False) == _spec_shape(
+            {"name": leaf.name, "version": leaf.version, "queue": leaf.queue, "dag_callbacks": _dumped(leaf)},
+            with_params=False,
+        )
+        await _complete(processor, leaf)
+
+    inner = await _one(sm, dag_run_id, "inner_collect")
+    assert str(inner.id) == outer_copy["collector"]["id"]
+    assert inner.scope_id == fan_again.scope_id

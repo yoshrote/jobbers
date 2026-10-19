@@ -220,7 +220,7 @@ def test_collect_fan_in_keys_walks_into_dynamic_fanout_collector():
         dag_callbacks=[FanInCallback(task=grand_collector, fan_in_key=fan_key)],
     )
     arm_root = make_spec("arm_root")
-    fanout_cb = DynamicFanOutCallback(arm_root=arm_root, collector=collector, items_key="items")
+    fanout_cb = DynamicFanOutCallback(arm_root=arm_root, collector=collector)
     dispatcher = DAGTaskSpec(name="dispatcher", dag_callbacks=[fanout_cb])
 
     result = collect_fan_in_keys(dispatcher)
@@ -237,7 +237,7 @@ def test_collect_fan_in_keys_does_not_walk_into_arm_root():
     )
     arm_root = DAGTaskSpec(name="arm_root", dag_callbacks=[SimpleCallback(task=arm_step)])
     collector = make_spec("collector")
-    fanout_cb = DynamicFanOutCallback(arm_root=arm_root, collector=collector, items_key="items")
+    fanout_cb = DynamicFanOutCallback(arm_root=arm_root, collector=collector)
     dispatcher = DAGTaskSpec(name="dispatcher", dag_callbacks=[fanout_cb])
 
     result = collect_fan_in_keys(dispatcher)
@@ -259,7 +259,7 @@ def test_dag_node_fan_in_predecessors_walks_into_fanout_collector():
         dag_callbacks=[FanInCallback(task=grand_collector, fan_in_key=fan_key)],
     )
     arm_root_spec = make_spec("arm_root")
-    fanout_cb = DynamicFanOutCallback(arm_root=arm_root_spec, collector=collector_spec, items_key="items")
+    fanout_cb = DynamicFanOutCallback(arm_root=arm_root_spec, collector=collector_spec)
 
     dispatcher_node = DAGNode("dispatcher")
     dispatcher_node.add_fanout_callback(fanout_cb)

@@ -109,7 +109,7 @@
     "/task-status/{task_id}": {
       "get": {
         "summary": "Get Task Status",
-        "description": "Retrieve the status of a specific task.\n\nIf the task is the root of a DAG (has ``dag_callbacks``), the response\nincludes a ``dag_diagram`` field containing a mermaid flowchart of the\nfull DAG structure rooted at this task.\n\n``version``, ``parent_ids`` and ``scope_id`` place the task within its DAG run: the\nfrontend's run views use them to attach fan-out arm instances, whose ids are minted at\nruntime, to the node in ``dag_diagram`` they were cloned from.",
+        "description": "Retrieve the status of a specific task.\n\nIf the task is the root of a DAG (has ``dag_callbacks``), the response\nincludes a ``dag_diagram`` field containing a mermaid flowchart of the\nfull DAG structure rooted at this task.\n\n``version``, ``parent_ids``, ``scope_id`` and ``dag_callbacks`` place the task within\nits DAG run. The frontend's run views build the plan from the roots' ``dag_callbacks``\n(the DAG as submitted, as data), and map each fan-out arm instance -- a copy of its arm\ntemplate with ids minted at runtime -- back to the template by walking the instance\nroot's own ``dag_callbacks`` beside it.",
         "operationId": "get_task_status_task_status__task_id__get",
         "parameters": [
           {
@@ -2115,11 +2115,6 @@
           "collector": {
             "$ref": "#/components/schemas/DAGTaskSpec"
           },
-          "items_key": {
-            "type": "string",
-            "title": "Items Key",
-            "default": "items"
-          },
           "fan_in_ttl": {
             "type": "integer",
             "title": "Fan In Ttl",
@@ -2141,7 +2136,7 @@
           "collector"
         ],
         "title": "DynamicFanOutCallback",
-        "description": "Declarative dynamic fan-out driven by the dispatcher task's result data.\n\nThe processor reads arm parameters from the dispatcher task's results and\nspawns one arm instance per entry.\n\n``arm_root`` is a template ``DAGTaskSpec`` for the root of each arm chain.\nEach entry in ``dispatcher.results[items_key]`` (a list of dicts) is\nshallow-merged into the arm root's parameters (entry values take precedence\nover the template's static parameters).\n\n``collector`` is submitted once every arm instance has finished: each instance\nis tracked as a scope (``Task.scope_id``) that closes when it has no pending\nwork left. The collector keeps its spec id; it is also the fan-out's id.\n\nThis callback type is produced by the mermaid parser when it encounters a\n``==>`` fan-out edge.  Task functions that need runtime control over arm\nstructure should continue to use ``DynamicFanOut`` / ``TaskResult`` instead."
+        "description": "Declarative dynamic fan-out driven by the dispatcher task's result data.\n\nThe processor reads arm parameters from the dispatcher task's results and\nspawns one arm instance per entry.\n\n``arm_root`` is a template ``DAGTaskSpec`` for the root of each arm chain.\nEach entry in ``dispatcher.results[\"items\"]`` (a list of dicts) is\nshallow-merged into the arm root's parameters (entry values take precedence\nover the template's static parameters).\n\n``collector`` is submitted once every arm instance has finished: each instance\nis tracked as a scope (``Task.scope_id``) that closes when it has no pending\nwork left. The collector keeps its spec id; it is also the fan-out's id.\n\nThis callback type is produced by the mermaid parser when it encounters a\n``==>`` fan-out edge.  Task functions that need runtime control over arm\nstructure should continue to use ``DynamicFanOut`` / ``TaskResult`` instead."
       },
       "ErrorCallback": {
         "properties": {

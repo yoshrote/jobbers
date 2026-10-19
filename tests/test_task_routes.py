@@ -1476,6 +1476,9 @@ async def test_get_task_status_dag_root_includes_diagram(state_manager):
     data = response.json()
     assert "dag_diagram" in data
     assert "root_task" in data["dag_diagram"]
+    # The plan as data, which the run views build from.
+    assert [cb["type"] for cb in data["dag_callbacks"]] == ["simple"]
+    assert data["dag_callbacks"][0]["task"]["name"] == "child_task"
 
 
 @pytest.mark.asyncio
@@ -1501,6 +1504,8 @@ async def test_get_task_status_includes_run_placement(state_manager):
     assert data["version"] == 3
     assert data["parent_ids"] == [str(parent)]
     assert data["scope_id"] == str(scope)
+    # The run views pair an arm instance with its template through this.
+    assert data["dag_callbacks"] == []
 
 
 @pytest.mark.asyncio

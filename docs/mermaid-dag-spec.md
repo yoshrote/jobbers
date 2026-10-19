@@ -64,7 +64,7 @@ fetch_data(limit=100, ids=~WzEsMiwzXQ==, config=~eyJyZXRyaWVzIjozfQ==)
 | `==>` | **Dynamic fan-out** — the source task's results drive a runtime fan-out. The destination is the arm-chain root template. See the Dynamic fan-out section below. |
 | `--o` | **Fan-in boundary** — marks the arm terminal. The destination is the collector task submitted once all arm instances have completed. |
 
-Every arrow is valid mermaid, so a jobbers diagram renders in any mermaid viewer. Fan-out was once written `-->>`, or `--"key">>` for a custom items key; mermaid rejects both, and both are now parse errors that name `==>`. A fan-out always reads `results["items"]`.
+Every arrow is valid mermaid, so a jobbers diagram renders in any mermaid viewer. A fan-out always reads `results["items"]`.
 
 ### Queues
 
@@ -131,7 +131,7 @@ flowchart TD
 
 ## Reserved `{...}` section
 
-The generator (`dag_spec_to_mermaid`) only ever draws the DAG as submitted. The admin UI's Summary and Execution views of a run are built on the frontend from this output plus task records (see [interacting-with-dags.md](interacting-with-dags.md#viewing-a-run)), so the generator's line format is a contract with `frontend/src/utils/dagViews.js`. `test_generator_line_format_contract` pins it.
+The generator (`dag_spec_to_mermaid`) only ever draws the DAG as submitted. The admin UI's views of a run are built on the frontend from the stored specs, not from this text (see [interacting-with-dags.md](interacting-with-dags.md#viewing-a-run)).
 
 The generator appends a status section inside the label and colourises nodes when task status is available:
 

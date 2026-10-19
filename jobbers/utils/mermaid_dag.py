@@ -452,7 +452,7 @@ def _extract_edges_from_line(
     - ``==>``         dynamic fan-out (dispatcher → arm root)
     - ``--o``         fan-in boundary (arm terminal → collector)
 
-    Fan-out used to be written ``-->>``, or ``--"key">>`` for a custom items key. Mermaid
+    Fan-out used to be written ``-->>``, or ``--"key">>`` to read another results key. Mermaid
     rejects both, so a diagram using them could not be rendered. They are now a parse
     error naming the replacement, rather than lexing as a ``-->`` with a stray ``>``.
     """
@@ -905,9 +905,16 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
         except MermaidParseError as exc:
             raise MermaidParseError(f"Node '{nid}': {exc}") from exc
 
-    # Router labels share the task grammar.
+    # Router labels share the task grammar. A router has no queue, so the task-label hint
+    # (label the edge into the node) would be wrong here: it gets its own message.
     parsed_routers: dict[str, ParsedLabel] = {}
     for rid, label in router_labels.items():
+        m = _LABEL_RE.match(_STATUS_SUFFIX_RE.sub("", label).strip())
+        if m and m.group("queue") is not None:
+            raise MermaidParseError(
+                f"Router '{rid}' declares a queue (':{m.group('queue')}'). Routers do not run on a "
+                f"queue; label the edges to its candidates instead: '{rid} -->|{m.group('queue')}| C'."
+            )
         try:
             parsed_routers[rid] = _parse_label(label)
         except MermaidParseError as exc:
@@ -1308,13 +1315,6 @@ def dag_spec_to_mermaid(
 
     A node's queue is the label on every edge into it (``src -->|heavy| dst``); a root on a
     non-default queue gets a ``start((start)) -->|heavy| root`` marker.
-
-    The frontend's other views of a run (``frontend/src/utils/dagViews.js``) are built by
-    parsing this output, so its line format is a contract: a ``flowchart TD`` header, one
-    line per node (``id["label"]`` or ``id{"label"}:::router``, optionally ``:::class``,
-    or the ``start((start))`` marker), then one ``src ARROW[|queue|] dst`` line per edge,
-    then the ``classDef`` block. Change it and that parser together
-    (``test_generator_line_format_contract`` pins it).
 
     :param spec: Root task spec; the tree is walked depth-first.
     :param task_statuses: Optional mapping of task-id string →

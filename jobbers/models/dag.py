@@ -148,7 +148,6 @@ class DAGTaskSpec(BaseModel):
                         arm_root=cb.arm_root._remap(id_map) if cb.arm_root is not None else None,
                         arm_router=cb.arm_router._remap(id_map) if cb.arm_router is not None else None,
                         collector=cb.collector._remap(id_map),
-                        items_key=cb.items_key,
                         fan_in_ttl=cb.fan_in_ttl,
                         error_callback=new_err,
                     )
@@ -202,6 +201,11 @@ class ErrorCallback(BaseModel):
     error_callback: DAGTaskSpec
 
 
+# The dispatcher result key a declarative fan-out reads its items from. Fixed: a
+# diagram has no way to name another, so neither does the callback.
+FANOUT_ITEMS_KEY = "items"
+
+
 class DynamicFanOutCallback(BaseModel):
     """
     Declarative dynamic fan-out driven by the dispatcher task's result data.
@@ -210,7 +214,7 @@ class DynamicFanOutCallback(BaseModel):
     spawns one arm instance per entry.
 
     ``arm_root`` is a template ``DAGTaskSpec`` for the root of each arm chain.
-    Each entry in ``dispatcher.results[items_key]`` (a list of dicts) is
+    Each entry in ``dispatcher.results["items"]`` (a list of dicts) is
     shallow-merged into the arm root's parameters (entry values take precedence
     over the template's static parameters).
 
@@ -229,7 +233,6 @@ class DynamicFanOutCallback(BaseModel):
     # router (mermaid ``A ==> R``). Exactly one of the two is always set.
     arm_router: RouterSpec | None = None
     collector: DAGTaskSpec
-    items_key: str = "items"
     fan_in_ttl: int = 86400
     error_callback: DAGTaskSpec | None = None
 
