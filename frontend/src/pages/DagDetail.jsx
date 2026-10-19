@@ -1,9 +1,10 @@
 import mermaid from 'mermaid'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { cancelDag, getDag, getDagResumeCheck, getTaskStatus, resumeDag } from '../api/client'
 import DagStatusBadge from '../components/DagStatusBadge'
 import StatusBadge from '../components/StatusBadge'
+import { VIEWS, mapTasks, parsePlanDiagram, renderView } from '../utils/dagViews'
 
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
@@ -13,49 +14,17 @@ const DAG_CANCELLABLE = new Set(['running', 'partial_failure', 'failed'])
 // never do.
 const DAG_RESUME_CHECKABLE = new Set(['partial_failure', 'failed', 'cancelled'])
 
-const STATUS_CLASS = {
-  failed:    'status_error',
-  dropped:   'status_error',
-  stalled:   'status_error',
-  completed: 'status_done',
-  scheduled: 'status_scheduled',
-  submitted: 'status_scheduled',
-  cancelled: 'status_cancelled',
-}
+const VIEW_OPTIONS = [
+  { value: VIEWS.PLAN,      label: 'Plan',      title: 'The DAG as submitted: every branch and error path' },
+  { value: VIEWS.SUMMARY,   label: 'Summary',   title: 'What ran, with each fan-out arm aggregated across its instances' },
+  { value: VIEWS.EXECUTION, label: 'Execution', title: 'What ran, with every fan-out arm instance drawn' },
+]
 
-const CLASS_DEFS = [
-  '    classDef status_error     fill:#f8d7da,stroke:#dc3545,color:#000',
-  '    classDef status_done      fill:#d4edda,stroke:#28a745,color:#000',
-  '    classDef status_scheduled fill:#fff3cd,stroke:#ffc107,color:#000',
-  '    classDef status_cancelled fill:#e2e3e5,stroke:#6c757d,color:#000',
-  '    classDef status_active    fill:#cce5ff,stroke:#0d6efd,color:#000',
-  '    classDef status_degraded  fill:#fef3c7,stroke:#d97706,color:#000',
-].join('\n')
-
-// The task that stands in for a failed router node. It carries the router node's own id,
-// so its status colours the rhombus with no extra mapping -- but a COMPLETED one means the
-// '-.->' degraded path was taken, not that the routing succeeded, so it must not go green.
-const RERUN_ROUTER_TASK = 'jobbers__rerun_router'
-
-function nodeClass(task) {
-  if (task.name === RERUN_ROUTER_TASK && task.status === 'completed') return 'status_degraded'
-  return STATUS_CLASS[task.status] ?? 'status_active'
-}
-
-function applyStatusColors(diagram, tasks) {
-  if (!diagram || !tasks.length) return diagram
-
-  // Remove backend-generated classDef lines and any existing :::class suffixes
-  let result = diagram
-    .replace(/:::[\w]+/g, '')
-    .replace(/^\s+classDef .+\n?/gm, '')
-
-  // Append our classDef block and per-node class assignments
-  const classLines = tasks
-    .filter((t) => t.id && t.status)
-    .map((t) => `    class ${t.id} ${nodeClass(t)}`)
-
-  return result.trimEnd() + '\n' + CLASS_DEFS + '\n' + classLines.join('\n')
+// The run's roots carry its plan. Arm tasks carry a dag_diagram too (each is a copy of the
+// arm template), so only parentless tasks count.
+function planDiagrams(tasks) {
+  const roots = tasks.filter((t) => t.dag_diagram && !(t.parent_ids?.length))
+  return roots.map((t) => t.dag_diagram)
 }
 
 function MermaidDiagram({ diagram }) {
@@ -86,7 +55,7 @@ export default function DagDetail() {
   const { dagRunId } = useParams()
   const [run, setRun]         = useState(null)
   const [tasks, setTasks]     = useState([])
-  const [diagram, setDiagram] = useState(null)
+  const [view, setView]       = useState(VIEWS.SUMMARY)
   const [loading, setLoading] = useState(true)
   const [error, setError]     = useState(null)
   const [msg, setMsg]         = useState(null)
@@ -104,9 +73,6 @@ export default function DagDetail() {
       )
       setTasks(taskResults)
 
-      const root = taskResults.find((t) => t.dag_diagram)
-      if (root) setDiagram(applyStatusColors(root.dag_diagram, taskResults))
-
       if (DAG_RESUME_CHECKABLE.has(dagRun.status)) {
         getDagResumeCheck(dagRunId).then(setResumeCheck).catch(() => setResumeCheck(null))
       } else {
@@ -120,6 +86,16 @@ export default function DagDetail() {
   }
 
   useEffect(() => { load() }, [dagRunId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Re-rendered locally on a view change; nothing is refetched.
+  const { diagram, ambiguous } = useMemo(() => {
+    const texts = planDiagrams(tasks)
+    if (!texts.length) return { diagram: null, ambiguous: 0 }
+    const plan = parsePlanDiagram(...texts)
+    const known = tasks.filter((t) => !t.error)
+    const mapping = mapTasks(plan, known)
+    return { diagram: renderView(plan, known, view, mapping), ambiguous: mapping.ambiguous.size }
+  }, [tasks, view])
 
   async function handleCancel() {
     if (!window.confirm('Cancel this DAG run? Non-terminal tasks will be stopped.')) return
@@ -186,7 +162,28 @@ export default function DagDetail() {
 
       {diagram && (
         <div className="card">
-          <h2 style={{ marginTop: 0 }}>DAG Structure</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '0.5rem' }}>
+            <h2 style={{ margin: 0 }}>DAG Structure</h2>
+            <div role="group" aria-label="Diagram view" style={{ display: 'flex', gap: '0.25rem' }}>
+              {VIEW_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  className={`btn ${view === opt.value ? 'btn-primary' : 'btn-secondary'}`}
+                  aria-pressed={view === opt.value}
+                  title={opt.title}
+                  onClick={() => setView(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {ambiguous > 0 && view !== VIEWS.PLAN && (
+            <p className="empty-msg">
+              {ambiguous} task(s) could not be placed with certainty: a node has two successors with the
+              same name, version and queue.
+            </p>
+          )}
           <MermaidDiagram diagram={diagram} />
         </div>
       )}

@@ -314,13 +314,13 @@ def build_router_placeholder(
     ``terminal_statuses() - stuck_statuses() == {COMPLETED}`` -- every other terminal
     status would claim the run needs operator intervention when it does not.
 
-    *fanout_callback* is set for a per-item router (``-->>``), whose re-run has to rebuild
+    *fanout_callback* is set for a per-item router (``==>``), whose re-run has to rebuild
     the whole fan-out and not just one selection, so the placeholder carries the callback
     it has to re-drive. ``mode`` records which of the two a resume is looking at rather
     than making ``rerun_router`` infer it from which keys are present.
 
-    Runs on the parent's queue: a router has no queue of its own (``:queue`` on a router
-    label is a parse error), and the parent's is where the work already was.
+    Runs on the parent's queue: a router has no queue of its own (a queue label on the
+    edge into a router is a parse error), and the parent's is where the work already was.
     """
     params = RouterPlaceholderParams(
         router_spec=router,
@@ -815,7 +815,7 @@ class TaskProcessor:
 
         Reads ``parent.results[cb.items_key]`` (a list of dicts) and spawns one
         arm instance per entry. With ``cb.arm_root`` set, every arm clones that
-        one template. With ``cb.arm_router`` set instead (mermaid ``A -->> R``),
+        one template. With ``cb.arm_router`` set instead (mermaid ``A ==> R``),
         each item is routed on its own, so different items can start different
         tasks on different queues. Either way the entry's params are
         shallow-merged into the chosen template (entry values win), and

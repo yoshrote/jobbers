@@ -44,7 +44,7 @@ Task functions may return a plain dict, `None`, or a `TaskResult`:
 | --- | --- |
 | `dict` | Stored as `task.results`; available to downstream tasks via `task.parent_results`. |
 | `None` | Treated as an empty result (`{}`). Use for fire-and-forget tasks that produce no output. |
-| `TaskResult` | Only needed for the *programmatic* `DynamicFanOut` API. For diagram-declared fan-outs (`-->>` / `--o`), return a plain dict instead. See [dag-composition.md](dag-composition.md). |
+| `TaskResult` | Only needed for the *programmatic* `DynamicFanOut` API. For diagram-declared fan-outs (`==>` / `--o`), return a plain dict instead. See [dag-composition.md](dag-composition.md). |
 
 For most tasks, return a plain dict:
 
@@ -57,7 +57,7 @@ async def compute_stats(dataset_id: int, **kwargs) -> dict:
 
 ### Fanout dispatcher result shape
 
-When a task is declared as a dynamic fan-out dispatcher in a mermaid diagram (`-->>` edge), its return dict must include a list of parameter dicts under a configured key.  The processor reads this list and spawns one arm instance per entry.
+When a task is declared as a dynamic fan-out dispatcher in a mermaid diagram (`==>` edge), its return dict must include a list of parameter dicts under a configured key.  The processor reads this list and spawns one arm instance per entry.
 
 **Default key:** `"items"`
 
@@ -73,8 +73,6 @@ async def fetch_records(**kwargs) -> dict:
         ],
     }
 ```
-
-**Custom key:** set in the diagram edge label — `A --"batches">> B` reads `results["batches"]`.
 
 **Parameter merging:** each entry dict is shallow-merged into the arm template's static parameters from the diagram.  Entry values take precedence over template defaults.
 

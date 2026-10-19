@@ -219,14 +219,14 @@ class DynamicFanOutCallback(BaseModel):
     work left. The collector keeps its spec id; it is also the fan-out's id.
 
     This callback type is produced by the mermaid parser when it encounters a
-    ``-->>`` fan-out edge.  Task functions that need runtime control over arm
+    ``==>`` fan-out edge.  Task functions that need runtime control over arm
     structure should continue to use ``DynamicFanOut`` / ``TaskResult`` instead.
     """
 
     type: Literal["dynamic_fanout"] = "dynamic_fanout"
     arm_root: DAGTaskSpec | None = None
     # Set instead of ``arm_root`` when the arm root is chosen per item by a
-    # router (mermaid ``A -->> R``). Exactly one of the two is always set.
+    # router (mermaid ``A ==> R``). Exactly one of the two is always set.
     arm_router: RouterSpec | None = None
     collector: DAGTaskSpec
     items_key: str = "items"
@@ -414,7 +414,7 @@ class DAGNode:
         self._parameters: dict[str, Any] = parameters or {}
         # (successor_node, fan_in_key or None, error_node or None)
         self._successors: list[tuple[DAGNode, str | None, DAGNode | None]] = []
-        # DynamicFanOutCallback entries declared via the mermaid parser (-->> / --o edges).
+        # DynamicFanOutCallback entries declared via the mermaid parser (==> / --o edges).
         self._fanout_callbacks: list[DynamicFanOutCallback] = []
         # RouterCallback entries declared via the mermaid parser (--> into a rhombus node).
         self._router_callbacks: list[RouterCallback] = []

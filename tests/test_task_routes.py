@@ -1478,6 +1478,45 @@ async def test_get_task_status_dag_root_includes_diagram(state_manager):
     assert "root_task" in data["dag_diagram"]
 
 
+@pytest.mark.asyncio
+async def test_get_task_status_includes_run_placement(state_manager):
+    """GET /task-status/{id} reports parent_ids and scope_id, which the run views attach arms by."""
+    parent, scope = ULID(), ULID()
+    task = Task(
+        id=ULID1,
+        name="arm_task",
+        version=3,
+        status="submitted",
+        submitted_at=FROZEN_TIME,
+        parent_ids=[parent],
+        scope_id=scope,
+    )
+    await state_manager.task_state.save_task(task)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/task-status/{ULID1}")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["version"] == 3
+    assert data["parent_ids"] == [str(parent)]
+    assert data["scope_id"] == str(scope)
+
+
+@pytest.mark.asyncio
+async def test_get_task_status_top_level_task_has_no_scope(state_manager):
+    """A top-level task reports an empty parent list and a null scope."""
+    task = Task(id=ULID1, name="root_task", status="submitted", submitted_at=FROZEN_TIME)
+    await state_manager.task_state.save_task(task)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/task-status/{ULID1}")
+
+    data = response.json()
+    assert data["parent_ids"] == []
+    assert data["scope_id"] is None
+
+
 # ── DLQ resubmit with task_version filter ────────────────────────────────────
 
 
@@ -1835,11 +1874,11 @@ flowchart TD
     A["router_root"]
     R{"pick_branch"}
     B["branch_one"]
-    C["branch_two:heavy"]
+    C["branch_two"]
 
     A --> R
     R --> B
-    R --> C
+    R -->|heavy| C
 """
 
 
@@ -1884,7 +1923,7 @@ async def test_submit_dag_with_unregistered_router_returns_400():
 @pytest.mark.usefixtures("router_dag_registry")
 async def test_submit_dag_with_unregistered_router_candidate_returns_400():
     """A candidate task missing from the registry is rejected even though the router exists."""
-    diagram = ROUTER_DIAGRAM.replace("branch_two:heavy", "totally_unregistered_xyz:heavy")
+    diagram = ROUTER_DIAGRAM.replace('C["branch_two"]', 'C["totally_unregistered_xyz"]')
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post("/submit-dag", json={"diagram": diagram})
@@ -1910,7 +1949,7 @@ async def test_submit_dag_with_router_succeeds(state_manager):
     assert detail.status_code == 200
     diagram = detail.json()["dag_diagram"]
     assert '{"pick_branch"}:::router' in diagram
-    assert "branch_two:heavy" in diagram
+    assert "-->|heavy| " in diagram
 
 
 @pytest.mark.asyncio
@@ -1939,14 +1978,14 @@ flowchart TD
     A["router_root"]
     R{"pick_branch"}
     B["branch_one"]
-    C["branch_two:heavy"]
+    C["branch_two"]
     R2{"pick_branch"}
     D["branch_one"]
     E["branch_two"]
 
     A --> R
     R --> B
-    R --> C
+    R -->|heavy| C
     B --> R2
     R2 --> D
     R2 --> E

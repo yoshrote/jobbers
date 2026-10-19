@@ -63,8 +63,8 @@ you.
 Queue names must match `^[a-zA-Z_][a-zA-Z0-9_]*$` — letters, digits and underscores,
 not starting with a digit. **Hyphens are not allowed**: use `priority_shard_a`, not
 `priority-shard-a`. The rule is the same identifier rule used for task and router
-names, so that any queue can be named from a mermaid diagram label
-(`task_name:queue_name`).
+names, so that any queue can be named from a mermaid edge label
+(`A -->|queue_name| B`).
 
 Enforced on create (the `QueueConfig.name` validator) and on update (the
 `PUT /queues/{name}` path pattern). Role names are unconstrained — a role is never

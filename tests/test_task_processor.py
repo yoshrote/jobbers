@@ -1232,7 +1232,7 @@ async def test_handle_declarative_fanout_arm_with_internal_fan_in_inits_its_join
         E["arm_merge"]
         G["arm_terminal"]
         F["collector"]
-        A -->> B
+        A ==> B
         B --> C
         B --> D
         C --> E
@@ -1333,7 +1333,7 @@ async def test_handle_declarative_fanout_preserves_nested_dispatch_on_arm_task()
     An arm task that is itself a nested dispatcher keeps its own DynamicFanOutCallback.
 
     End-to-end regression test for the canonical nested-fanout mermaid example
-    (A -->> B; B -->> R; R --o D; D --o C): when outer dispatcher A completes and
+    (A ==> B; B ==> R; R --o D; D --o C): when outer dispatcher A completes and
     _handle_declarative_fanout rebuilds/submits arm B, B's submitted task must still
     carry the inner DynamicFanOutCallback — otherwise B's own dispatch to R/D is
     silently dropped when B executes.

@@ -174,9 +174,9 @@ You can also describe a DAG as a Mermaid `flowchart TD` diagram and submit it ov
 
 ```mermaid
 flowchart TD
-  A["ingest_data:default"]
-  B["process_data:default"]
-  C["publish_results:default"]
+  A["ingest_data"]
+  B["process_data"]
+  C["publish_results"]
   A --> B --> C
 ```
 

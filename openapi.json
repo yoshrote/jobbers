@@ -109,7 +109,7 @@
     "/task-status/{task_id}": {
       "get": {
         "summary": "Get Task Status",
-        "description": "Retrieve the status of a specific task.\n\nIf the task is the root of a DAG (has ``dag_callbacks``), the response\nincludes a ``dag_diagram`` field containing a mermaid flowchart of the\nfull DAG structure rooted at this task.",
+        "description": "Retrieve the status of a specific task.\n\nIf the task is the root of a DAG (has ``dag_callbacks``), the response\nincludes a ``dag_diagram`` field containing a mermaid flowchart of the\nfull DAG structure rooted at this task.\n\n``version``, ``parent_ids`` and ``scope_id`` place the task within its DAG run: the\nfrontend's run views use them to attach fan-out arm instances, whose ids are minted at\nruntime, to the node in ``dag_diagram`` they were cloned from.",
         "operationId": "get_task_status_task_status__task_id__get",
         "parameters": [
           {
@@ -2141,7 +2141,7 @@
           "collector"
         ],
         "title": "DynamicFanOutCallback",
-        "description": "Declarative dynamic fan-out driven by the dispatcher task's result data.\n\nThe processor reads arm parameters from the dispatcher task's results and\nspawns one arm instance per entry.\n\n``arm_root`` is a template ``DAGTaskSpec`` for the root of each arm chain.\nEach entry in ``dispatcher.results[items_key]`` (a list of dicts) is\nshallow-merged into the arm root's parameters (entry values take precedence\nover the template's static parameters).\n\n``collector`` is submitted once every arm instance has finished: each instance\nis tracked as a scope (``Task.scope_id``) that closes when it has no pending\nwork left. The collector keeps its spec id; it is also the fan-out's id.\n\nThis callback type is produced by the mermaid parser when it encounters a\n``-->>`` fan-out edge.  Task functions that need runtime control over arm\nstructure should continue to use ``DynamicFanOut`` / ``TaskResult`` instead."
+        "description": "Declarative dynamic fan-out driven by the dispatcher task's result data.\n\nThe processor reads arm parameters from the dispatcher task's results and\nspawns one arm instance per entry.\n\n``arm_root`` is a template ``DAGTaskSpec`` for the root of each arm chain.\nEach entry in ``dispatcher.results[items_key]`` (a list of dicts) is\nshallow-merged into the arm root's parameters (entry values take precedence\nover the template's static parameters).\n\n``collector`` is submitted once every arm instance has finished: each instance\nis tracked as a scope (``Task.scope_id``) that closes when it has no pending\nwork left. The collector keeps its spec id; it is also the fan-out's id.\n\nThis callback type is produced by the mermaid parser when it encounters a\n``==>`` fan-out edge.  Task functions that need runtime control over arm\nstructure should continue to use ``DynamicFanOut`` / ``TaskResult`` instead."
       },
       "ErrorCallback": {
         "properties": {

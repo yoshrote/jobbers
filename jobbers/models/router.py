@@ -43,7 +43,7 @@ class RouterMode(StrEnum):
     """Reached by ``parent --> R``. Routes the parent's results once."""
 
     PER_ITEM = "per_item"
-    """Reached by ``parent -->> R``. Routes each item of a fan-out separately."""
+    """Reached by ``parent ==> R``. Routes each item of a fan-out separately."""
 
 
 class RouterFailureReason(StrEnum):

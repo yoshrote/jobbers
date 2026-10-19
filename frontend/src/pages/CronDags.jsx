@@ -7,7 +7,7 @@ mermaid.initialize({ startOnLoad: false, theme: 'default' })
 const EMPTY_FORM = {
   name: '',
   cron_expr: '',
-  diagram: 'flowchart TD\n    A["task_name:queue(key=val)"]',
+  diagram: 'flowchart TD\n    start((start)) -->|queue| A["task_name(key=val)"]',
   enabled: true,
   concurrency_policy: 'always',
 }

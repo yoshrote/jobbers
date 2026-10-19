@@ -77,9 +77,9 @@ root.then(chunk_a, chunk_b, chunk_c)
 
 ```mermaid
 graph TD
-    R[split_work] --> A[process_chunk shard=a]
-    R --> B[process_chunk shard=b]
-    R --> C[process_chunk shard=c]
+    R[split_work] --> A["process_chunk(shard=a)"]
+    R --> B["process_chunk(shard=b)"]
+    R --> C["process_chunk(shard=c)"]
 ```
 
 All three `process_chunk` tasks are submitted simultaneously when `split_work` completes. They run concurrently, limited only by queue concurrency settings.
@@ -98,8 +98,8 @@ DAGNode.merge(a, b, into=collector)
 
 ```mermaid
 graph TD
-    A[process_chunk shard=a] --> C[merge_results]
-    B[process_chunk shard=b] --> C
+    A["process_chunk(shard=a)"] --> C[merge_results]
+    B["process_chunk(shard=b)"] --> C
 ```
 
 `merge_results` is submitted only after **all** predecessors have completed. Under the hood, `submit_dag` pre-populates a Redis set with both predecessor IDs; each predecessor atomically removes itself from the set on completion, and the last one out triggers the collector.
@@ -122,8 +122,8 @@ DAGNode.merge(a, b, into=collector)
 
 ```mermaid
 graph TD
-    R[split_work] --> A[process_chunk shard=a]
-    R --> B[process_chunk shard=b]
+    R[split_work] --> A["process_chunk(shard=a)"]
+    R --> B["process_chunk(shard=b)"]
     A --> C[merge_results]
     B --> C
 ```
@@ -176,13 +176,13 @@ based on what the previous one produced. Routers are declared in a mermaid diagr
 flowchart TD
     A["classify_order"]
     R{"route_by_tier"}
-    P["fulfil_order:priority"]
-    S["fulfil_order:standard"]
+    P["fulfil_order"]
+    S["fulfil_order"]
     C["confirm"]
 
     A --> R
-    R --> P
-    R --> S
+    R -->|priority| P
+    R -->|standard| S
     P --> C
     S --> C
 ```
@@ -290,8 +290,8 @@ a.then(b, on_error=notify)
 
 ```mermaid
 graph TD
-    A[fetch_data] -->|COMPLETED| B[process_data]
-    A -->|FAILED| E[notify_failure]
+    A[fetch_data] --> B[process_data]
+    A -.-> E[notify_failure]
 ```
 
 The error task receives `parent_ids=[failing_task.id]` so it can inspect the failure. Use `parent_errors()`, not `parent_results()`, to see *why* it failed — a permanently-failed task's `results` stays `{}` (the function raised before returning anything); the error text lives in `errors`:
@@ -339,7 +339,7 @@ The error node itself is a plain `DAGNode` and can have its own `then()` chain f
 
 ### Dynamic Fan-Out
 
-When the number of arms is not known until runtime, declare it in the mermaid diagram using `-->>` (fan-out) and `--o` (fan-in boundary) edges:
+When the number of arms is not known until runtime, declare it in the mermaid diagram using `==>` (fan-out) and `--o` (fan-in boundary) edges:
 
 ```mermaid
 flowchart TD
@@ -347,7 +347,7 @@ flowchart TD
     B["process_record"]
     C["aggregate_results"]
 
-    D -->> B
+    D ==> B
     B --o C
 ```
 
@@ -369,8 +369,7 @@ The processor reads `results["items"]` and spawns one `process_record` instance 
 
 | Convention | Details |
 | ---------- | ------- |
-| Default key | `"items"` — the processor reads `results["items"]` by default |
-| Custom key | Add a label to the `-->>` edge: `D --"batches">> B` reads `results["batches"]` |
+| Items key | Always `"items"` — the processor reads `results["items"]` |
 | Entry shape | Each entry is a `dict`; its keys are merged into the arm template's static parameters (entry values take precedence) |
 | Non-list / missing | Processor submits the collector immediately with zero arms and logs a warning |
 | Other result fields | Any other keys in the returned dict (`"count"`, etc.) are stored on the dispatcher task and accessible via `parent_results()` |
@@ -386,7 +385,7 @@ flowchart TD
     E["finish_processing"]
     C["aggregate_results"]
 
-    D -->> B
+    D ==> B
     B --> E
     E --o C
 ```
@@ -524,7 +523,7 @@ A `DAGNode` graph describes a **single run**. You cannot make one cron run depen
 
 ### Nested Dynamic Fan-Out
 
-When using the mermaid syntax (`-->>` / `--o`), nesting is supported — an arm task can itself be a dispatcher with its own `-->>` / `--o` pair (see the mermaid spec for the nested example).  When using the programmatic `DynamicFanOut` API directly, an arm task function returns its own `DynamicFanOut`.  Either way the outer collector waits for the inner fan-out: each arm instance is finished only when nothing in it is still running or waiting to run, and the inner fan-out's collector counts as part of the outer arm.
+When using the mermaid syntax (`==>` / `--o`), nesting is supported — an arm task can itself be a dispatcher with its own `==>` / `--o` pair (see the mermaid spec for the nested example).  When using the programmatic `DynamicFanOut` API directly, an arm task function returns its own `DynamicFanOut`.  Either way the outer collector waits for the inner fan-out: each arm instance is finished only when nothing in it is still running or waiting to run, and the inner fan-out's collector counts as part of the outer arm.
 
 Deep/wide nesting can put thousands of tasks in a single DAG run. See [dag-run-completion-tracking.md](dag-run-completion-tracking.md) for how DAG-run completion tracking stays O(1) per task completion at that scale, including a real ordering hazard that was found and fixed along the way.
 

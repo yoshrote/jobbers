@@ -72,6 +72,20 @@ GET /dags/{dag_run_id}
 
 Returns the run's `name`, aggregate `status` (`running`, `complete`, `degraded`, `partial_failure`, `failed`, `cancelling`, `cancelled`), `submitted_at`, and the full `task_ids` list for the run. `degraded` means every task succeeded but a router failed and its declared `-.->` fallback path was taken instead of the branch it would have chosen -- counted separately from `partial_failure` so that "a task in this run failed" keeps meaning exactly that (see [mermaid-dag-spec.md](mermaid-dag-spec.md#failure-handling)). `cancelling` means `POST /dags/{dag_run_id}/cancel` was called but at least one task hasn't reached a terminal status yet; `cancelled` means every task in the run has. For live per-task status with diagram colouring, poll `GET /task-status/{task_id}` on any task in the run and read its `dag_diagram` field (see [dag-composition.md](dag-composition.md)).
 
+### Viewing a run
+
+The backend draws only the **plan**, the DAG as submitted: a root task's `dag_diagram` from `GET /task-status/{task_id}`. The run page in the admin UI (`/dags/{dag_run_id}`) combines that plan with each task's `GET /task-status` record (`version`, `parent_ids`, `scope_id`, `status`) and offers three views:
+
+| View | Fan-outs | Router candidates | Error / degraded paths |
+| --- | --- | --- | --- |
+| **Plan** | arm template drawn once | all | all |
+| **Summary** | arm template drawn once, each node labelled with its instances' statuses (`{COMPLETED ×8 · FAILED ×2}`) | only the ones taken | only if they ran |
+| **Execution** | one subgraph per arm instance, every task drawn | only the ones taken | only if they ran |
+
+In Summary and Execution, an unconditional node that hasn't run yet is still drawn, uncoloured. Only conditional nodes (router candidates, error callbacks, degraded paths) wait for a task before they appear.
+
+Arm-instance ids are minted when the fan-out dispatches, so they never appear in the plan. The UI places each task by starting from its parent's node and picking the successor with the same name, version and queue, which is the same selector a router's `RouteTo` uses. If one node has two successors that agree on all three, the UI can't tell them apart: it picks the first and warns above the diagram. Arms of a fan-out that a task function returns at runtime aren't in the plan at all. They're drawn off their parents, and Summary groups siblings that share a name into one node. The code is in `frontend/src/utils/dagViews.js`.
+
 ---
 
 ## 2. Cron DAGs
@@ -287,7 +301,7 @@ A hung task blocks everything waiting on it — most acutely a fan-in collector,
 
 ### `fan_in_ttl` bounds the resume window for dynamic fan-out
 
-Static fan-in (two or more `-->` edges into the same node) tracks predecessors permanently until they all resolve — no TTL to worry about. Dynamic fan-out (a `DynamicFanOut` return value, or a `-->>` mermaid edge) is different: its fan-in tracking hash expires after `fan_in_ttl` (default `86400` seconds / 24h) regardless of whether the arms have resolved. If an arm stalls and nobody resumes the run within that window, `resume-check` starts reporting `fan_in_tracking_expired` (§4) even though the task history itself may still be intact. If your operational process for noticing and resuming a stuck fan-out run might take longer than a day, raise `fan_in_ttl` on the `DynamicFanOut(...)` call or the `-->>` callback accordingly — see [dag-composition.md](dag-composition.md) for where it's set.
+Static fan-in (two or more `-->` edges into the same node) tracks predecessors permanently until they all resolve — no TTL to worry about. Dynamic fan-out (a `DynamicFanOut` return value, or a `==>` mermaid edge) is different: its fan-in tracking hash expires after `fan_in_ttl` (default `86400` seconds / 24h) regardless of whether the arms have resolved. If an arm stalls and nobody resumes the run within that window, `resume-check` starts reporting `fan_in_tracking_expired` (§4) even though the task history itself may still be intact. If your operational process for noticing and resuming a stuck fan-out run might take longer than a day, raise `fan_in_ttl` on the `DynamicFanOut(...)` call or the `==>` callback accordingly — see [dag-composition.md](dag-composition.md) for where it's set.
 
 ### `on_shutdown` and retry policy
 

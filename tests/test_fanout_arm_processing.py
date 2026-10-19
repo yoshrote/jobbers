@@ -121,8 +121,8 @@ flowchart TD
     IC["inner_collect"]
     OC["outer_collect"]
 
-    A -->> B
-    B -->> Y
+    A ==> B
+    B ==> Y
     Y --o IC
     IC --o OC
 """
@@ -136,9 +136,9 @@ flowchart TD
     IC["inner_collect"]
     OC["outer_collect"]
 
-    A -->> X
+    A ==> X
     X --> B
-    B -->> Y
+    B ==> Y
     Y --o IC
     IC --o OC
 """
@@ -181,7 +181,7 @@ async def test_a_nested_fanout_holds_the_outer_collector_until_it_finishes(scope
 @pytest.mark.asyncio
 async def test_a_nested_dispatcher_may_have_its_own_successors(scoped_sm):
     """
-    `B --> Q` beside `B -->> Y`: the outer arm stays open for both Q and B's fan-out.
+    `B --> Q` beside `B ==> Y`: the outer arm stays open for both Q and B's fan-out.
 
     Before scopes this was a parse error -- B handed its arm's obligation to its
     collector, so Q would have run with nothing waiting on it.
@@ -211,8 +211,8 @@ async def test_work_after_a_nested_collector_is_part_of_the_arm(scoped_sm):
     processor = TaskProcessor(sm)
     diagram = """
     flowchart TD
-        A["split"] -->> B["fan_again"]
-        B -->> Y["leaf"]
+        A["split"] ==> B["fan_again"]
+        B ==> Y["leaf"]
         Y --o IC["inner_collect"]
         IC --> Z["after_inner"]
         Z --o OC["outer_collect"]
@@ -233,7 +233,7 @@ async def test_work_after_a_nested_collector_is_part_of_the_arm(scoped_sm):
 
 ROUTER_IN_ARM = """
 flowchart TD
-    D["dispatch"] -->> X["classify"]
+    D["dispatch"] ==> X["classify"]
     X --> R{"route_by_size"}
     R --> F["fast"]
     R --> S["slow"]
@@ -327,7 +327,7 @@ async def test_a_halted_router_inside_an_arm_holds_the_collector_until_resumed(s
 
 ERROR_IN_ARM = """
 flowchart TD
-    D["dispatch"] -->> X["classify"]
+    D["dispatch"] ==> X["classify"]
     X --> Y["finish"]
     Y --o C["collect"]
     X -.-> E["notify"]
@@ -401,7 +401,7 @@ flowchart TD
     C["collect"]
     J["publish"]
 
-    B -->> X
+    B ==> X
     X --o C
     A --> J
     B --> J
@@ -445,7 +445,7 @@ flowchart TD
     J["side"]
     K["rejoin"]
 
-    B -->> X
+    B ==> X
     X --o C
     B --> J
     C --> K
@@ -485,7 +485,7 @@ async def test_a_collector_branch_can_rejoin_a_sibling_branch(scoped_sm):
 
 FLAT_FANOUT = """
 flowchart TD
-    D["dispatch"] -->> X["arm"]
+    D["dispatch"] ==> X["arm"]
     X --o C["collect"]
 """
 
@@ -526,9 +526,9 @@ async def test_a_run_completes_once_the_collector_does(scoped_sm):
 
 NESTED_PER_ITEM = """
 flowchart TD
-    D["dispatch"] -->> B["fan_again"]
-    B -->> R{"route_by_region"}
-    R --> US["leaf:us"]
+    D["dispatch"] ==> B["fan_again"]
+    B ==> R{"route_by_region"}
+    R -->|us| US["leaf"]
     US --o IC["inner_collect"]
     IC --o OC["outer_collect"]
 """
@@ -592,7 +592,7 @@ async def test_a_failing_arm_leaf_fires_its_error_handler_in_the_arm(scoped_sm):
     processor = TaskProcessor(sm)
     diagram = """
     flowchart TD
-        D["dispatch"] -->> X["arm"]
+        D["dispatch"] ==> X["arm"]
         X --o C["collect"]
         X -.-> E["notify"]
     """

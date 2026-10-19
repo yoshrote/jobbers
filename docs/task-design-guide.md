@@ -106,7 +106,7 @@ to split at all.
 | Needs a heartbeat, most doesn't | Only long-running steps should set `max_heartbeat_interval` and call `task.heartbeat()`. Bundling a 5-second step with a 10-minute one forces the fast path to carry heartbeat plumbing it doesn't need. |
 | Different DLQ handling | Steps worth manual inspection on failure (`dead_letter_policy=SAVE`) vs. steps that are fine to just drop (`NONE`) shouldn't share a Task. |
 | Different `on_shutdown` needs | A non-idempotent step should almost never use `RESUBMIT` (see below); a cheap idempotent step often can. Splitting lets each carry the right policy. |
-| Fan-out parallelism | If a step can run once per item (e.g. per record, per file), make it its own Task so `DynamicFanOut` / `-->>` can parallelize it, instead of looping over items inside one Task function. |
+| Fan-out parallelism | If a step can run once per item (e.g. per record, per file), make it its own Task so `DynamicFanOut` / `==>` can parallelize it, instead of looping over items inside one Task function. |
 
 Conversely, **don't** split purely for code-organization reasons — two
 `await`s that are both cheap, both idempotent, and always fail/retry

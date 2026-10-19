@@ -35,23 +35,23 @@ flowchart TD
     A["measure_payload"]
     R{"route_by_size(threshold=100)"}
     B["fast_path"]
-    C["slow_path:heavy"]
+    C["slow_path"]
 
     A --> R
     R --> B
-    R --> C
+    R -->|heavy| C
 """
 
 TIERED_ROUTER = """
 flowchart TD
     A["classify_order"]
     R{"route_by_tier"}
-    P["fulfil_order:priority"]
-    S["fulfil_order:standard"]
+    P["fulfil_order"]
+    S["fulfil_order"]
 
     A --> R
-    R --> P
-    R --> S
+    R -->|priority| P
+    R -->|standard| S
 """
 
 CONVERGING = """
@@ -73,13 +73,13 @@ PER_ITEM = """
 flowchart TD
     A["fetch_records"]
     R{"route_by_region"}
-    US["process_record:us"]
-    EU["process_record:eu"]
+    US["process_record"]
+    EU["process_record"]
     C["aggregate"]
 
-    A -->> R
-    R --> US
-    R --> EU
+    A ==> R
+    R -->|us| US
+    R -->|eu| EU
     US --o C
     EU --o C
 """
@@ -1048,17 +1048,17 @@ async def test_one_error_edge_shared_by_several_callbacks_submits_one_task(state
 
 
 def test_per_item_router_may_not_declare_a_degraded_edge() -> None:
-    """A `-->>` fan-out is all-or-nothing, so a per-item degraded node has no meaning."""
+    """A `==>` fan-out is all-or-nothing, so a per-item degraded node has no meaning."""
     diagram = """
     flowchart TD
         A["fetch_records"]
         R{"route_by_region"}
-        US["process_record:us"]
+        US["process_record"]
         C["aggregate"]
         D["degraded_path"]
 
-        A -->> R
-        R --> US
+        A ==> R
+        R -->|us| US
         US --o C
         R -.-> D
     """
@@ -1075,8 +1075,8 @@ flowchart TD
     R2{"route_by_tier"}
     B["fast_path"]
     C["slow_path"]
-    P["fulfil_order:priority"]
-    S["fulfil_order:standard"]
+    P["fulfil_order"]
+    S["fulfil_order"]
     X["sibling"]
     Z["collect"]
 
@@ -1084,8 +1084,8 @@ flowchart TD
     R1 --> B
     R1 --> C
     A --> R2
-    R2 --> P
-    R2 --> S
+    R2 -->|priority| P
+    R2 -->|standard| S
     A --> Z
     X --> Z
 """
@@ -1133,7 +1133,7 @@ flowchart TD
     R{"route_by_total"}
     D["publish"]
 
-    A -->> X
+    A ==> X
     X --o C
     C --> R
     R --> D

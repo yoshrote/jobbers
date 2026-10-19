@@ -112,8 +112,9 @@ out of scope here, so for now it is rejected with a message saying so.
   - make it a mermaid `click` target on `DagDetail.jsx` that opens the arm's own
     subgraph and instance list.
 
-  This is a separate frontend and generator change. `expand_fanouts=False` is the
-  existing hook.
+  Superseded: arm rendering now lives on the frontend (`frontend/src/utils/dagViews.js`,
+  Summary and Execution views). The backend keeps only the plan view, and
+  `expand_fanouts` was removed.
 - A `-->` router inside an arm. That needs a successful routing to hand its parent's
   fan-in obligation to the chosen branch (see code review finding 6).
 - Node-level error callbacks (§2.4).

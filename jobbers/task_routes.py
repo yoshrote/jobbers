@@ -125,6 +125,10 @@ async def get_task_status(task_id: str) -> dict[str, Any]:
     If the task is the root of a DAG (has ``dag_callbacks``), the response
     includes a ``dag_diagram`` field containing a mermaid flowchart of the
     full DAG structure rooted at this task.
+
+    ``version``, ``parent_ids`` and ``scope_id`` place the task within its DAG run: the
+    frontend's run views use them to attach fan-out arm instances, whose ids are minted at
+    runtime, to the node in ``dag_diagram`` they were cloned from.
     """
     logger.info("Getting task status for task ID %s", task_id)
     task_uid: ULID = _parse_ulid(task_id, "task_id")
@@ -132,6 +136,9 @@ async def get_task_status(task_id: str) -> dict[str, Any]:
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
     summary = task.summarized()
+    summary["version"] = task.version
+    summary["parent_ids"] = [str(p) for p in task.parent_ids]
+    summary["scope_id"] = str(task.scope_id) if task.scope_id is not None else None
     if task.status == TaskStatus.SCHEDULED:
         sm = db.get_state_manager()
         run_at = await sm.task_scheduler.get_run_at(task_uid)
