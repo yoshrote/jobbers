@@ -5,6 +5,7 @@ from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from jobbers.migrations import runner
+from jobbers.migrations.schema import TABLE_GROUPS, metadata
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +34,29 @@ async def test_run_migrations_features_creates_only_requested_tables():
         async with engine.connect() as conn:
             table_names = await conn.run_sync(lambda c: inspect(c).get_table_names())
         assert table_names == ["dead_letter_queue"]
+    finally:
+        await engine.dispose()
+
+
+def test_every_table_belongs_to_exactly_one_feature_group():
+    """
+    A table missing from TABLE_GROUPS is never created in production.
+
+    ``jobbers_migrate`` and ``db.py`` always pass ``features``, while tests mostly call
+    ``run_migrations(features=None)`` -- which creates everything and so hides the gap.
+    """
+    grouped = [t.name for tables in TABLE_GROUPS.values() for t in tables]
+    assert sorted(grouped) == sorted(metadata.tables)
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_task_state_creates_dag_scope_tables():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        await runner.run_migrations(engine, features={"task_state"})
+        async with engine.connect() as conn:
+            table_names = await conn.run_sync(lambda c: inspect(c).get_table_names())
+        assert {"dag_fanouts", "dag_scopes", "dag_scope_members", "dag_scope_terminals"} <= set(table_names)
     finally:
         await engine.dispose()
 
