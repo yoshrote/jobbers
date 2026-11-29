@@ -1,0 +1,275 @@
+# decision-nodes review: findings and fix plan
+
+## Direction
+
+**Failure handling belongs to the task author. The framework only stops the run, visibly.**
+
+- A task that wants to carry on after an error catches it itself and returns a result that says so
+  (e.g. `{"ok": False, "error": ...}`). It ends `COMPLETED`, and whatever consumes its results
+  (a successor, a collector) decides what a failure means. Nothing new is needed for this; it
+  already works.
+- A router that wants a fallback catches the error inside the router and returns the fallback
+  candidate. A router that raises, matches no candidate, is ambiguous or isn't registered
+  **halts**: a `FAILED` placeholder, DLQ, run resumable. Those failures are code, config or deploy
+  bugs, and halting is the right response.
+- Every outcome the framework itself produces (`FAILED`, `STALLED`, `DROPPED`, `CANCELLED`) holds
+  the run: stuck, reported as `failed` / `partial_failure`, resumable. A collector only ever
+  receives parents that ended `COMPLETED`.
+- **Error callbacks are removed**: `X -.-> E`, `on_error`, `merge(on_error=)`. So is the router
+  fallback (`R -.-> D`). `-.->` stops being Jobbers syntax.
+
+Why: error callbacks fired for only one outcome (`FAILED` from an exception in the task function).
+They didn't fire for stalls, drops, failures before the function ran, or failures after it
+finished. Every attempt to make them a recovery mechanism (joins on error paths, degraded nodes,
+recovering handlers) added parser rules and runtime bookkeeping, and produced F1/F5 below. Authors
+who want recovery opt in by writing it; everyone else gets "a failure stops the run" and nothing to
+learn.
+
+## Findings, and what happens to them
+
+All reproduced with throwaway tests on both `state_manager_real_ta` (Redis) and
+`state_manager_sql`, except F4 (Redis adapter only) and G1 (Redis only).
+
+| # | Finding | Disposition |
+| --- | --- | --- |
+| F1a/F1c | A join fed by a router's degraded node is sized without it, and a fallback rejoining a candidate is rejected. | **Gone**: degraded nodes are removed. |
+| F1b | A join that never fills isn't detected. At the top level the run reports `complete` and `J` never runs; in an arm the collector is released with `parent_ids == []`. | With error paths and degraded nodes gone, the parser's existing "mixed predecessors" error stops a dead end being drawn. It can still happen at runtime when a fan-in set expires (TTL) before it fills. **Safety net, phase 5.** |
+| F2 | A router declining after a halt and resume reports a different arm terminal than declining inline (`[classify, side]` vs `[side]`). | **Fix, phase 4.** |
+| F3 | Scope tables missing from `TABLE_GROUPS`. | **Fixed**, with a regression test. |
+| F4 | A stored hyphenated queue name raises `ValidationError` on every read. | **No action**: existing deployments are out of scope. |
+| F5 | An error callback routed back to the collector doesn't recover the run. | **Gone**: by the new direction, recovery lives in the task author's code. |
+| D1 | The spec's halt/fall-back table says the placeholder inherits the parent's fan-in. | **Gone**: the table is rewritten in phase 3. |
+| G1 | A failure *before* the task function runs (bad parameters, `FromParent` shape error, a dependency raising, `TypeError` from the call) escapes `process()`. The task is left `STARTED` with no retry and no DLQ entry; the Cleaner eventually marks it `STALLED`. | **Fix, phase 1.** |
+| G2 | A failure *after* success (`post_process` raising: callback wiring, store error) leaves the task `COMPLETED` with its successors never submitted. It's only logged and counted. The run can then finish as `complete` with work missing (inferred from `_finish_dag_run_if_terminal`, not yet reproduced). | **Fix, phase 1b**: its own status. |
+
+## Phase 0: drop compatibility machinery
+
+No system is running this code, so nothing has to read data written by an older version. This
+removes code before the other phases touch it.
+
+- **DAG run tracking version.** Remove `DAG_RUN_TRACKING_VERSION` (`constants.py`, whose own
+  comment says "nothing reads it yet"), the `tracking_version` column and Redis metadata field, the
+  `__TRACKING_VERSION__` placeholder substituted into the submit Lua scripts, and
+  `get_dag_run_tracking_version`. Also remove `StateManager.require_scope_tracking` with its bounded
+  cache and the `new_run=True` special case, and `UnsupportedDagRunTrackingError`. That's 54
+  references across 10 modules, plus tests in `test_task_state_common.py`, `test_state_manager.py`
+  and `conftest.py`. The scope operations stay routed through `StateManager`; they just stop
+  checking a version first.
+- **`RouterPlaceholderParams.mode`**: make it required. Its `SIMPLE` default only exists so
+  placeholders written before the field existed stay readable.
+- **The old fan-out syntax error**: remove `_LEGACY_FANOUT_RE` and its check (decided: it served
+  its purpose). `-->>` then fails as an unknown edge; drop its test.
+- CLAUDE.md: remove the "tracking_version / one version check" bullet under Fan-out Arm Scopes and
+  the "`mode` defaulting to `SIMPLE`" sentence under Router Registration.
+
+Already settled the same way: F3 (tables are created fresh, no `ALTER`) and F4 (no hyphenated
+queues exist to migrate).
+
+## Phase 1: failures before the task function runs (G1)
+
+Independent of everything else; do first.
+
+- **G1.** In `TaskProcessor.process`, move parameter resolution (`FromParent`), `DependencyResolver`
+  entry and the `function(**kwargs)` call inside the `try` that already handles exceptions, so a
+  failure there goes through `handle_unexpected_exception`: `FAILED`, DLQ per policy, heartbeat
+  removed, run stuck and resumable. Keep `DependencyResolver.__aexit__` errors (the known
+  hard-to-cover lines in `di.py`) on the same path.
+- Tests (real backend, per CLAUDE.md): one per G1 cause → `FAILED`, run `partial_failure`,
+  resumable.
+
+## Phase 1b: continuation failures get their own status (G2)
+
+**Decided:** a failure *after* the task function succeeded is materially different from a task
+failure, the same way `STALLED` is, so it gets its own status. Resuming redoes only the
+continuation, never the function.
+
+The *continuation* is everything `post_process` does with a completed task's stored results:
+chain successors, fan-in reports, fan-out dispatch and router selection. Routing stays inline in
+the `TaskProcessor`, not queued as its own task; it is one phase of the task that produced the
+results. That avoids queueing a task just to sort another task's results. (A router *failure* is
+still the halt placeholder, not a continuation failure: `RouterError` doesn't escape
+`post_process`.)
+
+### Status
+
+- Add a new `TaskStatus` value, e.g. `CONTINUATION_FAILED` (name to settle). Results are kept,
+  and the error is appended as today (`post_process failed: ...`).
+- It is in `terminal_statuses()` and `stuck_statuses()`, so it never closes out of its run or
+  scope, holds the run (`failed` / `partial_failure`, counted like `STALLED`), and is resumable.
+- DLQ per the task's `dead_letter_policy`, like `FAILED`.
+- `_handle_post_process_failure` sets it, replacing today's "log, count, leave `COMPLETED`".
+  `finalize_dag_run_task` must then treat it as stuck (no close).
+- Lifecycle diagram (CLAUDE.md), `StatusBadge`, `openapi.json`.
+
+### Resume and replay redo only the continuation
+
+- `resume_dag_run` / DLQ resubmit requeue the task as usual. The worker sees a task whose
+  continuation is pending (status on entry, or a stored marker if the status has been reset to
+  `SUBMITTED` by the requeue). It **skips the function** and runs `post_process` on the stored
+  `results`, then finalises as `COMPLETED`.
+- `dynamic_fanout` (a `TaskResult.fanout` returned by the function) is not in `results` today. It
+  must be persisted with the task, or a continuation retry can't redo a dynamic fan-out.
+
+### The continuation must be safe to redo
+
+A continuation that failed partway may already have submitted some successors. Redoing it must not
+duplicate them. **Today `submit_task` does not dedupe an existing id; it sets the task back to
+`SUBMITTED`.** So:
+
+- **Successors with pre-assigned ids** (chain, router choice, collector): submit only if the
+  stored task is absent or `UNSUBMITTED`; otherwise skip. That needs a conditional submit on the
+  task-submit adapters (Lua `EXISTS`/status check in Redis; `INSERT … ON CONFLICT DO NOTHING` or a
+  status-guarded update in SQL). Add a contract test.
+- **Fan-in reports**: removing the predecessor from the set is already idempotent.
+- **Scope registration** (`register_scope_tasks`): verify that registering an id twice is a no-op
+  on both backends. Members are keyed by `(scope_id, task_id)`, so it should be.
+- **Fan-out dispatch**: arms get freshly minted ids, so a redo would dispatch a second set. Key the
+  dispatch on the fanout id (the collector's id, unique per dispatcher instance): if
+  `init_fanout` finds it already recorded, the arms were already submitted, so skip it. If the
+  failure was *between* `init_fanout` and arm submission, that leaves no arms. So record "arms
+  submitted" after submission, or submit arms and `init_fanout` in one transaction on atomic
+  backends.
+- **Router choice**: routers are pure, so re-running on the same stored results picks the same
+  candidate. Its submission is then covered by the pre-assigned-id rule.
+
+### Optional: retry inline before giving up
+
+Most continuation failures will be transient store errors. Once redoing is safe, `post_process`
+can retry a small fixed number of times with a short backoff before setting the status. Cheap, and
+it saves an operator resume for a blip. It's not a substitute for the status.
+
+### Tests (real backends)
+
+- Make `post_process` raise after the first successor is submitted (patch the second
+  `submit_in_scope` / `submit_task`). Check the status, that the run is held, and the DLQ entry.
+  Resume, and check the function is **not** called again, the first successor is not re-run, and
+  the rest are submitted exactly once.
+- The same with a fan-out dispatcher (failure after `init_fanout`): resume, and check one set of
+  arms and one collector.
+- The same with a router parent (routing is re-run on stored results, same choice).
+
+## Phase 2: support authors handling their own failures
+
+- `Task.is_final_attempt()` (or a property): true when `should_retry()` would be false, so a task
+  can re-raise retryable errors on earlier attempts and catch them only on the last one, keeping
+  its retry policy. Reachable from the task context (`jobbers.context`).
+- Docs: a "Handling failures" section in `docs/task-design-guide.md` showing:
+  - a task returning an outcome on its last attempt;
+  - a collector sorting parents by that outcome (`FromParent(many=True)` lists, or
+    `parent_results()`);
+  - a router with an internal fallback (`try` / `except` → return the fallback candidate).
+
+  Note the costs: a caught failure doesn't reach the DLQ and shows `COMPLETED`, so report it in
+  results (and logs or metrics) if it needs to be visible.
+- Optional, not required for the first cut: a `TaskResult` field (e.g. `outcome`) that the UI and
+  metrics can show, so a handled failure doesn't look like a clean success.
+
+## Phase 3: remove error callbacks and the router fallback
+
+Inventory from a grep of `error_callback|ErrorCallback|on_error|post_process_error|generate_error_callbacks|fired_by|reopen_scope_task`
+(roughly 200 hits across 14 files, plus tests).
+
+#### Parser (`jobbers/utils/mermaid_dag.py`)
+
+- Drop `-.->` from the edge tokenizer. It then fails like any other unknown edge, with no
+  migration message needed.
+- Remove `error_map`, error-path branch tagging, the leaf `ErrorCallback` (`DAGNode.on_error`)
+  handling, the degraded-node rules, and the `degraded` classDef in rendering.
+- Branch tagging remains for router candidates only. "Mixed predecessors" stays a parse error (now
+  only router branch + unconditional).
+
+#### Models (`jobbers/models/dag.py`, `task.py`)
+
+- Remove `ErrorCallback`; the `error_callback` field on `SimpleCallback`, `FanInCallback`,
+  `DynamicFanOutCallback` and `RouterCallback`; `RouterCallback.degraded_callback`;
+  `DAGNode.on_error` and `merge(on_error=)`; and `Task.generate_error_callbacks()`.
+- Remove `DagRunStatus.DEGRADED`. Precedence goes back to `failed > partial_failure > complete > running`.
+- `RouterPlaceholderParams`: drop anything used only for the fallback shape. A placeholder is
+  always `FAILED`.
+
+#### Runtime (`task_processor.py`, `state_manager.py`, `system_tasks.py`)
+
+- Remove `post_process_error` and its call, the fall-back branch of `_handle_router_failure`, and
+  `record_terminal_task(outcome="degraded")`. `_record_halt_placeholder` becomes the only path.
+- `submit_in_scope`: drop `fired_by`. `reopen_scope_task` keeps clearing the registrant mark and
+  loses the "drop handler terminals" half.
+- Keep `parent_errors()` as a debugging aid. Update its docstring: a parent is always `COMPLETED`
+  when its child runs, so it returns errors from that parent's earlier, retried attempts.
+- Metrics: remove `router_fallbacks`. `router_failures` now always means "halted".
+
+#### Storage
+
+- Remove `degraded_count` (`dag_runs`, Redis run metadata, and the precedence logic in every
+  `get_dag_run`).
+- Remove the `fired_by` columns (`dag_scope_members`, `dag_scope_terminals`), the Redis
+  `fired_by` bookkeeping in `_shared.py`, and that part of the reopen Lua script.
+- Removed fields and columns are simply deleted. There are no legacy readers (see phase 0).
+
+#### API and frontend
+
+- `task_routes.py`: drop `error_callback` traversal in registry validation.
+- `frontend/src/utils/dagViews.js` (+ test): drop error edges and degraded styling.
+- Regenerate `openapi.json` (callback schemas lose fields, `DagRunStatus` loses `degraded`).
+
+#### Tests
+
+- Delete the error-callback, degraded and recovering tests. Many are in
+  `tests/test_fanout_arm_processing.py` (`ERROR_IN_ARM`, `JOIN_ON_ERROR_PATH` and the resume/terminal
+  ones), `tests/utils/test_mermaid_dag.py` and `tests/utils/test_mermaid_router.py`.
+- Add one parse-error test: `-.->` is rejected.
+
+#### Docs
+
+- `docs/mermaid-dag-spec.md`: operator table, router failure section (halt only), parse-error table.
+- `docs/dag-composition.md`: remove the error-callback sections. Rewrite "When an arm fails" as
+  "the arm holds until resumed; to carry on past a failure, handle it in the task" and link to
+  phase 2's section.
+- `docs/task-definition-reference.md`: remove `on_error` references; reword `parent_errors()` as debugging.
+- CLAUDE.md: Router Failure Handling (halt only; no `degraded_callback` vs `error_callback`
+  distinction); Fan-out Arm Scopes (no error-path conditionality, no handler terminals); remove the
+  `DEGRADED` paragraph and `router_fallbacks` from the metrics table; add the failure-handling
+  direction above.
+
+## Phase 4: rerun-router terminal (F2)
+
+Smaller after phase 3, since only the halt shape exists.
+
+- Add a required `parent_is_terminal_on_decline: bool` to `RouterPlaceholderParams` (no default:
+  there are no old placeholders to read), set by
+  `build_router_placeholder`: true only when the parent spawned no other in-scope successor and
+  feeds no join.
+- `_close_in_scope`: for `RERUN_ROUTER_TASK`, substitute the parent as the terminal only when the
+  router declined and the flag is set.
+- The flag is needed because storage can't tell the cases apart: the halt placeholder's
+  registration marks the parent as a registrant either way.
+- Test: an arm with `X --> R; X --> S`; inline decline and halt-resume-decline give the same
+  `collect.parent_ids`, with and without the sibling.
+
+## Phase 5: unfilled-join safety net (F1b), optional
+
+Only reachable now if a fan-in set expires before it fills. Cheap version:
+
+- When a run's pending count reaches 0 (`_finish_dag_run_if_terminal`), or an arm scope closes,
+  check for initialised fan-in sets that still have members. If any, log, increment a metric, and
+  don't mark the run `complete` (report `partial_failure`, or a dedicated status if one is wanted
+  later).
+- Needs `get_unfilled_fan_ins(dag_run_id, scope_id)` on the three task-state adapters plus a
+  contract test. In an arm, it needs each instance's join keys recorded against its scope.
+- If that cost isn't worth it for a TTL-only edge case, the alternative is documenting
+  `fan_in_ttl` as an upper bound on a run's duration.
+
+## Decisions
+
+- Failure handling is the task author's; error callbacks and the router fallback are removed.
+- No compatibility with older stored data (phase 0).
+- A continuation failure is its own status; resume redoes only the continuation (phase 1b).
+- The old `-->>` friendly error is removed.
+- `parent_errors()` is kept for debugging.
+
+## Open questions
+
+1. **Phase 5 (expired joins):** recommendation is to document `fan_in_ttl` as an upper limit on
+   how long a run can take, and build the check only if long-running DAGs become a real use case.
+2. **`TaskResult.outcome` (phase 2):** recommendation is to skip it for now; authors report
+   handled failures in their results.
+3. **The new status's name**: `CONTINUATION_FAILED`, `POST_PROCESS_FAILED`, or something shorter.
