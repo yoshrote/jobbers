@@ -435,3 +435,33 @@ async def test_redis_lost_lock_refuses_to_record(fake_redis) -> None:
         assert (await migrator.status(app)).pending_ids == [1]
     # The other holder's lock is left alone.
     assert await fake_redis.get("jobbers:app_migrations_lock:shop") == b"someone-else"
+
+
+class _UrlSettings(AppSettings):
+    """Holds an app's own database URL."""
+
+    database_url: str
+
+
+def _url_app(url: str) -> JobbersApp:
+    app = JobbersApp(name="shop", version="1", settings=_UrlSettings, migration_engine="database_url")
+    app.configure_settings({"database_url": url}, environ={})
+    return app
+
+
+@pytest.mark.asyncio
+async def test_per_app_sqlite_engine_enforces_foreign_keys(tmp_path) -> None:
+    app = _url_app(f"sqlite+aiosqlite:///{tmp_path / 'app.db'}")
+    async with AppMigrator() as migrator:
+        engine = migrator.engine_for(app)
+        async with engine.connect() as conn:
+            assert (await conn.exec_driver_sql("PRAGMA foreign_keys")).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_per_app_engine_strips_pool_params_from_url() -> None:
+    app = _url_app("postgresql+asyncpg://u:p@localhost/app?pool_size=2&max_overflow=1")
+    async with AppMigrator() as migrator:
+        engine = migrator.engine_for(app)  # no connection is made
+        assert "pool_size" not in engine.url.query
+        assert engine.pool.size() == 2
