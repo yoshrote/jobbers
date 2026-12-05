@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from ulid import ULID
 
 from jobbers import db, registry
+from jobbers.apps.loader import get_current_runtime
 from jobbers.models.cron_dag import ConcurrencyPolicy, CronDAGEntry
 from jobbers.models.dag import DAGResumeReason, DAGRunPagination, DAGTaskSpec, FanInCardinalityError
 from jobbers.models.queue_config import QueueConfig
@@ -29,9 +30,16 @@ from jobbers.validation import ValidationError, validate_task
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await db.init_state_manager()
-    yield
-    await db.close_client()
-    await db.close_sqlite_conn()
+    runtime = get_current_runtime()
+    if runtime is not None:
+        await runtime.startup()
+    try:
+        yield
+    finally:
+        if runtime is not None:
+            await runtime.shutdown()
+        await db.close_client()
+        await db.close_sqlite_conn()
 
 
 app = FastAPI(lifespan=lifespan)

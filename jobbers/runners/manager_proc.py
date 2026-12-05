@@ -1,9 +1,6 @@
 # Run the server using uvicorn
 import argparse
-import importlib
-import importlib.util
 import logging
-import os
 import sys
 
 import uvicorn
@@ -11,27 +8,16 @@ from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
 from jobbers import db
 from jobbers.adapters.static import StaticRoutingBackend
+from jobbers.apps.loader import add_app_arguments, load_apps
 from jobbers.task_routes import app
 from jobbers.utils.otel import enable_otel, shutdown_otel
 
 ENABLE_OTEL = True
 
 
-def _load_task_module(arg: str) -> None:
-    if os.path.isabs(arg) or arg.endswith(".py"):
-        spec = importlib.util.spec_from_file_location("_user_tasks", arg)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot load task module from path: {arg}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules["_user_tasks"] = module
-        spec.loader.exec_module(module)
-    else:
-        importlib.import_module(arg)
-
-
 def run() -> None:
     parser = argparse.ArgumentParser(description="Jobbers Manager")
-    parser.add_argument("task_module", help="Task module to load (dotted name or file path)")
+    add_app_arguments(parser)
     parser.add_argument(
         "--static-config",
         metavar="FILE",
@@ -39,9 +25,6 @@ def run() -> None:
         help="Path to a JSON/YAML static routing config file. Implies ROUTING_BACKEND=static.",
     )
     args = parser.parse_args()
-
-    if args.static_config:
-        db.register_routing_backend(StaticRoutingBackend.from_file(args.static_config))
 
     handlers: list[logging.Handler] = [logging.StreamHandler(stream=sys.stdout)]
 
@@ -52,7 +35,13 @@ def run() -> None:
     logging.basicConfig(level=logging.INFO, handlers=handlers)
     logging.getLogger("jobbers").setLevel(logging.DEBUG)
 
-    _load_task_module(args.task_module)
+    # Load apps (and the legacy module) before the static config, which validates
+    # routing entries against the task registry. The FastAPI lifespan runs the
+    # apps' startup/shutdown hooks.
+    load_apps("manager", args.apps, args.task_module)
+
+    if args.static_config:
+        db.register_routing_backend(StaticRoutingBackend.from_file(args.static_config))
 
     try:
         uvicorn.run(app, host="0.0.0.0", port=8000)

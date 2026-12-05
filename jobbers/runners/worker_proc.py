@@ -3,8 +3,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import importlib
-import importlib.util
 import logging
 import os
 import signal
@@ -13,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from jobbers import db
 from jobbers.adapters.static import StaticRoutingBackend
+from jobbers.apps.loader import add_app_arguments, load_apps
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
 from jobbers.task_generator import TaskGenerator
 from jobbers.task_processor import TaskProcessor
@@ -20,6 +19,7 @@ from jobbers.utils.asyncio_config import asyncio_debug_enabled, install_uvloop
 from jobbers.utils.otel import enable_otel, shutdown_otel
 
 if TYPE_CHECKING:
+    from jobbers.apps.loader import AppRuntime
     from jobbers.models.task import Task
     from jobbers.state_manager import StateManager
 
@@ -136,21 +136,18 @@ async def main() -> None:
             await asyncio.gather(*active, return_exceptions=True)
 
 
-def _load_task_module(arg: str) -> None:
-    if os.path.isabs(arg) or arg.endswith(".py"):
-        spec = importlib.util.spec_from_file_location("_user_tasks", arg)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot load task module from path: {arg}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules["_user_tasks"] = module
-        spec.loader.exec_module(module)
-    else:
-        importlib.import_module(arg)
+async def main_with_apps(runtime: AppRuntime) -> None:
+    """Run :func:`main` between the apps' startup and shutdown hooks."""
+    await runtime.startup()
+    try:
+        await main()
+    finally:
+        await runtime.shutdown()
 
 
 def run() -> None:
     parser = argparse.ArgumentParser(description="Jobbers Worker")
-    parser.add_argument("task_module", help="Task module to load (dotted name or file path)")
+    add_app_arguments(parser)
     parser.add_argument(
         "--static-config",
         metavar="FILE",
@@ -158,9 +155,6 @@ def run() -> None:
         help="Path to a JSON/YAML static routing config file. Implies ROUTING_BACKEND=static.",
     )
     args = parser.parse_args()
-
-    if args.static_config:
-        db.register_routing_backend(StaticRoutingBackend.from_file(args.static_config))
 
     handlers: list[logging.Handler] = [logging.StreamHandler(stream=sys.stdout)]
     enable_otel(handlers, service_name="jobbers-worker")
@@ -170,9 +164,12 @@ def run() -> None:
     if install_uvloop():
         logger.info("uvloop installed as the event loop policy")
 
-    _load_task_module(args.task_module)
+    runtime = load_apps("worker", args.apps, args.task_module)
+
+    if args.static_config:
+        db.register_routing_backend(StaticRoutingBackend.from_file(args.static_config))
 
     try:
-        asyncio.run(main(), debug=asyncio_debug_enabled())
+        asyncio.run(main_with_apps(runtime), debug=asyncio_debug_enabled())
     finally:
         shutdown_otel()
