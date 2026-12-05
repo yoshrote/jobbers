@@ -10,13 +10,16 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
+from pydantic import BaseModel
 
 from jobbers import registry
 from jobbers.registry import TaskWrapper
 from jobbers.utils.mermaid_dag import TASK_NAME_PATTERN
 
 if TYPE_CHECKING:
-    from pydantic import BaseModel
+    from collections.abc import Mapping
+
+    from jobbers.apps.settings import ResolvedSettings
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,10 @@ class AppDefinitionError(AppError, ValueError):
 
 class AppCollisionError(AppError, ValueError):
     """Installing an application would clash with an already-registered app or task."""
+
+
+class AppSettingsNotConfiguredError(AppError, RuntimeError):
+    """``app.settings`` was read before the app's settings were built."""
 
 
 @dataclass(frozen=True)
@@ -115,7 +122,11 @@ class JobbersApp:
         self.name = name
         self.version = str(version)
         self.description = description
+        if settings is not None and not (isinstance(settings, type) and issubclass(settings, BaseModel)):
+            raise AppDefinitionError(f"App {name!r}: settings must be an AppSettings subclass")
         self.settings_model = settings
+        self._resolved_settings: ResolvedSettings | None = None
+        self.settings_dependency: Callable[[], Any] = self._make_settings_dependency()
         self.migrations: list[Any] = list(migrations)
         self._tasks: dict[tuple[str, int], AppTask] = {}
         self._hooks = _Hooks()
@@ -190,6 +201,53 @@ class JobbersApp:
     @property
     def installed(self) -> bool:
         return registry._installed_apps.get(self.name) is self
+
+    # ── Settings ────────────────────────────────────────────────────────────
+
+    def configure_settings(
+        self, config_values: Mapping[str, Any] | None = None, environ: Mapping[str, str] | None = None
+    ) -> ResolvedSettings | None:
+        """
+        Build this app's deploy-tier settings (defaults ← config ← env) and keep them.
+
+        Called by the app loader. Returns ``None`` for an app without a settings model.
+        Raises :class:`~jobbers.apps.settings.AppSettingsError` listing every bad field.
+        """
+        if self.settings_model is None:
+            if config_values:
+                logger.warning("App %r has no settings model; ignoring app_settings.%s", self.name, self.name)
+            return None
+        from jobbers.apps.settings import build_settings
+
+        self._resolved_settings = build_settings(self.name, self.settings_model, config_values, environ)
+        return self._resolved_settings
+
+    @property
+    def resolved_settings(self) -> ResolvedSettings | None:
+        """Settings with per-field sources, once :meth:`configure_settings` has run."""
+        return self._resolved_settings
+
+    @property
+    def settings(self) -> Any:
+        """The app's validated settings instance."""
+        if self.settings_model is None:
+            raise AppSettingsNotConfiguredError(f"App {self.name!r} declares no settings model")
+        if self._resolved_settings is None:
+            raise AppSettingsNotConfiguredError(
+                f"Settings for app {self.name!r} have not been loaded. Load the app with the app "
+                "loader, call app.configure_settings(), or override app.settings_dependency in "
+                "tests with dependency_overrides()."
+            )
+        return self._resolved_settings.values
+
+    def _make_settings_dependency(self) -> Callable[[], Any]:
+        # A stable function object (not a bound method) so it can be used as a
+        # dependency_overrides() key and compared by identity.
+        def settings_dependency() -> Any:
+            return self.settings
+
+        settings_dependency.__qualname__ = f"{self.name}.settings_dependency"
+        return settings_dependency
 
     # ── Lifecycle hooks ─────────────────────────────────────────────────────
 

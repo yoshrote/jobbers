@@ -354,6 +354,13 @@ def load_apps(
         check_jobbers_version(app)
         resolved.append(LoadedApp(app, ref))
 
+    env = os.environ if environ is None else environ
+    for la in resolved:
+        la.app.configure_settings(config.app_settings.get(la.app.name), env)
+    unknown = set(config.app_settings) - set(seen)
+    if unknown:
+        logger.warning("Ignoring app_settings for apps that are not loaded: %s", ", ".join(sorted(unknown)))
+
     order = {a.name: i for i, a in enumerate(sort_by_dependencies([la.app for la in resolved]))}
     resolved.sort(key=lambda la: order[la.app.name])
 

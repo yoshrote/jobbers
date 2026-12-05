@@ -10,10 +10,19 @@ from jobbers.apps.app import (
     AppCollisionError,
     AppDefinitionError,
     AppError,
+    AppSettingsNotConfiguredError,
     AppTask,
     JobbersApp,
     LifecycleHook,
     get_installed_apps,
+)
+from jobbers.apps.settings import (
+    AppSettings,
+    AppSettingsError,
+    ResolvedSettings,
+    SecretStr,
+    SettingSource,
+    setting,
 )
 
 __all__ = [
@@ -22,8 +31,15 @@ __all__ = [
     "AppCollisionError",
     "AppDefinitionError",
     "AppError",
+    "AppSettings",
+    "AppSettingsError",
+    "AppSettingsNotConfiguredError",
     "AppTask",
     "JobbersApp",
     "LifecycleHook",
+    "ResolvedSettings",
+    "SecretStr",
+    "SettingSource",
     "get_installed_apps",
+    "setting",
 ]
