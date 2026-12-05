@@ -233,3 +233,25 @@ def test_default_migrator_reuses_process_stores(monkeypatch, tmp_path) -> None:
     assert m.redis is db.get_client()
     assert m.routing_kind == "redis"
     assert str(m.sql_engine.url).endswith("x.db")
+
+
+@pytest.mark.asyncio
+async def test_lifespan_closes_db_when_app_startup_fails() -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from jobbers.apps.schema_check import SchemaCheckError
+    from jobbers.task_routes import lifespan
+
+    runtime = AppRuntime("manager", [], JobbersConfig())
+    runtime.startup = AsyncMock(side_effect=SchemaCheckError(["app 'x': pending"]))
+    set_current_runtime(runtime)
+    with (
+        patch("jobbers.task_routes.db.init_state_manager", new=AsyncMock()),
+        patch("jobbers.task_routes.db.close_client", new=AsyncMock()) as close_client,
+        patch("jobbers.task_routes.db.close_sqlite_conn", new=AsyncMock()) as close_sql,
+        pytest.raises(SchemaCheckError),
+    ):
+        async with lifespan(api):
+            pass  # pragma: no cover
+    close_client.assert_awaited_once()
+    close_sql.assert_awaited_once()
