@@ -37,16 +37,23 @@ def create_sql_engine(url: Any, **kwargs: Any) -> AsyncEngine:
     return engine
 
 
+def _on_connect(dbapi_conn: Any, connection_record: object) -> None:
+    dbapi_conn.isolation_level = None
+    cursor = dbapi_conn.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
+
+
+def _on_begin(conn: Connection) -> None:
+    conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 def install_sqlite_transactions(engine: AsyncEngine) -> None:
     """Install the SQLite connect and begin hooks on *engine* (see ``create_sql_engine``)."""
+    event.listen(engine.sync_engine, "connect", _on_connect)
+    event.listen(engine.sync_engine, "begin", _on_begin)
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def _on_connect(dbapi_conn: Any, connection_record: object) -> None:
-        dbapi_conn.isolation_level = None
-        cursor = dbapi_conn.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
 
-    @event.listens_for(engine.sync_engine, "begin")
-    def _on_begin(conn: Connection) -> None:
-        conn.exec_driver_sql("BEGIN IMMEDIATE")
+def sends_its_own_begin(engine: AsyncEngine) -> bool:
+    """Whether *engine* has the hooks ``install_sqlite_transactions`` adds."""
+    return event.contains(engine.sync_engine, "begin", _on_begin)

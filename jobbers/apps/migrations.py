@@ -41,6 +41,7 @@ from sqlalchemy import Column, DateTime, Integer, MetaData, PrimaryKeyConstraint
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from jobbers.apps.app import AppError
+from jobbers.utils.sql_engine import sends_its_own_begin
 
 if TYPE_CHECKING:
     import redis.asyncio as redis
@@ -311,12 +312,16 @@ class SQLLedger:
         lock = self._locks.setdefault(app, asyncio.Lock())
         async with lock, self.engine.connect() as conn:
             dialect = conn.dialect.name
-            if dialect == "sqlite":
-                # pysqlite/aiosqlite only BEGIN lazily before DML, so DDL would autocommit
-                # outside our transaction. BEGIN IMMEDIATE makes the whole migration one
-                # transaction and takes the write lock up front, serialising processes.
+            if dialect == "sqlite" and not sends_its_own_begin(self.engine):
+                # A plain pysqlite/aiosqlite engine only BEGINs lazily before DML, so DDL
+                # would autocommit outside our transaction. BEGIN IMMEDIATE makes the whole
+                # migration one transaction and takes the write lock up front, serialising
+                # processes. Jobbers' own engines (jobbers.utils.sql_engine) send it from
+                # their begin hook, so for those starting the transaction is enough.
                 await conn.exec_driver_sql("BEGIN IMMEDIATE")
-            elif dialect == "postgresql":
+            else:
+                await conn.begin()
+            if dialect == "postgresql":
                 await conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _advisory_key(app)})
             try:
                 await conn.run_sync(lambda c: ledger_table.create(c, checkfirst=True))
