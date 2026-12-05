@@ -222,3 +222,34 @@ def test_app_without_settings_ignores_config(caplog) -> None:
     bare = JobbersApp(name="bare", version="1")
     assert bare.configure_settings({"x": 1}) is None
     assert "no settings model" in caplog.text
+
+
+def test_env_json_for_abstract_collection_fields() -> None:
+    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Set as AbstractSet
+
+    class Abstract(AppSettings):
+        """Settings typed with abstract collections."""
+
+        recipients: Sequence[str] = ()
+        limits: Mapping[str, int] = {}
+        tags: AbstractSet[str] = frozenset()
+        hosts: Iterable[str] | None = None
+        label: str = "x"
+        blob: bytes = b""
+
+    env = {
+        "JOBBERS_APP_A__RECIPIENTS": '["a@x", "b@x"]',
+        "JOBBERS_APP_A__LIMITS": '{"q": 3}',
+        "JOBBERS_APP_A__TAGS": '["t"]',
+        "JOBBERS_APP_A__HOSTS": '["h1"]',
+        "JOBBERS_APP_A__LABEL": '["not", "json-decoded"]',
+        "JOBBERS_APP_A__BLOB": "raw",
+    }
+    v = build_settings("a", Abstract, {}, env).values
+    assert list(v.recipients) == ["a@x", "b@x"]
+    assert dict(v.limits) == {"q": 3}
+    assert set(v.tags) == {"t"}
+    assert list(v.hosts) == ["h1"]
+    assert v.label == '["not", "json-decoded"]'  # str fields are never JSON-decoded
+    assert v.blob == b"raw"
