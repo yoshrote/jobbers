@@ -174,6 +174,15 @@ async def _get_or_create_sql(features: set[str]) -> async_sessionmaker[AsyncSess
         return _session_factory
 
     db_path = os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
+    _engine = create_sql_engine(db_path)
+    await run_migrations(_engine, features=features)
+    _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
+    return _session_factory
+
+
+def create_sql_engine(db_path: str | None = None) -> AsyncEngine:
+    """Create an async engine for *db_path* (default ``$SQL_PATH``), honouring pool URL params."""
+    db_path = db_path or os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
     # SQLAlchemy's async engine pool (AsyncAdaptedQueuePool) defaults to pool_size=5,
     # max_overflow=10 -- a ceiling of 15 connections per process, far tighter than
     # redis-py's 100-connection default. Unlike redis-py, SQLAlchemy doesn't natively
@@ -192,18 +201,17 @@ async def _get_or_create_sql(features: set[str]) -> async_sessionmaker[AsyncSess
             if param in remaining_query:
                 engine_kwargs[param] = cast(remaining_query.pop(param))  # type: ignore[arg-type]
         url = url.set(query=remaining_query)
-    _engine = create_async_engine(url, **engine_kwargs)
+    engine = create_async_engine(url, **engine_kwargs)
+    is_sqlite = db_path.startswith("sqlite")
 
-    @event.listens_for(_engine.sync_engine, "connect")
+    @event.listens_for(engine.sync_engine, "connect")
     def set_sqlite_pragma(dbapi_conn: object, connection_record: object) -> None:
-        if db_path.startswith("sqlite"):
+        if is_sqlite:
             cursor = dbapi_conn.cursor()  # type: ignore[attr-defined]
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
 
-    await run_migrations(_engine, features=features)
-    _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
-    return _session_factory
+    return engine
 
 
 async def _create_routing_backend(client: redis.Redis) -> RoutingBackendProtocol:

@@ -351,7 +351,7 @@ class RoutingDefaults:
                 await backend.save_role(role, current | missing)
                 logger.info("App %s: added %s to role %s", ctx.app.name, sorted(missing), role)
             if notify is not None:
-                await notify.bump_refresh_tag(role)
+                await _notify(notify.bump_refresh_tag(role), f"POST /roles/{role}/refresh")
 
         changed_routing = False
         for rc in routes:
@@ -366,7 +366,17 @@ class RoutingDefaults:
             await backend.save_routing_config(rc)
             changed_routing = True
         if changed_routing and notify is not None:
-            await notify.bump_routing_version()
+            await _notify(notify.bump_routing_version(), "restart the workers")
+
+
+async def _notify(call: Awaitable[Any], fallback: str) -> None:
+    """Send a routing change notification; a failure only warns (the change itself is saved)."""
+    try:
+        await call
+    except Exception as exc:
+        logger.warning(
+            "Routing defaults saved, but notifying workers failed (%s); %s to pick it up", exc, fallback
+        )
 
 
 def validate_migrations(app_name: str, migrations: Iterable[Any]) -> list[Any]:

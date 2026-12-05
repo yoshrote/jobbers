@@ -1,0 +1,40 @@
+"""Sample apps for the jobbers_migrate tests (``tests.apps._migrate_apps:<attr>``)."""
+
+from sqlalchemy import Column, Integer, MetaData, String, Table, text
+
+from jobbers.apps import JobbersApp
+from jobbers.apps.migrations import QueueDefault, RoutingDefaults, SQLMigration, create_table
+
+meta = MetaData()
+widgets = Table("widgets", meta, Column("id", Integer, primary_key=True), Column("sku", String))
+
+order: list[str] = []
+
+
+def _seed(conn) -> None:
+    order.append("inventory")
+    conn.execute(text("INSERT INTO widgets (sku) VALUES ('w1')"))
+
+
+def _create(conn) -> None:
+    order.append("catalog")
+    create_table(widgets)(conn)
+
+
+catalog = JobbersApp(
+    name="catalog",
+    version="1.0",
+    migrations=[
+        SQLMigration(1, "create widgets", up=_create),
+        RoutingDefaults(
+            2, queues=[QueueDefault("catalog", max_concurrent=2)], roles={"default": ["catalog"]}
+        ),
+    ],
+)
+
+inventory = JobbersApp(
+    name="inventory",
+    version="1.0",
+    requires_apps={"catalog": ">=1"},
+    migrations=[SQLMigration(1, "seed widgets", up=_seed)],
+)
