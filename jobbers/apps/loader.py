@@ -120,6 +120,10 @@ def load_config(path: str | None = None, environ: Mapping[str, str] | None = Non
         data = _load_file(path) or {}
     except OSError as exc:
         raise AppLoadError(f"Cannot read Jobbers config file {path!r}: {exc}") from exc
+    except ImportError as exc:  # YAML file without PyYAML installed
+        raise AppLoadError(f"Cannot read Jobbers config file {path!r}: {exc}") from exc
+    except Exception as exc:  # json.JSONDecodeError, yaml.YAMLError, ...
+        raise AppLoadError(f"Cannot parse Jobbers config file {path!r}: {exc}") from exc
     return JobbersConfig.from_dict(data, path=path)
 
 
