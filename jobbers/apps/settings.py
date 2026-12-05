@@ -19,6 +19,7 @@ Field metadata, set with :func:`setting` or ``Field(json_schema_extra={...})``:
 
 from __future__ import annotations
 
+import collections.abc
 import json
 import types
 from dataclasses import dataclass
@@ -117,9 +118,13 @@ def _is_json_typed(annotation: Any) -> bool:
         origin = get_origin(a) or a
         if origin is Literal:
             continue
-        if origin in (list, dict, set, frozenset, tuple):
+        if not isinstance(origin, type):
+            continue
+        if issubclass(origin, BaseModel):
             return True
-        if isinstance(origin, type) and issubclass(origin, BaseModel):
+        # Concrete and abstract collections alike: list, dict, set, tuple, but also
+        # Sequence, Mapping, AbstractSet, Iterable (their origin is the collections.abc class).
+        if issubclass(origin, collections.abc.Iterable) and not issubclass(origin, (str, bytes, bytearray)):
             return True
     return False
 
