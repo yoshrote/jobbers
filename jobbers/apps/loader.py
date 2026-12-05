@@ -319,14 +319,16 @@ class AppRuntime:
         """Check app schemas, then run startup hooks in dependency order; on failure, shut down what started."""
         await self.check_schema(migrator)
         for app in self.apps:
-            self._started.append(app)
             for hook in app.startup_hooks(self.process):
                 try:
                     await hook()
                 except Exception as exc:
                     logger.exception("Startup hook %r of app %r failed", hook, app.name)
+                    # Only apps whose startup completed are shut down; the failing app's
+                    # shutdown hooks would run against state it never finished setting up.
                     await self.shutdown()
                     raise AppLoadError(f"Startup hook of app {app.name!r} failed: {exc}") from exc
+            self._started.append(app)
 
     async def shutdown(self) -> None:
         """Run shutdown hooks of started apps in reverse order; errors are logged, not raised."""
