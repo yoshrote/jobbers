@@ -39,7 +39,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from sqlalchemy import Column, DateTime, Integer, MetaData, PrimaryKeyConstraint, String, Table, select, text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from jobbers.apps.app import AppError
 from jobbers.models.queue_config import QueueConfig, RatePeriod
@@ -800,6 +800,12 @@ class MigrationContext:
         return self.migrator.routing_backend
 
 
+def _default_engine_factory(url: str) -> AsyncEngine:
+    from jobbers.db import create_sql_engine
+
+    return create_sql_engine(url)
+
+
 class AppMigrator:
     """
     Reads ledgers and applies app migrations.
@@ -818,14 +824,15 @@ class AppMigrator:
         routing_backend: RoutingBackendProtocol | None = None,
         routing_kind: str | None = None,
         routing_notifications: RoutingNotificationProtocol | None = None,
-        engine_factory: Callable[[str], AsyncEngine] = create_async_engine,
+        engine_factory: Callable[[str], AsyncEngine] | None = None,
     ) -> None:
         self.sql_engine = sql_engine
         self.redis = redis
         self.routing_backend = routing_backend
         self.routing_kind = routing_kind
         self.routing_notifications = routing_notifications
-        self._engine_factory = engine_factory
+        # Default: Jobbers' own engine setup (SQL_PATH-style pool params, SQLite FK pragma).
+        self._engine_factory = engine_factory or _default_engine_factory
         self._own_engines: dict[str, AsyncEngine] = {}
         self._ledgers: dict[str, MigrationLedger] = {}
 
