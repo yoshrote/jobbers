@@ -15,6 +15,7 @@ from ulid import ULID
 
 from jobbers import db, registry
 from jobbers.apps.loader import get_current_runtime
+from jobbers.apps.routes import router as apps_router
 from jobbers.models.cron_dag import ConcurrencyPolicy, CronDAGEntry
 from jobbers.models.dag import DAGResumeReason, DAGRunPagination, DAGTaskSpec, FanInCardinalityError
 from jobbers.models.queue_config import QueueConfig
@@ -43,6 +44,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(apps_router)
 
 
 @app.exception_handler(RoutingBackendReadOnlyError)

@@ -5,6 +5,78 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/apps": {
+      "get": {
+        "tags": [
+          "apps"
+        ],
+        "summary": "List Apps",
+        "description": "List loaded applications with their migration status.",
+        "operationId": "list_apps_apps_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AppSummary"
+                  },
+                  "type": "array",
+                  "title": "Response List Apps Apps Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/apps/{name}": {
+      "get": {
+        "tags": [
+          "apps"
+        ],
+        "summary": "Get App",
+        "description": "Return one application's metadata, migrations and effective (redacted) settings.",
+        "operationId": "get_app_apps__name__get",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No app with that name is loaded"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/": {
       "get": {
         "summary": "Read Root",
@@ -1944,7 +2016,7 @@
     "/dags/{dag_run_id}/resume": {
       "post": {
         "summary": "Resume Dag",
-        "description": "Retry every FAILED/STALLED/CANCELLED/DROPPED task in a DAG run from its stored parameters.\n\nRequires the run's task history, DAG run index, and (if the run uses fan-in)\nfan-in tracking to not have been expunged by Cleaner age-based cleanup or fan-in\nTTL expiry -- see GET /dags/{dag_run_id}/resume-check and\ndocs/dag-resume-design.md for what each unresumable reason means.",
+        "description": "Retry every FAILED/STALLED/CANCELLED/DROPPED task in a DAG run from its stored parameters.\n\nRequires the run's task history, DAG run index, and (if the run uses fan-in)\nfan-in tracking to not have been expunged by Cleaner age-based cleanup or fan-in\nTTL expiry -- see GET /dags/{dag_run_id}/resume-check and\ndocs/interacting-with-dags.md for what each unresumable reason means.",
         "operationId": "resume_dag_dags__dag_run_id__resume_post",
         "parameters": [
           {
@@ -1986,6 +2058,396 @@
   },
   "components": {
     "schemas": {
+      "AppDetail": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "version": {
+            "type": "string",
+            "title": "Version",
+            "description": "App release version (PEP 440)."
+          },
+          "ref": {
+            "type": "string",
+            "title": "Ref",
+            "description": "Where the app was loaded from: an entry point's 'module:attr' value."
+          },
+          "description": {
+            "type": "string",
+            "title": "Description",
+            "default": ""
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/AppTaskInfo"
+            },
+            "type": "array",
+            "title": "Tasks"
+          },
+          "schema_version_expected": {
+            "type": "integer",
+            "title": "Schema Version Expected",
+            "description": "Highest migration id this code declares (0 if none)."
+          },
+          "schema_version_applied": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Version Applied",
+            "description": "Highest migration id recorded in the ledger; null when the ledger can't be read."
+          },
+          "migration_status": {
+            "$ref": "#/components/schemas/AppMigrationStatusKind",
+            "description": "up_to_date | pending (migrations to run) | ahead (ledger has ids the code doesn't) | unknown (ledger unreadable)."
+          },
+          "has_settings": {
+            "type": "boolean",
+            "title": "Has Settings",
+            "description": "Whether the app declares a settings model."
+          },
+          "settings_editable": {
+            "type": "boolean",
+            "title": "Settings Editable",
+            "description": "Whether settings can be overridden at runtime. Always false until a settings store is configured."
+          },
+          "requires_jobbers": {
+            "type": "string",
+            "title": "Requires Jobbers",
+            "description": "Jobbers version specifier, e.g. '>=0.1'; empty if unconstrained."
+          },
+          "requires_apps": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Requires Apps",
+            "description": "Required apps and their version specifiers."
+          },
+          "migrations": {
+            "items": {
+              "$ref": "#/components/schemas/AppMigrationInfo"
+            },
+            "type": "array",
+            "title": "Migrations"
+          },
+          "unknown_migrations": {
+            "items": {
+              "$ref": "#/components/schemas/AppUnknownMigrationInfo"
+            },
+            "type": "array",
+            "title": "Unknown Migrations"
+          },
+          "migration_errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Migration Errors",
+            "description": "Why a ledger could not be read, if it couldn't."
+          },
+          "migrate_command": {
+            "type": "string",
+            "title": "Migrate Command",
+            "description": "Command that applies this app's pending migrations."
+          },
+          "settings_schema": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Settings Schema",
+            "description": "JSON Schema of the settings model, with deploy_only / restart_required / secret on each property."
+          },
+          "settings": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/AppSettingInfo"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Settings",
+            "description": "Effective settings by field name."
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "version",
+          "ref",
+          "tasks",
+          "schema_version_expected",
+          "schema_version_applied",
+          "migration_status",
+          "has_settings",
+          "settings_editable",
+          "requires_jobbers",
+          "requires_apps",
+          "migrations",
+          "unknown_migrations",
+          "migration_errors",
+          "migrate_command",
+          "settings_schema",
+          "settings"
+        ],
+        "title": "AppDetail",
+        "description": "Everything about one loaded application, as returned by ``GET /apps/{name}``."
+      },
+      "AppMigrationInfo": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "target": {
+            "type": "string",
+            "title": "Target",
+            "description": "sql | redis | routing"
+          },
+          "state": {
+            "$ref": "#/components/schemas/MigrationState",
+            "description": "applied | pending | unknown (ledger unreadable)"
+          },
+          "applied_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Applied At"
+          },
+          "checksum_mismatch": {
+            "type": "boolean",
+            "title": "Checksum Mismatch",
+            "description": "The migration was edited after it was applied."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "target",
+          "state",
+          "checksum_mismatch"
+        ],
+        "title": "AppMigrationInfo",
+        "description": "One declared migration and whether it has been applied."
+      },
+      "AppMigrationStatusKind": {
+        "type": "string",
+        "enum": [
+          "up_to_date",
+          "pending",
+          "ahead",
+          "unknown"
+        ],
+        "title": "AppMigrationStatusKind",
+        "description": "Overall migration status of an app."
+      },
+      "AppSettingInfo": {
+        "properties": {
+          "value": {
+            "title": "Value",
+            "description": "Effective value; '**********' for a set secret, null if unset."
+          },
+          "source": {
+            "type": "string",
+            "title": "Source",
+            "description": "default | config | env"
+          },
+          "env_var": {
+            "type": "string",
+            "title": "Env Var",
+            "description": "Environment variable that sets this field."
+          },
+          "is_set": {
+            "type": "boolean",
+            "title": "Is Set"
+          },
+          "deploy_only": {
+            "type": "boolean",
+            "title": "Deploy Only",
+            "description": "Can only come from the deploy config (always true for secrets)."
+          },
+          "restart_required": {
+            "type": "boolean",
+            "title": "Restart Required",
+            "description": "A change only takes effect after a restart."
+          },
+          "secret": {
+            "type": "boolean",
+            "title": "Secret"
+          }
+        },
+        "type": "object",
+        "required": [
+          "value",
+          "source",
+          "env_var",
+          "is_set",
+          "deploy_only",
+          "restart_required",
+          "secret"
+        ],
+        "title": "AppSettingInfo",
+        "description": "The effective value of one setting and where it came from. Secrets are always redacted."
+      },
+      "AppSummary": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "version": {
+            "type": "string",
+            "title": "Version",
+            "description": "App release version (PEP 440)."
+          },
+          "ref": {
+            "type": "string",
+            "title": "Ref",
+            "description": "Where the app was loaded from: an entry point's 'module:attr' value."
+          },
+          "description": {
+            "type": "string",
+            "title": "Description",
+            "default": ""
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/AppTaskInfo"
+            },
+            "type": "array",
+            "title": "Tasks"
+          },
+          "schema_version_expected": {
+            "type": "integer",
+            "title": "Schema Version Expected",
+            "description": "Highest migration id this code declares (0 if none)."
+          },
+          "schema_version_applied": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Version Applied",
+            "description": "Highest migration id recorded in the ledger; null when the ledger can't be read."
+          },
+          "migration_status": {
+            "$ref": "#/components/schemas/AppMigrationStatusKind",
+            "description": "up_to_date | pending (migrations to run) | ahead (ledger has ids the code doesn't) | unknown (ledger unreadable)."
+          },
+          "has_settings": {
+            "type": "boolean",
+            "title": "Has Settings",
+            "description": "Whether the app declares a settings model."
+          },
+          "settings_editable": {
+            "type": "boolean",
+            "title": "Settings Editable",
+            "description": "Whether settings can be overridden at runtime. Always false until a settings store is configured."
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "version",
+          "ref",
+          "tasks",
+          "schema_version_expected",
+          "schema_version_applied",
+          "migration_status",
+          "has_settings",
+          "settings_editable"
+        ],
+        "title": "AppSummary",
+        "description": "One loaded application, as listed by ``GET /apps``."
+      },
+      "AppTaskInfo": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "Registered (namespaced) task name, e.g. 'email.send'."
+          },
+          "version": {
+            "type": "integer",
+            "title": "Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "version"
+        ],
+        "title": "AppTaskInfo",
+        "description": "A task an app registers."
+      },
+      "AppUnknownMigrationInfo": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "applied_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Applied At"
+          },
+          "app_version": {
+            "type": "string",
+            "title": "App Version",
+            "description": "App version that applied it."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "app_version"
+        ],
+        "title": "AppUnknownMigrationInfo",
+        "description": "A ledger entry whose id the running code doesn't declare (the database is ahead)."
+      },
       "BackoffStrategy": {
         "type": "string",
         "enum": [
@@ -2328,6 +2790,16 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "MigrationState": {
+        "type": "string",
+        "enum": [
+          "applied",
+          "pending",
+          "unknown"
+        ],
+        "title": "MigrationState",
+        "description": "Whether one declared migration is recorded in its ledger."
       },
       "PaginationOrder": {
         "type": "string",
