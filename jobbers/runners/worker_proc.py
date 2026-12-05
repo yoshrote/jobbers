@@ -126,11 +126,13 @@ async def _shut_down(
 async def main(
     poll_interval: float = DEFAULT_POLL_INTERVAL,
     cancel_poll_interval: float = DEFAULT_CANCEL_POLL_INTERVAL,
+    state_manager: StateManager | None = None,
 ) -> None:
     num_concurrent = int(os.environ.get("WORKER_CONCURRENT_TASKS", 5))
     role = os.environ.get("WORKER_ROLE", "default")
     worker_ttl = int(os.environ.get("WORKER_TTL", 50))  # if 0, will run indefinitely
-    state_manager = await db.init_state_manager()
+    if state_manager is None:
+        state_manager = await db.init_state_manager()
     await state_manager.ensure_default_queue()
     task_generator = TaskGenerator(state_manager, role, max_tasks=worker_ttl, poll_interval=poll_interval)
     await task_generator.queues()  # warm up the refresh tag once
@@ -186,10 +188,16 @@ async def main_with_apps(
     poll_interval: float = DEFAULT_POLL_INTERVAL,
     cancel_poll_interval: float = DEFAULT_CANCEL_POLL_INTERVAL,
 ) -> None:
-    """Run :func:`main` between the apps' startup and shutdown hooks."""
+    """
+    Run :func:`main` between the apps' startup and shutdown hooks.
+
+    The state manager is initialized first, so startup hooks can use it (as in the
+    Manager and Cleaner).
+    """
+    state_manager = await db.init_state_manager()
     await runtime.startup()
     try:
-        await main(poll_interval, cancel_poll_interval)
+        await main(poll_interval, cancel_poll_interval, state_manager)
     finally:
         await runtime.shutdown()
 
