@@ -30,9 +30,10 @@ import hashlib
 import inspect
 import json
 import logging
+import re
 import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -41,13 +42,15 @@ from sqlalchemy import Column, DateTime, Integer, MetaData, PrimaryKeyConstraint
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from jobbers.apps.app import AppError
+from jobbers.models.queue_config import QueueConfig, RatePeriod
+from jobbers.models.task_routing import RoutingConfig, RoutingStrategy
 
 if TYPE_CHECKING:
     import redis.asyncio as redis
     from sqlalchemy.engine import Connection
 
     from jobbers.apps.app import JobbersApp
-    from jobbers.protocols import RoutingBackendProtocol
+    from jobbers.protocols import RoutingBackendProtocol, RoutingNotificationProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +181,194 @@ def drop_table(*tables: Table) -> Callable[[Connection], None]:
     return _drop
 
 
+# ── Routing defaults ("config via ops") ──────────────────────────────────────
+
+_RATE_RE = re.compile(r"^\s*(\d+)\s*/\s*(\d*)\s*(second|minute|hour|day)s?\s*$")
+
+
+def parse_rate(rate: str) -> tuple[int, int, RatePeriod]:
+    """Parse ``"60/minute"`` or ``"5/2 hours"`` into ``(numerator, denominator, period)``."""
+    m = _RATE_RE.match(rate)
+    if not m:
+        raise ValueError(f"Invalid rate {rate!r}: expected e.g. '60/minute' or '5/2 hours'")
+    numerator, denominator, period = int(m.group(1)), int(m.group(2) or 1), RatePeriod(m.group(3))
+    if numerator < 1 or denominator < 1:
+        raise ValueError(f"Invalid rate {rate!r}: numbers must be positive")
+    return numerator, denominator, period
+
+
+@dataclass(frozen=True)
+class QueueDefault:
+    """A queue an app wants to exist: created if absent, never modified if present."""
+
+    name: str
+    max_concurrent: int | None = 10
+    rate: str | None = None  # "60/minute", "5/2 hours"
+
+    def to_queue_config(self) -> QueueConfig:
+        numerator = denominator = None
+        period = None
+        if self.rate is not None:
+            numerator, denominator, period = parse_rate(self.rate)
+        return QueueConfig(
+            name=self.name,
+            max_concurrent=self.max_concurrent,
+            rate_numerator=numerator,
+            rate_denominator=denominator,
+            rate_period=period,
+        )
+
+
+RouteSpec = Sequence[str] | Mapping[str, Any]
+
+
+class RoutingDefaults:
+    """
+    Seed the queues, role memberships and task routing an app needs, without overriding operators.
+
+    - ``queues`` — each :class:`QueueDefault` is created only if no queue of that name exists.
+    - ``roles`` — ``{role: [queues]}``: a missing role is created with those queues; an
+      existing role gains any of those queues it lacks (nothing is ever removed). Without
+      a role, no worker consumes a new queue.
+    - ``routing`` — ``{"task[@version]": [queue, ...] | {"queues": [...], "weights": [...]}}``.
+      Task names may be qualified (``email.send``) or local to the app (``send``). Without
+      ``@version`` the rule applies to every version of that task declared on the app.
+      One queue is ``single`` routing; several are ``weighted`` (equal weights unless given).
+      A rule is written only if the task version has no routing config yet.
+
+    Runs through the routing backend's normal write APIs. On the ``static`` backend it is a
+    no-op that logs a warning (and is treated as applied by the schema check).
+    """
+
+    target = MigrationTarget.ROUTING.value
+
+    def __init__(
+        self,
+        id: int,
+        queues: Sequence[QueueDefault] = (),
+        routing: Mapping[str, RouteSpec] | None = None,
+        roles: Mapping[str, Sequence[str]] | None = None,
+        name: str = "routing defaults",
+    ) -> None:
+        self.id = id
+        self.name = name
+        self.queues = list(queues)
+        self.routing = dict(routing or {})
+        self.roles = {r: list(qs) for r, qs in (roles or {}).items()}
+        for q in self.queues:
+            q.to_queue_config()  # validate early (rate syntax, limits)
+        for key, spec in self.routing.items():
+            self._route_config("", 0, spec, key)  # validate early
+
+    def __repr__(self) -> str:
+        return f"RoutingDefaults(id={self.id}, queues={[q.name for q in self.queues]})"
+
+    def checksum_material(self) -> str:
+        return json.dumps(
+            {
+                "queues": [q.to_queue_config().model_dump(mode="json") for q in self.queues],
+                "routing": {k: v if isinstance(v, Mapping) else list(v) for k, v in self.routing.items()},
+                "roles": self.roles,
+            },
+            sort_keys=True,
+        )
+
+    @staticmethod
+    def _route_config(task_name: str, version: int, spec: RouteSpec, key: str) -> RoutingConfig:
+        if isinstance(spec, Mapping):
+            queues = list(spec.get("queues") or [])
+            weights = spec.get("weights")
+        else:
+            if isinstance(spec, str):
+                raise ValueError(f"Routing for {key!r} must be a list of queues, not a string")
+            queues, weights = list(spec), None
+        if not queues:
+            raise ValueError(f"Routing for {key!r} needs at least one queue")
+        if len(queues) == 1:
+            return RoutingConfig(
+                task_name=task_name, task_version=version, strategy=RoutingStrategy.SINGLE, queues=queues
+            )
+        return RoutingConfig(
+            task_name=task_name,
+            task_version=version,
+            strategy=RoutingStrategy.WEIGHTED,
+            queues=queues,
+            weights=list(weights) if weights is not None else [1.0] * len(queues),
+        )
+
+    def _resolve_routes(self, app: JobbersApp) -> list[RoutingConfig]:
+        declared: dict[str, list[int]] = {}
+        for t in app.tasks:
+            declared.setdefault(t.qualified_name, []).append(t.version)
+        out: list[RoutingConfig] = []
+        for key, spec in self.routing.items():
+            name, _, ver = key.partition("@")
+            if name not in declared and app.qualified_name(name) in declared:
+                name = app.qualified_name(name)
+            if ver:
+                versions = [int(ver)]
+            elif name in declared:
+                versions = sorted(declared[name])
+            else:
+                raise MigrationError(
+                    f"App {app.name!r} routing default {key!r}: not a task of this app; give an explicit @version"
+                )
+            out.extend(self._route_config(name, v, spec, key) for v in versions)
+        return out
+
+    async def up(self, ctx: MigrationContext) -> None:
+        from jobbers.adapters.static import StaticRoutingBackend
+
+        backend = ctx.migrator.routing_backend
+        if ctx.migrator.routing_kind == "static" or isinstance(backend, StaticRoutingBackend):
+            logger.warning(
+                "App %s: routing defaults (migration %d) skipped on the static routing backend; "
+                "add queues %s and routing for %s to the static config instead",
+                ctx.app.name,
+                self.id,
+                [q.name for q in self.queues],
+                list(self.routing),
+            )
+            return
+        backend = ctx.routing_backend
+        notify = ctx.migrator.routing_notifications
+        routes = self._resolve_routes(ctx.app)
+
+        for q in self.queues:
+            if await backend.create_queue_config(q.to_queue_config()):
+                logger.info("App %s: created queue %s", ctx.app.name, q.name)
+            else:
+                logger.info("App %s: queue %s already exists; leaving it unchanged", ctx.app.name, q.name)
+
+        for role, wanted in self.roles.items():
+            if await backend.create_role(role, set(wanted)):
+                logger.info("App %s: created role %s with %s", ctx.app.name, role, sorted(wanted))
+            else:
+                current = await backend.get_queues(role)
+                missing = set(wanted) - current
+                if not missing:
+                    continue
+                await backend.save_role(role, current | missing)
+                logger.info("App %s: added %s to role %s", ctx.app.name, sorted(missing), role)
+            if notify is not None:
+                await notify.bump_refresh_tag(role)
+
+        changed_routing = False
+        for rc in routes:
+            if await backend.get_routing_config(rc.task_name, rc.task_version) is not None:
+                logger.info(
+                    "App %s: routing for %s v%d already set; leaving it unchanged",
+                    ctx.app.name,
+                    rc.task_name,
+                    rc.task_version,
+                )
+                continue
+            await backend.save_routing_config(rc)
+            changed_routing = True
+        if changed_routing and notify is not None:
+            await notify.bump_routing_version()
+
+
 def validate_migrations(app_name: str, migrations: Iterable[Any]) -> list[Any]:
     """Check ids/names/targets and return the migrations sorted by id."""
     out: list[Any] = []
@@ -242,7 +433,9 @@ class MigrationLedger(Protocol):
     @property
     def key(self) -> str: ...
     async def applied(self, app: str) -> dict[int, AppliedMigration]: ...
-    def session(self, app: str) -> contextlib.AbstractAsyncContextManager[tuple[LedgerSession, Any]]: ...
+    def session(
+        self, app: str, *, exclusive: bool = True
+    ) -> contextlib.AbstractAsyncContextManager[tuple[LedgerSession, Any]]: ...
 
 
 def _now() -> dt.datetime:
@@ -307,11 +500,19 @@ class SQLLedger:
             return await _read_sql_ledger(conn, app)
 
     @contextlib.asynccontextmanager
-    async def session(self, app: str) -> AsyncIterator[tuple[LedgerSession, Any]]:
+    async def session(self, app: str, *, exclusive: bool = True) -> AsyncIterator[tuple[LedgerSession, Any]]:
+        """
+        Open a locked ledger transaction for one migration.
+
+        With *exclusive* (``sql`` migrations) the migration runs inside this transaction.
+        Without it (``routing`` migrations, whose writes go through the routing backend's
+        own connections) SQLite's write lock is not taken up front, so those writes can't
+        deadlock against it; such migrations must be idempotent.
+        """
         lock = self._locks.setdefault(app, asyncio.Lock())
         async with lock, self.engine.connect() as conn:
             dialect = conn.dialect.name
-            if dialect == "sqlite":
+            if dialect == "sqlite" and exclusive:
                 # pysqlite/aiosqlite only BEGIN lazily before DML, so DDL would autocommit
                 # outside our transaction. BEGIN IMMEDIATE makes the whole migration one
                 # transaction and takes the write lock up front, serialising processes.
@@ -390,7 +591,7 @@ class RedisLedger:
         return await _read_redis_ledger(self.client, app)
 
     @contextlib.asynccontextmanager
-    async def session(self, app: str) -> AsyncIterator[tuple[LedgerSession, Any]]:
+    async def session(self, app: str, *, exclusive: bool = True) -> AsyncIterator[tuple[LedgerSession, Any]]:
         lock = self._locks.setdefault(app, asyncio.Lock())
         async with lock:
             key = REDIS_LOCK_KEY.format(app=app)
@@ -541,12 +742,14 @@ class AppMigrator:
         redis: redis.Redis | None = None,
         routing_backend: RoutingBackendProtocol | None = None,
         routing_kind: str | None = None,
+        routing_notifications: RoutingNotificationProtocol | None = None,
         engine_factory: Callable[[str], AsyncEngine] = create_async_engine,
     ) -> None:
         self.sql_engine = sql_engine
         self.redis = redis
         self.routing_backend = routing_backend
         self.routing_kind = routing_kind
+        self.routing_notifications = routing_notifications
         self._engine_factory = engine_factory
         self._own_engines: dict[str, AsyncEngine] = {}
         self._ledgers: dict[str, MigrationLedger] = {}
@@ -688,7 +891,8 @@ class AppMigrator:
             await m.up(MigrationContext(app, self, m.target, None))
             return False
         try:
-            async with ledger.session(app.name) as (sess, handle):
+            exclusive = m.target != MigrationTarget.ROUTING
+            async with ledger.session(app.name, exclusive=exclusive) as (sess, handle):
                 existing = (await sess.applied()).get(m.id)
                 if existing is not None:
                     if existing.checksum != checksum:
