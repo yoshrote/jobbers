@@ -1,0 +1,243 @@
+"""The :class:`JobbersApp` application unit."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, TypeVar
+
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.version import InvalidVersion, Version
+
+from jobbers import registry
+from jobbers.registry import TaskWrapper
+from jobbers.utils.mermaid_dag import TASK_NAME_PATTERN
+
+if TYPE_CHECKING:
+    from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
+
+APP_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_TASK_NAME_RE = re.compile(rf"^{TASK_NAME_PATTERN}$")
+
+#: Process names a lifecycle hook can be filtered to.
+PROCESS_NAMES = frozenset({"manager", "worker", "scheduler", "cleaner", "migrate"})
+
+Hook = Callable[[], Awaitable[None]]
+_HookT = TypeVar("_HookT", bound=Hook)
+
+
+class AppError(Exception):
+    """Base class for application definition and loading errors."""
+
+
+class AppDefinitionError(AppError, ValueError):
+    """An application object is malformed (bad name, version, specifier, …)."""
+
+
+class AppCollisionError(AppError, ValueError):
+    """Installing an application would clash with an already-registered app or task."""
+
+
+@dataclass(frozen=True)
+class AppTask:
+    """A task recorded on an app but not yet registered into the global registry."""
+
+    func: Callable[..., Any]
+    local_name: str
+    qualified_name: str
+    version: int
+    options: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class LifecycleHook:
+    """A startup/shutdown hook, optionally limited to some process kinds."""
+
+    func: Hook
+    processes: frozenset[str] | None = None
+
+    def applies_to(self, process: str) -> bool:
+        return self.processes is None or process in self.processes
+
+
+@dataclass
+class _Hooks:
+    startup: list[LifecycleHook] = field(default_factory=list)
+    shutdown: list[LifecycleHook] = field(default_factory=list)
+
+
+class JobbersApp:
+    """
+    A distributable bundle of tasks, settings, migrations and lifecycle hooks.
+
+    Tasks declared with :meth:`task` are *recorded* on the app; nothing is added to the
+    global task registry until :meth:`install` is called (normally by the app loader).
+    Installed tasks are namespaced as ``"<app name>.<task name>"``.
+
+    Example::
+
+        app = JobbersApp(name="email", version="1.0.0", requires_jobbers=">=0.0.1")
+
+
+        @app.task(name="send", version=1, max_retries=5)
+        async def send(to: list[str], subject: str) -> None: ...
+    """
+
+    def __init__(
+        self,
+        name: str,
+        version: str,
+        *,
+        requires_jobbers: str | None = None,
+        requires_apps: dict[str, str] | None = None,
+        settings: type[BaseModel] | None = None,
+        migrations: Sequence[Any] = (),
+        description: str = "",
+    ) -> None:
+        if not isinstance(name, str) or not APP_NAME_RE.match(name):
+            raise AppDefinitionError(f"Invalid app name {name!r}: must match [a-z][a-z0-9_]*")
+        try:
+            self._version = Version(version)
+        except InvalidVersion as exc:
+            raise AppDefinitionError(f"App {name!r}: invalid version {version!r} (PEP 440)") from exc
+        self.requires_jobbers = _parse_specifier(name, "requires_jobbers", requires_jobbers)
+        self.requires_apps: dict[str, SpecifierSet] = {}
+        for dep, spec in (requires_apps or {}).items():
+            if not APP_NAME_RE.match(dep):
+                raise AppDefinitionError(f"App {name!r}: invalid required app name {dep!r}")
+            if dep == name:
+                raise AppDefinitionError(f"App {name!r} cannot require itself")
+            self.requires_apps[dep] = _parse_specifier(name, f"requires_apps[{dep!r}]", spec or "")
+        self.name = name
+        self.version = str(version)
+        self.description = description
+        self.settings_model = settings
+        self.migrations: list[Any] = list(migrations)
+        self._tasks: dict[tuple[str, int], AppTask] = {}
+        self._hooks = _Hooks()
+
+    def __repr__(self) -> str:
+        return f"JobbersApp(name={self.name!r}, version={self.version!r})"
+
+    # ── Tasks ────────────────────────────────────────────────────────────────
+
+    def qualified_name(self, task_name: str) -> str:
+        """Return the registry name for one of this app's tasks: ``<app>.<task>``."""
+        return f"{self.name}.{task_name}"
+
+    def task(self, name: str, version: int, **options: Any) -> Callable[[Callable[..., Any]], TaskWrapper]:
+        """
+        Record a task on the app; accepts the same keyword options as ``@register_task``.
+
+        Returns a :class:`~jobbers.registry.TaskWrapper` bound to the namespaced name,
+        so ``.submit()`` / ``.node()`` work once the app is installed.
+        """
+        if not isinstance(name, str) or not _TASK_NAME_RE.match(name):
+            raise AppDefinitionError(f"App {self.name!r}: invalid task name {name!r}")
+
+        def decorator(func: Callable[..., Any]) -> TaskWrapper:
+            if not callable(func):
+                raise AppDefinitionError(f"App {self.name!r}: task {name!r} must be callable")
+            raw = func._func if isinstance(func, TaskWrapper) else func
+            key = (name, version)
+            existing = self._tasks.get(key)
+            if existing is not None and existing.func is not raw:
+                raise AppCollisionError(
+                    f"App {self.name!r}: task {name!r} version {version} is declared twice"
+                )
+            qualified = self.qualified_name(name)
+            self._tasks[key] = AppTask(raw, name, qualified, version, dict(options))
+            return TaskWrapper(raw, qualified, version)
+
+        return decorator
+
+    @property
+    def tasks(self) -> list[AppTask]:
+        """Tasks declared on this app, in declaration order."""
+        return list(self._tasks.values())
+
+    def install(self) -> None:
+        """
+        Register this app's tasks into the global registry as ``<app>.<task>``.
+
+        Idempotent: installing the same app object again is a no-op. Raises
+        :class:`AppCollisionError` if a *different* app with the same name is already
+        installed, or if any task name/version is already registered to another function
+        (another app or a legacy ``@register_task`` module). On collision nothing is
+        registered.
+        """
+        other = registry._installed_apps.get(self.name)
+        if other is not None and other is not self:
+            raise AppCollisionError(f"Another app named {self.name!r} is already installed: {other!r}")
+        # Check every task first so a collision leaves the registry untouched.
+        for t in self._tasks.values():
+            current = registry.get_task_config(t.qualified_name, t.version)
+            if current is not None and current.function is not t.func:
+                raise AppCollisionError(
+                    f"App {self.name!r}: task {t.qualified_name!r} version {t.version} "
+                    "is already registered to another function"
+                )
+        for t in self._tasks.values():
+            registry.register_task_function(
+                t.func, t.qualified_name, t.version, warn_on_reregister=False, **t.options
+            )
+        registry._installed_apps[self.name] = self
+
+    @property
+    def installed(self) -> bool:
+        return registry._installed_apps.get(self.name) is self
+
+    # ── Lifecycle hooks ─────────────────────────────────────────────────────
+
+    def on_startup(self, func: Any = None, /, *, processes: Iterable[str] | None = None) -> Any:
+        """Register an async startup hook; use bare or as ``@app.on_startup(processes={...})``."""
+        return self._add_hook(self._hooks.startup, func, processes)
+
+    def on_shutdown(self, func: Any = None, /, *, processes: Iterable[str] | None = None) -> Any:
+        """Register an async shutdown hook; use bare or as ``@app.on_shutdown(processes={...})``."""
+        return self._add_hook(self._hooks.shutdown, func, processes)
+
+    def _add_hook(
+        self, target: list[LifecycleHook], func: _HookT | None, processes: Iterable[str] | None
+    ) -> _HookT | Callable[[_HookT], _HookT]:
+        procs: frozenset[str] | None = None
+        if processes is not None:
+            procs = frozenset([processes] if isinstance(processes, str) else processes)
+            unknown = procs - PROCESS_NAMES
+            if unknown:
+                raise AppDefinitionError(
+                    f"App {self.name!r}: unknown process name(s) {sorted(unknown)}; "
+                    f"expected a subset of {sorted(PROCESS_NAMES)}"
+                )
+
+        def decorator(f: _HookT) -> _HookT:
+            if not callable(f):
+                raise AppDefinitionError(f"App {self.name!r}: hook must be callable")
+            target.append(LifecycleHook(f, procs))
+            return f
+
+        return decorator(func) if func is not None else decorator
+
+    def startup_hooks(self, process: str) -> list[Hook]:
+        """Startup hooks that apply to *process*, in registration order."""
+        return [h.func for h in self._hooks.startup if h.applies_to(process)]
+
+    def shutdown_hooks(self, process: str) -> list[Hook]:
+        """Shutdown hooks that apply to *process*, in registration order."""
+        return [h.func for h in self._hooks.shutdown if h.applies_to(process)]
+
+
+def _parse_specifier(app: str, label: str, spec: str | None) -> SpecifierSet:
+    try:
+        return SpecifierSet(spec or "")
+    except InvalidSpecifier as exc:
+        raise AppDefinitionError(f"App {app!r}: invalid {label} specifier {spec!r}") from exc
+
+
+def get_installed_apps() -> dict[str, JobbersApp]:
+    """Return installed apps by name (a copy)."""
+    return dict(registry._installed_apps)
