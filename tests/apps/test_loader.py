@@ -319,3 +319,37 @@ async def test_scheduler_main_with_apps_wraps_main_in_hooks() -> None:
         await scheduler_proc.main_with_apps(rt, 1.0, dt.timedelta(minutes=1), "default", 1)
     mock_main.assert_awaited_once_with(1.0, dt.timedelta(minutes=1), "default", 1, sm)
     assert _sample_apps.events == ["init_state_manager", "base:start", "base:stop"]
+
+
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [("bad.json", '{"apps": ["email",]}'), ("bad.yaml", "apps: [email\n  oops: : :")],
+)
+def test_malformed_config_file_is_a_clear_error(tmp_path, filename, content) -> None:
+    path = tmp_path / filename
+    path.write_text(content)
+    with pytest.raises(AppLoadError, match=f"Cannot parse Jobbers config file .*{filename}"):
+        load_config(str(path))
+
+
+def test_yaml_config_without_pyyaml_is_a_clear_error(tmp_path) -> None:
+    path = tmp_path / "c.yaml"
+    path.write_text("apps: []\n")
+    with (
+        patch.dict(sys.modules, {"yaml": None}),
+        pytest.raises(AppLoadError, match="Cannot read Jobbers config file .*PyYAML"),
+    ):
+        load_config(str(path))
+
+
+def test_migrate_reports_malformed_config_without_traceback(tmp_path, monkeypatch, capsys) -> None:
+    from jobbers.migrations import runner
+
+    path = tmp_path / "bad.json"
+    path.write_text("{")
+    monkeypatch.setenv("JOBBERS_CONFIG", str(path))
+    monkeypatch.delenv("JOBBERS_APPS", raising=False)
+    with pytest.raises(SystemExit) as exc_info:
+        runner.main(["--status"])
+    assert exc_info.value.code == 1
+    assert "jobbers_migrate: Cannot parse Jobbers config file" in capsys.readouterr().err
