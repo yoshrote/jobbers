@@ -179,9 +179,12 @@ class FanInEdge(NamedTuple):
 # Strip trailing reserved {status_info} from a label before grammar parsing.
 _STATUS_SUFFIX_RE = re.compile(r"\{[^}]*\}\s*$")
 
+# A task name: one or more identifiers joined by dots (``my_task``, ``email.send``).
+TASK_NAME_PATTERN = r"[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*"
+
 # Parses: task_name[@version][:queue][(params)]
 _LABEL_RE = re.compile(
-    r"^(?P<name>[a-zA-Z_][a-zA-Z0-9_]*)(?:@(?P<version>\d+))?(?::(?P<queue>[a-zA-Z0-9_-]+))?(?:\((?P<params>[^)]*)\))?$"
+    rf"^(?P<name>{TASK_NAME_PATTERN})(?:@(?P<version>\d+))?(?::(?P<queue>[a-zA-Z0-9_-]+))?(?:\((?P<params>[^)]*)\))?$"
 )
 
 # Node definition — no line anchor so finditer scans inline definitions.
