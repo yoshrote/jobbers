@@ -25,6 +25,8 @@ jobbers_migrate
 
 This creates the SQL tables for whichever of `ROUTING_BACKEND` / `TASK_BACKEND` / `DLQ_BACKEND` / `TASK_SCHEDULER_BACKEND` / `CRON_DAG_SCHEDULER_BACKEND` are actually set to `sql` (an all-non-SQL deployment creates nothing) — same selective logic every process already applies to itself at startup. When `ROUTING_BACKEND=redis_json`, it also creates the RediSearch routing indexes ahead of time instead of waiting for the first process to start.
 
+If the deployment loads [applications](applications.md), `jobbers_migrate` then applies each app's migrations in dependency order. It selects apps the same way the runners do (`--app`, `JOBBERS_APPS` or `JOBBERS_CONFIG`). Use `--status` to see what is pending and `--dry-run` to preview; neither changes anything. Every other process refuses to start while an app's migrations are pending (`JOBBERS_SCHEMA_CHECK=strict`, the default). See [Deploying](applications.md#deploying-jobbers_migrate-and-the-schema-check).
+
 ### Frontend
 
 ```bash
@@ -73,10 +75,10 @@ The `cleaner` is not included in the default compose file; run it as a cron job 
 ### Manager
 
 ```bash
-jobbers_manager <task_module>
+jobbers_manager [--app NAME_OR_REF ...] [<task_module>]
 ```
 
-Starts the FastAPI web server on port 8000. The `<task_module>` argument must point to the Python module that registers your tasks — either a dotted import path or a file path:
+Starts the FastAPI web server on port 8000. Tasks come from [applications](applications.md) (`--app`, repeatable, or `JOBBERS_APPS` / `JOBBERS_CONFIG`) and/or the optional `<task_module>` argument, a Python module that registers tasks with `@register_task`, given as a dotted import path or a file path:
 
 ```bash
 jobbers_manager myapp.tasks
@@ -103,6 +105,10 @@ Run one or more Manager instances. Because all state lives in Redis and SQL, any
 | `REDIS_URL` | `redis://localhost:6379` | Redis connection URL |
 | `SQL_PATH` | `sqlite+aiosqlite:///jobbers.db` | SQLAlchemy URL; used when any backend is set to `sql`. Use `postgresql+asyncpg://...` for multi-worker deployments — SQLite does not support `SELECT FOR UPDATE` and is unsafe when multiple workers share the same SQL task state. |
 | `FORCE_SAGA_MODE` | `false` | Set to `true` to disable atomic pipeline mode and force saga coordination across all adapters. Useful for debugging cross-backend state issues. |
+| `JOBBERS_APPS` | _(unset)_ | Comma-separated apps to load (entry-point names or `module:attr`), used when no `--app` is given. See [applications.md](applications.md#loading-apps-at-startup). |
+| `JOBBERS_CONFIG` | _(unset)_ | Path to a JSON/YAML config file with `apps`, `app_settings` and `schema_check`. |
+| `JOBBERS_SCHEMA_CHECK` | `strict` | Startup check of app migrations: `strict`, `warn` or `off`. Overrides `schema_check` in the config file. |
+| `JOBBERS_APP_<APP>__<FIELD>` | — | App settings, e.g. `JOBBERS_APP_EMAIL__SMTP_HOST`. JSON for list/dict fields. |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | `http://localhost:4317` | OTLP gRPC endpoint for metrics |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | `http://localhost:4317` | OTLP gRPC endpoint for traces |
 | `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | `http://localhost:4317` | OTLP gRPC endpoint for logs |
@@ -116,10 +122,10 @@ Run one or more Manager instances. Because all state lives in Redis and SQL, any
 WORKER_ROLE=default \
 WORKER_CONCURRENT_TASKS=5 \
 WORKER_TTL=50 \
-jobbers_worker <task_module>
+jobbers_worker [--app NAME_OR_REF ...] [<task_module>]
 ```
 
-Starts a worker process that pulls tasks from Redis queues and executes them. Like the manager, it loads `<task_module>` to register task functions. Pass `--static-config routing.json` to use a static routing backend.
+Starts a worker process that pulls tasks from Redis queues and executes them. Like the manager, it loads apps and/or `<task_module>` to register task functions. The Scheduler and Cleaner accept the same `--app` / `<task_module>` arguments, so apps' lifecycle hooks and schema check run there too. Pass `--static-config routing.json` to use a static routing backend.
 
 **Environment variables:**
 

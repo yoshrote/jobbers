@@ -1,0 +1,392 @@
+# Jobbers applications
+
+An **application** ("app") packages everything a set of tasks needs to run: the tasks,
+typed settings, versioned migrations for the state they use, the queues and routing they
+expect, and startup/shutdown hooks. An app can live in your repository or be published as
+a pip package. A deployment chooses which apps to load at startup.
+
+This guide covers writing an app, packaging it, configuring a deployment to load it,
+applying its migrations, and testing it.
+
+- [Minimal example](#minimal-example)
+- [The app object](#the-app-object)
+- [Tasks and namespacing](#tasks-and-namespacing)
+- [Settings](#settings)
+- [Migrations](#migrations)
+- [Routing defaults](#routing-defaults)
+- [Lifecycle hooks](#lifecycle-hooks)
+- [Packaging](#packaging)
+- [Loading apps at startup](#loading-apps-at-startup)
+- [Deploying: `jobbers_migrate` and the schema check](#deploying-jobbers_migrate-and-the-schema-check)
+- [Inspecting loaded apps](#inspecting-loaded-apps)
+- [Testing apps](#testing-apps)
+
+## Minimal example
+
+<!-- example: hello_app.py -->
+```python
+# hello_app.py
+from typing import Annotated
+
+from jobbers.apps import AppSettings, JobbersApp
+from jobbers.apps.migrations import QueueDefault, RoutingDefaults
+from jobbers.utils.di import Depends
+
+
+class HelloSettings(AppSettings):
+    greeting: str = "Hello"
+    shout: bool = False
+
+
+app = JobbersApp(
+    name="hello",
+    version="1.0.0",
+    requires_jobbers=">=0.0.1",
+    settings=HelloSettings,
+    migrations=[
+        RoutingDefaults(
+            id=1,
+            queues=[QueueDefault("hello", max_concurrent=5)],
+            roles={"default": ["hello"]},
+            routing={"greet": ["hello"]},
+        ),
+    ],
+)
+
+
+@app.task(name="greet", version=1, max_retries=0)
+async def greet(name: str, *, settings: Annotated[HelloSettings, Depends(app.settings_dependency)]) -> dict:
+    text = f"{settings.greeting}, {name}!"
+    return {"text": text.upper() if settings.shout else text}
+```
+
+Run it:
+
+```bash
+jobbers_migrate --app hello_app:app                 # create the "hello" queue and routing
+JOBBERS_APP_HELLO__SHOUT=true jobbers_worker --app hello_app:app
+jobbers_manager --app hello_app:app
+```
+
+and submit `{"name": "hello.greet", "version": 1, "parameters": {"name": "Ada"}}` to
+`POST /submit-task`. The task is registered as `hello.greet`, and `RoutingDefaults` sends
+it to the `hello` queue.
+
+A unit test for it:
+
+<!-- example: test_hello_app.py -->
+```python
+# test_hello_app.py
+from hello_app import HelloSettings, greet
+
+
+async def test_greet() -> None:
+    result = await greet(name="Ada", settings=HelloSettings(shout=True))
+    assert result == {"text": "HELLO, ADA!"}
+```
+
+## The app object
+
+```python
+JobbersApp(
+    name="email",                 # [a-z][a-z0-9_]*, unique per deployment; the task namespace
+    version="1.0.0",              # the app's release version (PEP 440)
+    requires_jobbers=">=0.1",     # optional version specifier, checked at load
+    requires_apps={"csv": ">=1"}, # optional: other apps this one needs loaded
+    settings=EmailSettings,       # optional AppSettings subclass
+    migrations=[...],             # optional, forward-only, ordered by id
+    migration_engine=None,        # optional: name of a settings field holding a DB URL
+    description="Send email over SMTP",
+)
+```
+
+Declaring an app registers nothing. Its tasks only go into the task registry when the app
+is **installed**, which the loader does for each app the deployment configures. Importing
+an app's package therefore has no side effects. An unused app's tasks are not live, and two
+apps can't clash just by being installed in the same environment.
+
+## Tasks and namespacing
+
+`@app.task(name=..., version=..., **options)` takes the same options as
+`@register_task` (`max_retries`, `retry_delay`, `expected_exceptions`, `dead_letter_policy`,
+`on_shutdown`, and the rest; see the [task definition reference](task-definition-reference.md)).
+The task is registered as **`<app name>.<task name>`**, for example `email.send`.
+
+- Dotted names work everywhere task names do, including [Mermaid DAG labels](mermaid-dag-spec.md):
+  `A["email.send@1:email(to=ops@example.com)"]`.
+- The decorator returns the usual `TaskWrapper`, already bound to the namespaced name, so
+  `send.submit(queue="email", ...)` and `send.node(...)` work once the app is loaded.
+- If a task name and version is already registered to a different function, by another
+  app or by a legacy `@register_task` module, loading fails and registers nothing from
+  that app.
+
+## Settings
+
+Subclass `AppSettings`, a plain pydantic model that rejects unknown keys. Each field's
+value is layered, lowest priority first:
+
+1. the field's default
+2. `app_settings.<app>.<field>` in the [config file](#loading-apps-at-startup)
+3. the environment variable **`JOBBERS_APP_<APP>__<FIELD>`**, upper-cased, for example
+   `JOBBERS_APP_EMAIL__SMTP_HOST`. List, dict, set, tuple and nested-model fields are
+   JSON (`JOBBERS_APP_CSV__ALLOWED_TABLES='["widgets"]'`). Scalars are plain strings that
+   pydantic coerces (`"587"` → `587`, `"true"` → `True`).
+
+```python
+from jobbers.apps import AppSettings, SecretStr, setting
+
+
+class EmailSettings(AppSettings):
+    smtp_host: str                                         # required
+    smtp_port: int = 587
+    password: SecretStr | None = None                      # secret: always deploy-only, always redacted
+    pool_size: int = setting(4, restart_required=True)     # read once by a startup hook
+    relay_token: str = setting("", deploy_only=True)       # never overridable at runtime
+```
+
+- **`deploy_only`**: the value can only come from the deploy tier (defaults, config file,
+  env), never from a runtime override. `SecretStr` fields are always deploy-only.
+- **`restart_required`**: the value is read once, for example by an `on_startup` hook that
+  builds a connection pool, so a change takes effect only after a restart.
+- Settings are validated when the app loads. A failure lists **every** missing or invalid
+  field, each with the env var that sets it, and the process doesn't start:
+
+  ```text
+  Invalid settings for app 'email':
+    - smtp_host: required (set JOBBERS_APP_EMAIL__SMTP_HOST or app_settings.email.smtp_host)
+  ```
+
+- Tasks receive settings through dependency injection:
+  `settings: Annotated[EmailSettings, Depends(app.settings_dependency)]`. Outside a task,
+  `app.settings` returns the same instance.
+- Secrets never appear in logs or API responses. `GET /apps/{name}` shows a set secret as
+  `"**********"`.
+
+## Migrations
+
+Migrations give an app's state a version. Each one has an `id` that is unique within the
+app and **never reused**, a `name`, and a `target`. They run forward only, in id order.
+
+| Class | Target | `up` receives |
+| --- | --- | --- |
+| `SQLMigration(id, name, up=...)` | `sql` | A sync callable gets a SQLAlchemy `Connection` (for `MetaData`/`Table` DDL). An `async` callable gets the `AsyncConnection`. It runs in one transaction with the ledger write. |
+| `RedisMigration(id, name, up=...)` | `redis` | `async up(client)` gets the Redis client, for example to create a RediSearch index. |
+| [`RoutingDefaults(id, ...)`](#routing-defaults) | `routing` | Seeds queues, roles and routing through the routing backend. |
+
+```python
+from sqlalchemy import Column, Integer, MetaData, Numeric, String, Table
+
+from jobbers.apps.migrations import SQLMigration, create_table
+
+meta = MetaData()
+widgets = Table(
+    "widgets", meta,
+    Column("id", Integer, primary_key=True),
+    Column("sku", String, unique=True),
+    Column("price", Numeric(10, 2)),
+)
+
+migrations = [
+    SQLMigration(1, "create widgets", up=create_table(widgets)),
+    SQLMigration(2, "index skus", up=lambda conn: conn.exec_driver_sql("CREATE INDEX ix_sku ON widgets (sku)")),
+]
+```
+
+- **Expected vs applied.** `app.schema_version` is the highest migration id: the schema
+  version this code expects. The **ledger** records what has been applied, and it lives in
+  the store the migration changed, so it moves with the data:
+  - SQL: table `jobbers_app_migrations` on the migration's engine
+  - Redis: hash `jobbers:app_migrations:<app>`
+  - routing: the routing backend's store
+- **Which database.** SQL migrations run on the Jobbers `SQL_PATH` engine by default. If
+  your app's data belongs in another database, add a settings field with its URL and pass
+  `migration_engine="database_url"`. The migrations, and their ledger, then use that
+  database.
+- **Edited migrations.** The ledger stores a checksum of each migration's id, name and
+  `up` source. Changing a migration after it has been applied logs a warning and shows
+  `checksum_mismatch` in the API. Don't edit an applied migration; add a new one.
+- **Concurrency.** Applying takes a lock first: a Postgres advisory lock, SQLite
+  `BEGIN IMMEDIATE`, or Redis `SET NX` with a TTL. Two deploy jobs racing each other apply
+  every migration exactly once.
+
+## Routing defaults
+
+`RoutingDefaults` is "configuration via ops". The app declares the queues and routing it
+needs, and they are created when its migrations are applied, without ever overriding an
+operator's changes:
+
+```python
+from jobbers.apps.migrations import QueueDefault, RoutingDefaults
+
+RoutingDefaults(
+    id=1,
+    queues=[QueueDefault("email", max_concurrent=5, rate="60/minute")],
+    roles={"default": ["email"]},
+    routing={"email.send": ["email"]},
+)
+```
+
+- **`queues`**: each queue is created only if no queue with that name exists. A queue an
+  operator has already configured is left untouched. Rates are written `"60/minute"` or
+  `"5/2 hours"`.
+- **`roles`**: a missing role is created with the listed queues, and an existing role gains
+  any listed queues it lacks. Nothing is ever removed. Without a role, no worker consumes
+  the new queue.
+- **`routing`**: keys are `task` or `task@version`, either qualified (`email.send`) or
+  local to the app (`send`). Without `@version`, the rule applies to every version of that
+  task the app declares. One queue gives `single` routing. Several queues give `weighted`
+  routing, with equal weights unless you pass `{"queues": [...], "weights": [...]}`. A rule
+  is written only for task versions that have no routing config yet.
+- On the **`static`** routing backend this migration does nothing except log a warning,
+  and the schema check counts it as applied. Put the queues and routing in the static
+  config file instead.
+
+## Lifecycle hooks
+
+```python
+pool = None
+
+
+@app.on_startup(processes={"worker", "manager"})
+async def open_pool() -> None:
+    global pool
+    pool = await create_pool(app.settings.database_url)
+
+
+@app.on_shutdown(processes={"worker", "manager"})
+async def close_pool() -> None:
+    await pool.close()
+```
+
+Hooks are `async` functions that take no arguments. Use them bare (`@app.on_startup`) to
+run in every process, or filter with `processes=`, a subset of `manager`, `worker`,
+`scheduler`, `cleaner` and `migrate`. Startup hooks run in dependency order, after the
+schema check. Shutdown hooks run in reverse order. If a startup hook fails, the apps that
+already started are shut down and the process exits.
+
+## Packaging
+
+Publish an app by exposing it in the `jobbers.apps` entry-point group:
+
+```toml
+# pyproject.toml of your package
+[project]
+name = "jobbers-email"
+dependencies = ["jobbers>=0.1", "aiosmtplib"]
+
+[project.entry-points."jobbers.apps"]
+email = "jobbers_email:app"
+```
+
+After `pip install jobbers-email`, a deployment loads it by name: `--app email`. Declare
+compatibility on the app itself. `requires_jobbers` is checked against the installed
+Jobbers. `requires_apps` makes loading fail with a clear error if a required app isn't
+loaded, or is loaded at the wrong version. Apps are installed and started in dependency
+order, and a dependency cycle is an error.
+
+## Loading apps at startup
+
+Every runner (`jobbers_manager`, `jobbers_worker`, `jobbers_scheduler`, `jobbers_cleaner`,
+`jobbers_migrate`) resolves the same app list. The first of these that is set wins:
+
+1. `--app NAME_OR_REF`, repeatable: `--app email --app my_pkg.apps:app`
+2. `JOBBERS_APPS=email,csv`
+3. the `apps:` list in the file named by `JOBBERS_CONFIG` (JSON, or YAML with PyYAML)
+
+A reference is an entry-point name (`email`) or an explicit `module.path:attr`, for apps
+that aren't published as packages.
+
+```yaml
+# /etc/jobbers.yaml  (JOBBERS_CONFIG=/etc/jobbers.yaml)
+apps:
+  - email
+  - name: csv
+    ref: my_company.csv_app:app     # an explicit ref beats the entry point, even for --app csv
+app_settings:
+  email:
+    smtp_host: smtp.example.com
+    default_from: noreply@example.com
+    # the password comes from the environment: JOBBERS_APP_EMAIL__PASSWORD
+schema_check: strict                 # strict | warn | off
+```
+
+The old single-module form still works: `jobbers_worker my_tasks` imports `my_tasks`, as
+before, alongside any apps. The positional module is now optional.
+
+## Deploying: `jobbers_migrate` and the schema check
+
+Apply migrations from a deploy job, before rolling out new workers:
+
+```bash
+jobbers_migrate --app email --app csv            # core tables, then app migrations in dependency order
+jobbers_migrate --app email --app csv --status   # what's applied and what's pending; changes nothing
+jobbers_migrate --app email --app csv --dry-run  # what would be applied; changes nothing
+```
+
+```text
+APP    EXPECTED  APPLIED  PENDING  STATUS
+csv    2         1        2        pending
+email  1         1        -        up_to_date
+```
+
+Every other process checks at startup that each app's ledger has all the migrations its
+code expects. The mode comes from `JOBBERS_SCHEMA_CHECK`, or `schema_check:` in the config
+file; the env var wins:
+
+| Mode | Pending migrations, or ledger unreadable | Ledger ahead of the code |
+| --- | --- | --- |
+| `strict` (default) | Refuse to start. The error names the app, the missing ids and `jobbers_migrate --app <name>`. | Warning |
+| `warn` | Log the same problem, and keep running | Warning |
+| `off` | Not checked | Not checked |
+
+"Ahead" means the ledger has ids the running code doesn't declare. This is expected
+during a rollback to an older release.
+
+## Inspecting loaded apps
+
+The Manager exposes what it loaded:
+
+- `GET /apps` returns, for each app: version, ref, tasks, expected and applied schema
+  version, `migration_status` (`up_to_date`, `pending`, `ahead` or `unknown`), and whether
+  it has settings.
+- `GET /apps/{name}` adds every migration with its state, `applied_at` and
+  `checksum_mismatch`; ledger entries the code doesn't know; the settings JSON Schema; and
+  each setting's effective value, its source (`default`, `config` or `env`) and its env var.
+  Secrets are redacted.
+
+## Testing apps
+
+- **Unit tests** call the task function directly and pass settings in, as in the
+  [minimal example](#minimal-example).
+- **Through the task pipeline**, replace the settings provider with `dependency_overrides`:
+
+  ```python
+  from jobbers.utils.di import dependency_overrides
+  from hello_app import HelloSettings, app, greet
+
+  async def test_greet_through_worker() -> None:
+      app.install()
+      with dependency_overrides({app.settings_dependency: lambda: HelloSettings(greeting="Hi")}):
+          await greet.submit(queue="hello", name="Ada")
+  ```
+
+  To build settings the way a deployment would, call
+  `app.configure_settings({...config values...}, environ={...})`.
+- **Migrations** can be tested against real stores without a deployment:
+
+  ```python
+  from sqlalchemy.ext.asyncio import create_async_engine
+  from jobbers.apps.migrations import AppMigrator
+
+  async def test_migrations(tmp_path) -> None:
+      engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
+      async with AppMigrator(sql_engine=engine) as migrator:
+          await migrator.apply(my_app)
+          assert (await migrator.status(my_app)).status == "up_to_date"
+      await engine.dispose()
+  ```
+
+  Pass `redis=fakeredis.aioredis.FakeRedis()` for Redis migrations. For routing
+  defaults, also pass `routing_backend=...` and `routing_kind=...`.
+- Call `jobbers.registry.clear_registry()` between tests that install apps. It resets both
+  registered tasks and installed apps.
