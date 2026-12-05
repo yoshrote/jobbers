@@ -1,0 +1,239 @@
+import pytest
+
+from jobbers import registry
+from jobbers.apps import (
+    AppCollisionError,
+    AppDefinitionError,
+    JobbersApp,
+    get_installed_apps,
+)
+from jobbers.models.task_config import DeadLetterPolicy
+from jobbers.registry import TaskWrapper, clear_registry, get_task_config, register_task
+
+
+@pytest.fixture(autouse=True)
+def _clean_registry():
+    clear_registry()
+    yield
+    clear_registry()
+
+
+def _make_app(name: str = "email") -> JobbersApp:
+    app = JobbersApp(name=name, version="1.0.0")
+
+    @app.task(name="send", version=1, max_retries=5, dead_letter_policy=DeadLetterPolicy.SAVE)
+    async def send(to: str) -> str:  # pragma: no cover
+        return to
+
+    return app
+
+
+# ── Definition / validation ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("name", ["Email", "1email", "e-mail", "e.mail", "", "_email"])
+def test_invalid_app_name_rejected(name: str) -> None:
+    with pytest.raises(AppDefinitionError, match="Invalid app name"):
+        JobbersApp(name=name, version="1.0")
+
+
+@pytest.mark.parametrize("name", ["email", "csv", "my_app2"])
+def test_valid_app_names(name: str) -> None:
+    assert JobbersApp(name=name, version="1.0").name == name
+
+
+def test_invalid_version_rejected() -> None:
+    with pytest.raises(AppDefinitionError, match="invalid version"):
+        JobbersApp(name="email", version="not a version")
+
+
+def test_invalid_specifiers_rejected() -> None:
+    with pytest.raises(AppDefinitionError, match="requires_jobbers"):
+        JobbersApp(name="email", version="1.0", requires_jobbers="~~1")
+    with pytest.raises(AppDefinitionError, match="requires_apps"):
+        JobbersApp(name="email", version="1.0", requires_apps={"csv": "bogus!!"})
+    with pytest.raises(AppDefinitionError, match="invalid required app name"):
+        JobbersApp(name="email", version="1.0", requires_apps={"Bad": ">=1"})
+    with pytest.raises(AppDefinitionError, match="cannot require itself"):
+        JobbersApp(name="email", version="1.0", requires_apps={"email": ">=1"})
+
+
+def test_specifiers_parsed() -> None:
+    app = JobbersApp(name="email", version="1.2.0", requires_jobbers=">=0.0.1", requires_apps={"csv": ""})
+    assert "0.0.1" in app.requires_jobbers
+    assert "0.0.0" not in app.requires_jobbers
+    assert "9.9" in app.requires_apps["csv"]
+
+
+def test_invalid_task_name_rejected() -> None:
+    app = JobbersApp(name="email", version="1.0")
+    with pytest.raises(AppDefinitionError, match="invalid task name"):
+        app.task(name="bad..name", version=1)
+
+
+def test_duplicate_task_declaration_rejected() -> None:
+    app = _make_app()
+
+    async def other(to: str) -> None:  # pragma: no cover
+        pass
+
+    with pytest.raises(AppCollisionError, match="declared twice"):
+        app.task(name="send", version=1)(other)
+
+
+# ── Deferred registration ───────────────────────────────────────────────────
+
+
+def test_declaring_tasks_registers_nothing() -> None:
+    app = _make_app()
+    assert list(registry.get_tasks()) == []
+    assert not app.installed
+    assert get_installed_apps() == {}
+    assert [t.qualified_name for t in app.tasks] == ["email.send"]
+
+
+def test_task_decorator_returns_namespaced_wrapper() -> None:
+    app = JobbersApp(name="email", version="1.0")
+
+    @app.task(name="send", version=2)
+    async def send() -> None:  # pragma: no cover
+        pass
+
+    assert isinstance(send, TaskWrapper)
+    node = send.node(queue="email")
+    assert node._name == "email.send"
+    assert node._version == 2
+
+
+def test_install_registers_namespaced_tasks_with_options() -> None:
+    app = _make_app()
+    app.install()
+    conf = get_task_config("email.send", 1)
+    assert conf is not None
+    assert conf.max_retries == 5
+    assert conf.dead_letter_policy == DeadLetterPolicy.SAVE
+    assert get_task_config("send", 1) is None
+    assert app.installed
+    assert get_installed_apps() == {"email": app}
+
+
+def test_install_twice_is_idempotent(caplog: pytest.LogCaptureFixture) -> None:
+    app = _make_app()
+    app.install()
+    app.install()
+    assert list(registry.get_tasks()) == [("email.send", 1)]
+    assert "Re-registering" not in caplog.text
+
+
+def test_install_collides_with_other_app_of_same_name() -> None:
+    _make_app().install()
+    with pytest.raises(AppCollisionError, match="already installed"):
+        _make_app().install()
+
+
+def test_install_collides_with_legacy_task() -> None:
+    @register_task(name="email.send", version=1)
+    async def legacy() -> None:  # pragma: no cover
+        pass
+
+    app = _make_app()
+    with pytest.raises(AppCollisionError, match="already registered"):
+        app.install()
+    assert not app.installed
+
+
+def test_collision_leaves_registry_untouched() -> None:
+    app = JobbersApp(name="email", version="1.0")
+
+    @app.task(name="a", version=1)
+    async def a() -> None:  # pragma: no cover
+        pass
+
+    @app.task(name="b", version=1)
+    async def b() -> None:  # pragma: no cover
+        pass
+
+    @register_task(name="email.b", version=1)
+    async def legacy() -> None:  # pragma: no cover
+        pass
+
+    with pytest.raises(AppCollisionError):
+        app.install()
+    assert get_task_config("email.a", 1) is None
+
+
+def test_legacy_register_task_unchanged() -> None:
+    @register_task(name="plain", version=1)
+    async def plain() -> None:  # pragma: no cover
+        pass
+
+    assert get_task_config("plain", 1) is not None
+
+
+# ── Lifecycle hooks ─────────────────────────────────────────────────────────
+
+
+def test_hooks_bare_and_filtered() -> None:
+    app = JobbersApp(name="email", version="1.0")
+
+    @app.on_startup
+    async def everywhere() -> None:  # pragma: no cover
+        pass
+
+    @app.on_startup(processes={"worker", "manager"})
+    async def worker_only() -> None:  # pragma: no cover
+        pass
+
+    @app.on_shutdown(processes="worker")
+    async def close() -> None:  # pragma: no cover
+        pass
+
+    assert app.startup_hooks("worker") == [everywhere, worker_only]
+    assert app.startup_hooks("scheduler") == [everywhere]
+    assert app.shutdown_hooks("worker") == [close]
+    assert app.shutdown_hooks("cleaner") == []
+
+
+def test_hook_unknown_process_rejected() -> None:
+    app = JobbersApp(name="email", version="1.0")
+    with pytest.raises(AppDefinitionError, match="unknown process"):
+        app.on_startup(processes={"wroker"})
+
+
+def test_unknown_task_option_rejected_at_declaration() -> None:
+    app = JobbersApp(name="email", version="1.0")
+    with pytest.raises(AppDefinitionError, match=r"unknown option\(s\) \['max_retires'\]"):
+        app.task(name="b", version=1, max_retires=3)
+    with pytest.raises(AppDefinitionError, match="unknown option"):
+        app.task(name="b", version=1, warn_on_reregister=False)  # internal, not a task option
+
+
+def test_all_register_task_options_accepted() -> None:
+    import datetime as dt
+
+    from jobbers.models.task_config import BackoffStrategy
+    from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
+
+    app = JobbersApp(name="email", version="1.0")
+
+    @app.task(
+        name="send",
+        version=1,
+        max_concurrent=2,
+        timeout=10,
+        max_retries=1,
+        retry_delay=5,
+        max_retry_delay=60,
+        expected_exceptions=(TimeoutError,),
+        max_heartbeat_interval=dt.timedelta(minutes=1),
+        backoff_strategy=BackoffStrategy.CONSTANT,
+        dead_letter_policy=DeadLetterPolicy.SAVE,
+        on_shutdown=TaskShutdownPolicy.CONTINUE,
+    )
+    async def send() -> None:  # pragma: no cover
+        pass
+
+    app.install()
+    conf = get_task_config("email.send", 1)
+    assert conf.timeout == 10
+    assert conf.on_shutdown == TaskShutdownPolicy.CONTINUE

@@ -18,7 +18,7 @@ node_id["task_name[@version][:queue][(param=val, ...)]"]
 
 | Section | Required | Meaning |
 | --- | --- | --- |
-| `task_name` | yes | Registered task name — must match a `@register_task(name=...)` declaration |
+| `task_name` | yes | Registered task name — must match a `@register_task(name=...)` declaration. One or more identifiers (`[a-zA-Z_][a-zA-Z0-9_]*`) joined by single dots, so application tasks such as `email.send` are valid; `bad..name`, `.lead` and `trail.` are not |
 | `@version` | no | Integer task version; defaults to `0` when omitted |
 | `:queue` | no | Target queue; defaults to `"default"` |
 | `(key=val, …)` | no | Task parameters passed to the task function; values are type-coerced (see below) |

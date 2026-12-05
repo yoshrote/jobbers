@@ -275,6 +275,17 @@ The worker hot path (enqueue, dequeue, state transitions) is equivalent across R
 
 ---
 
+## Applications
+
+Tasks can be packaged as **applications**: an app bundles its tasks (namespaced, like `email.send`) with typed settings read from a config file and `JOBBERS_APP_<APP>__<FIELD>` env vars, versioned migrations for the SQL tables, Redis keys, or queues and routing it needs, and startup/shutdown hooks. Apps can be published as pip packages through the `jobbers.apps` entry-point group, and a deployment picks which ones to load:
+
+```bash
+jobbers_migrate --app email --app csv     # apply app migrations (--status, --dry-run)
+jobbers_worker  --app email --app csv     # or JOBBERS_APPS=email,csv, or a JOBBERS_CONFIG file
+```
+
+Every process checks at startup that each app's migrations have been applied, and by default refuses to start if they haven't. `GET /apps` shows what is loaded and its migration status. See [applications](docs/applications.md) for writing, packaging, deploying and testing apps.
+
 ## The four processes
 
 | Process | Role |

@@ -34,6 +34,14 @@ jobbers/
 │   │   └── static/            # Read-only in-process adapters
 │   │       ├── routing_backend.py    # StaticRoutingBackend
 │   │       └── cron_dag_scheduler.py # StaticCronDAGScheduler
+│   ├── apps/                  # Applications: JobbersApp, loader, settings, migrations + ledger, /apps routes
+│   │   ├── app.py             # JobbersApp (deferred task registration, hooks, schema_version)
+│   │   ├── loader.py          # --app / JOBBERS_APPS / JOBBERS_CONFIG resolution, AppRuntime, legacy task module
+│   │   ├── settings.py        # AppSettings deploy tier (defaults <- config <- JOBBERS_APP_<APP>__<FIELD>)
+│   │   ├── migrations.py      # SQLMigration, RedisMigration, RoutingDefaults, ledgers, AppMigrator
+│   │   ├── schema_check.py    # Startup schema check (strict | warn | off)
+│   │   ├── environment.py     # AppMigrator wired to SQL_PATH / REDIS_URL / ROUTING_BACKEND
+│   │   └── routes.py          # GET /apps, GET /apps/{name}
 │   ├── protocols.py           # Protocol definitions
 │   ├── models/                # Pydantic models + enums
 │   ├── utils/                 # OpenTelemetry, serialization, dependency injection resolver
@@ -66,7 +74,7 @@ jobbers/
 | **Cleaner** | `runners/cleaner_proc.py` | Maintenance: prunes stale Redis state, rate-limit entries, DLQ entries, detects stalled tasks |
 | **Scheduler** | `runners/scheduler_proc.py` | Polls Redis sorted sets for due scheduled tasks and cron DAGs; promotes them back into queues |
 
-All four run as separate processes (separate Docker containers in production).
+All four run as separate processes (separate Docker containers in production). Each takes `--app NAME_OR_REF` (repeatable) and an optional legacy positional task module; see Applications below.
 
 ## Tech Stack
 
@@ -114,6 +122,15 @@ async def my_task(**kwargs):
     task.heartbeat()  # call periodically for long-running tasks
     return {"result": "value"}
 ```
+
+## Applications
+
+An app (`jobbers.apps.JobbersApp`) bundles tasks, `AppSettings`, migrations and lifecycle hooks; see [docs/applications.md](docs/applications.md).
+
+- `@app.task` only *records* a task; `app.install()` (called by the loader) registers it as `<app>.<task>`. `registry.clear_registry()` also clears installed apps.
+- `jobbers.apps.loader.load_apps(process, cli_apps, task_module)` resolves apps (`--app` > `JOBBERS_APPS` > `JOBBERS_CONFIG`; entry points in group `jobbers.apps` or `module:attr`), checks `requires_jobbers`/`requires_apps`, builds settings, installs in dependency order, and stores the process-wide `AppRuntime` (`get_current_runtime()`). `runtime.startup()` runs the schema check and then startup hooks; runners call it via `main_with_apps()` (Worker/Scheduler), the FastAPI lifespan (Manager) or around the clean pass (Cleaner). `tests/conftest.py` resets the runtime between tests.
+- Migration ledgers live in the store each migration targets (`jobbers_app_migrations` table / `jobbers:app_migrations:{app}` hash). `AppMigrator.status()` never raises for ledger errors (status `unknown`); `apply()` is locked and idempotent. `RoutingDefaults` is create-if-absent and never overwrites operator config.
+- Tests for apps live in `tests/apps/`; `tests/test_docs_applications.py` runs the minimal example from `docs/applications.md`, so keep it runnable.
 
 ## Queue & Role System
 
@@ -248,6 +265,10 @@ Config file format (`routing.json`):
 | `REDIS_URL` | `redis://localhost:6379` | All (accepts redis-py query-string params too, e.g. `?max_connections=300&socket_timeout=5`) |
 | `SQL_PATH` | `sqlite+aiosqlite:///jobbers.db` | All (used when any backend is `"sql"`; use PostgreSQL for multi-worker deployments). Accepts `?pool_size=...&max_overflow=...&pool_timeout=...` query params (non-SQLite DSNs only — SQLite's pool class rejects these kwargs). SQLAlchemy doesn't support this natively; `db.py` pops these params off the URL itself before constructing the engine, so the DBAPI driver never sees them. Combined connection ceiling is `pool_size + max_overflow` (defaults 5 + 10 = 15), well below redis-py's 100-connection default for `REDIS_URL`. |
 | `STATIC_CONFIG_FILE` | — | All (path to JSON/YAML routing config; requires `ROUTING_BACKEND=static`) |
+| `JOBBERS_APPS` | — | All (comma-separated apps to load when no `--app` is given) |
+| `JOBBERS_CONFIG` | — | All (JSON/YAML file with `apps`, `app_settings`, `schema_check`) |
+| `JOBBERS_SCHEMA_CHECK` | `"strict"` | Manager, Worker, Scheduler, Cleaner (`strict`, `warn`, or `off`; overrides the config file) |
+| `JOBBERS_APP_<APP>__<FIELD>` | — | All (app settings; JSON for list/dict fields) |
 | `ASYNCIO_DEBUG` | `"false"` | Worker, Scheduler, Cleaner (`jobbers/utils/asyncio_config.py`); enables asyncio debug mode (slow-callback logging, extra coroutine-origin tracking). Adds real overhead — leave off outside local debugging. |
 
 ## Testing

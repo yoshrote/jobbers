@@ -14,6 +14,9 @@ from jobbers.utils.di import inspect_task_dependencies
 
 logger = logging.getLogger(__name__)
 _task_function_map: dict[tuple[str, int], TaskConfig] = {}
+# Installed applications by name; values are jobbers.apps.JobbersApp instances.
+# Kept here (not in jobbers.apps) so clear_registry() resets both together.
+_installed_apps: dict[str, Any] = {}
 
 
 class TaskWrapper:
@@ -54,6 +57,64 @@ class TaskWrapper:
         return DAGNode(self._name, queue=queue, version=self._version, parameters=params)
 
 
+def register_task_function(
+    func: Callable[..., Any],
+    name: str,
+    version: int,
+    max_concurrent: int | None = 1,
+    timeout: int | None = None,
+    max_retries: int = 3,
+    retry_delay: int | None = None,
+    max_retry_delay: int | None = None,
+    expected_exceptions: tuple[type[Exception], ...] | None = None,
+    max_heartbeat_interval: dt.timedelta | None = None,
+    backoff_strategy: BackoffStrategy = BackoffStrategy.EXPONENTIAL,
+    dead_letter_policy: DeadLetterPolicy = DeadLetterPolicy.NONE,
+    on_shutdown: TaskShutdownPolicy = TaskShutdownPolicy.STOP,
+    *,
+    warn_on_reregister: bool = True,
+) -> TaskWrapper:
+    """
+    Register *func* as task ``(name, version)`` and return its :class:`TaskWrapper`.
+
+    This is the non-decorator form used by :func:`register_task` and by
+    :meth:`jobbers.apps.JobbersApp.install`. Registering the same function under the
+    same name and version again is allowed; registering a *different* function under
+    an existing name and version raises ``ValueError``.
+    """
+    if not callable(func):
+        logger.exception("Task function must be callable")
+        raise ValueError("Task function must be callable")
+    # Unwrap a TaskWrapper so double-decoration stores the raw function.
+    raw_func: Callable[..., Any] = func._func if isinstance(func, TaskWrapper) else func
+    dep_graph = inspect_task_dependencies(raw_func)
+    if (name, version) in _task_function_map:
+        if _task_function_map[(name, version)].function != raw_func:
+            logger.exception("Task %s version %d is already registered to another function", name, version)
+            raise ValueError(f"Task {name} version {version} is already registered to another function")
+        elif warn_on_reregister:
+            # Allow re-registration of the same function for the same name and version
+            logger.warning("Re-registering task %s version %d to the same function", name, version)
+    task_conf = TaskConfig(
+        name=name,
+        version=version,
+        function=raw_func,
+        dependency_graph=dep_graph,
+        max_concurrent=max_concurrent,
+        timeout=timeout,
+        max_retries=max_retries,
+        retry_delay=retry_delay,
+        max_retry_delay=max_retry_delay or 3600,
+        expected_exceptions=expected_exceptions,
+        max_heartbeat_interval=max_heartbeat_interval,
+        backoff_strategy=backoff_strategy,
+        dead_letter_policy=dead_letter_policy,
+        on_shutdown=on_shutdown,
+    )
+    _task_function_map[(name, version)] = task_conf
+    return TaskWrapper(raw_func, name, version)
+
+
 def register_task(
     name: str,
     version: int,
@@ -72,39 +133,21 @@ def register_task(
 
     def decorator(func: Callable[..., Any]) -> TaskWrapper:
         """Decorate a task function and registers it for use with task instances."""
-        if not callable(func):
-            logger.exception("Task function must be callable")
-            raise ValueError("Task function must be callable")
-        # Unwrap a TaskWrapper so double-decoration stores the raw function.
-        raw_func: Callable[..., Any] = func._func if isinstance(func, TaskWrapper) else func
-        dep_graph = inspect_task_dependencies(raw_func)
-        if (name, version) in _task_function_map:
-            if _task_function_map[(name, version)].function != raw_func:
-                logger.exception(
-                    "Task %s version %d is already registered to another function", name, version
-                )
-                raise ValueError(f"Task {name} version {version} is already registered to another function")
-            else:
-                # Allow re-registration of the same function for the same name and version
-                logger.warning("Re-registering task %s version %d to the same function", name, version)
-        task_conf = TaskConfig(
-            name=name,
-            version=version,
-            function=raw_func,
-            dependency_graph=dep_graph,
+        return register_task_function(
+            func,
+            name,
+            version,
             max_concurrent=max_concurrent,
             timeout=timeout,
             max_retries=max_retries,
             retry_delay=retry_delay,
-            max_retry_delay=max_retry_delay or 3600,
+            max_retry_delay=max_retry_delay,
             expected_exceptions=expected_exceptions,
             max_heartbeat_interval=max_heartbeat_interval,
             backoff_strategy=backoff_strategy,
             dead_letter_policy=dead_letter_policy,
             on_shutdown=on_shutdown,
         )
-        _task_function_map[(name, version)] = task_conf
-        return TaskWrapper(raw_func, name, version)
 
     return decorator
 
@@ -119,5 +162,6 @@ def get_tasks() -> Iterator[tuple[str, int]]:
 
 
 def clear_registry() -> None:
-    """Clear all registered tasks (for testing purposes)."""
+    """Clear all registered tasks and installed apps (for testing purposes)."""
     _task_function_map.clear()
+    _installed_apps.clear()

@@ -49,6 +49,7 @@ dependencies = [
     "msgpack-types",
     "types-croniter",
     "croniter>=6.2.2",
+    "packaging",
 ]
 
 [project.optional-dependencies]

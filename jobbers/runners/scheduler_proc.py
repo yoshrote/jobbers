@@ -21,10 +21,12 @@ from opentelemetry import metrics
 
 from jobbers import db
 from jobbers.adapters.static import StaticRoutingBackend
+from jobbers.apps.loader import add_app_arguments, load_apps
 from jobbers.utils.asyncio_config import asyncio_debug_enabled, install_uvloop
 from jobbers.utils.otel import enable_otel, shutdown_otel
 
 if TYPE_CHECKING:
+    from jobbers.apps.loader import AppRuntime
     from jobbers.state_manager import StateManager
 
 logger = logging.getLogger(__name__)
@@ -36,8 +38,15 @@ dispatch_latency = meter.create_histogram(
 )
 
 
-async def main(poll_interval: float, config_interval: dt.timedelta, role: str, batch_size: int) -> None:
-    state_manager: StateManager = await db.init_state_manager()
+async def main(
+    poll_interval: float,
+    config_interval: dt.timedelta,
+    role: str,
+    batch_size: int,
+    state_manager: StateManager | None = None,
+) -> None:
+    if state_manager is None:
+        state_manager = await db.init_state_manager()
     logger.info("Scheduler starting; poll_interval=%.1fs batch_size=%d", poll_interval, batch_size)
     queues: list[str] = []
     queues_fetched_at: dt.datetime = dt.datetime.min.replace(tzinfo=dt.UTC)
@@ -90,8 +99,26 @@ async def main(poll_interval: float, config_interval: dt.timedelta, role: str, b
             await asyncio.sleep(poll_interval)
 
 
+async def main_with_apps(
+    runtime: AppRuntime, poll_interval: float, config_interval: dt.timedelta, role: str, batch_size: int
+) -> None:
+    """
+    Run :func:`main` between the apps' startup and shutdown hooks.
+
+    The state manager is initialized first, so startup hooks can use it (as in the
+    Manager and Cleaner).
+    """
+    state_manager = await db.init_state_manager()
+    await runtime.startup()
+    try:
+        await main(poll_interval, config_interval, role, batch_size, state_manager)
+    finally:
+        await runtime.shutdown()
+
+
 def run() -> None:
     parser = argparse.ArgumentParser(description="Jobbers Scheduler")
+    add_app_arguments(parser)
     parser.add_argument(
         "--static-config",
         metavar="FILE",
@@ -100,12 +127,14 @@ def run() -> None:
     )
     args = parser.parse_args()
 
-    if args.static_config:
-        db.register_routing_backend(StaticRoutingBackend.from_file(args.static_config))
-
     handlers: list[logging.Handler] = [logging.StreamHandler(stream=sys.stdout)]
     enable_otel(handlers, service_name="jobbers-scheduler")
     logging.basicConfig(level=logging.INFO, handlers=handlers)
+
+    runtime = load_apps("scheduler", args.apps, args.task_module)
+
+    if args.static_config:
+        db.register_routing_backend(StaticRoutingBackend.from_file(args.static_config))
 
     poll_interval = float(os.environ.get("SCHEDULER_POLL_INTERVAL", "5.0"))
     batch_size = int(os.environ.get("SCHEDULER_BATCH_SIZE", "1"))
@@ -116,6 +145,9 @@ def run() -> None:
         logger.info("uvloop installed as the event loop policy")
 
     try:
-        asyncio.run(main(poll_interval, config_interval, role, batch_size), debug=asyncio_debug_enabled())
+        asyncio.run(
+            main_with_apps(runtime, poll_interval, config_interval, role, batch_size),
+            debug=asyncio_debug_enabled(),
+        )
     finally:
         shutdown_otel()

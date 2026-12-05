@@ -30,6 +30,16 @@ from jobbers.state_manager import StateManager
 from tests._redis_helpers import real_redis_connection
 
 
+@pytest.fixture(autouse=True)
+def _reset_app_runtime():
+    """Runners install a process-wide app runtime; don't let it leak between tests."""
+    from jobbers.apps.loader import set_current_runtime
+
+    set_current_runtime(None)
+    yield
+    set_current_runtime(None)
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def redis():
     """Fixture to reset the tasks in the real Redis before each test."""

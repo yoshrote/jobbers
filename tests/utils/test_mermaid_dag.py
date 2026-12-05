@@ -137,6 +137,66 @@ def test_parse_label_invalid() -> None:
         _parse_label("123invalid")
 
 
+# ── Dotted (application-namespaced) task names ───────────────────────────────
+
+
+def test_parse_label_dotted_name_version_queue_params() -> None:
+    name, version, queue, params = _parse_label("email.send@1:email(to=a)")
+    assert name == "email.send"
+    assert version == 1
+    assert queue == "email"
+    assert params == {"to": "a"}
+
+
+def test_parse_label_multi_dot_name() -> None:
+    name, version, queue, params = _parse_label("acme.reports.build")
+    assert (name, version, queue, params) == ("acme.reports.build", 0, "default", {})
+
+
+def test_parse_label_dotted_name_strips_status_suffix() -> None:
+    name, version, queue, _ = _parse_label("csv.export@2:heavy{completed}")
+    assert (name, version, queue) == ("csv.export", 2, "heavy")
+
+
+@pytest.mark.parametrize("label", ["bad..name", ".lead", "trail.", "email.1send", "a.b.", "email.send.@1"])
+def test_parse_label_rejects_malformed_dotted_names(label: str) -> None:
+    with pytest.raises(MermaidParseError, match="Invalid node label"):
+        _parse_label(label)
+
+
+def test_round_trip_dotted_names_with_status() -> None:
+    """Parse → render (with status annotations) → parse is stable for dotted names."""
+    original = """
+    flowchart TD
+        A["csv.export@1:heavy(table=example_widgets, path=widgets.csv)"]
+        B["email.send@1:email(to=ops@example.com)"]
+        A --> B
+    """
+    roots = parse_mermaid_dag(original)
+    spec = roots[0].to_spec()  # type: ignore[attr-defined]
+    child = spec.dag_callbacks[0].task  # type: ignore[union-attr]
+    statuses = {str(spec.id): TaskStatus.COMPLETED, str(child.id): TaskStatus.STARTED}
+    diagram = dag_spec_to_mermaid(spec, task_statuses=statuses)
+    assert "csv.export@1:heavy(" in diagram
+    assert "{completed}" in diagram
+
+    roots2 = parse_mermaid_dag(diagram)
+    assert len(roots2) == 1
+    root2 = roots2[0]
+    assert root2._name == "csv.export"  # type: ignore[attr-defined]
+    assert root2._version == 1  # type: ignore[attr-defined]
+    assert root2._queue == "heavy"  # type: ignore[attr-defined]
+    assert root2._parameters == {"table": "example_widgets", "path": "widgets.csv"}  # type: ignore[attr-defined]
+    succ = root2._successors[0][0]  # type: ignore[attr-defined]
+    assert (succ._name, succ._version, succ._queue) == ("email.send", 1, "email")
+    assert succ._parameters == {"to": "ops@example.com"}
+
+    # A second render of the re-parsed DAG is identical modulo node ids.
+    spec2 = root2.to_spec()  # type: ignore[attr-defined]
+    diagram2 = dag_spec_to_mermaid(spec2)
+    assert parse_mermaid_dag(diagram2)[0]._name == "csv.export"  # type: ignore[attr-defined]
+
+
 # ── _serialize_params ─────────────────────────────────────────────────────────
 
 
