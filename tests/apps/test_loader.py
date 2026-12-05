@@ -277,17 +277,29 @@ def test_worker_runs_without_task_module() -> None:
     assert get_task_config("base.ping", 1) is not None
 
 
+def _fake_init_state_manager(sm):
+    async def init():
+        _sample_apps.events.append("init_state_manager")
+        return sm
+
+    return init
+
+
 @pytest.mark.asyncio
 async def test_worker_main_with_apps_wraps_main_in_hooks() -> None:
+    """The state manager is up before startup hooks run, and is handed to main()."""
     from jobbers.runners import worker_proc
 
+    sm = object()
     rt = load_apps("worker", [f"{M}:base"], config=JobbersConfig(), environ={})
     with (
-        patch("jobbers.runners.worker_proc.main", side_effect=RuntimeError("boom")),
+        patch("jobbers.runners.worker_proc.db.init_state_manager", side_effect=_fake_init_state_manager(sm)),
+        patch("jobbers.runners.worker_proc.main", side_effect=RuntimeError("boom")) as mock_main,
         pytest.raises(RuntimeError, match="boom"),
     ):
         await worker_proc.main_with_apps(rt)
-    assert _sample_apps.events == ["base:start", "base:stop"]
+    mock_main.assert_awaited_once_with(sm)
+    assert _sample_apps.events == ["init_state_manager", "base:start", "base:stop"]
 
 
 @pytest.mark.asyncio
@@ -296,8 +308,14 @@ async def test_scheduler_main_with_apps_wraps_main_in_hooks() -> None:
 
     from jobbers.runners import scheduler_proc
 
+    sm = object()
     rt = load_apps("scheduler", [f"{M}:base"], config=JobbersConfig(), environ={})
-    with patch("jobbers.runners.scheduler_proc.main") as mock_main:
+    with (
+        patch(
+            "jobbers.runners.scheduler_proc.db.init_state_manager", side_effect=_fake_init_state_manager(sm)
+        ),
+        patch("jobbers.runners.scheduler_proc.main") as mock_main,
+    ):
         await scheduler_proc.main_with_apps(rt, 1.0, dt.timedelta(minutes=1), "default", 1)
-    mock_main.assert_awaited_once()
-    assert _sample_apps.events == ["base:start", "base:stop"]
+    mock_main.assert_awaited_once_with(1.0, dt.timedelta(minutes=1), "default", 1, sm)
+    assert _sample_apps.events == ["init_state_manager", "base:start", "base:stop"]

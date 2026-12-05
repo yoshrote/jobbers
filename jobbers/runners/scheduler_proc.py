@@ -38,8 +38,15 @@ dispatch_latency = meter.create_histogram(
 )
 
 
-async def main(poll_interval: float, config_interval: dt.timedelta, role: str, batch_size: int) -> None:
-    state_manager: StateManager = await db.init_state_manager()
+async def main(
+    poll_interval: float,
+    config_interval: dt.timedelta,
+    role: str,
+    batch_size: int,
+    state_manager: StateManager | None = None,
+) -> None:
+    if state_manager is None:
+        state_manager = await db.init_state_manager()
     logger.info("Scheduler starting; poll_interval=%.1fs batch_size=%d", poll_interval, batch_size)
     queues: list[str] = []
     queues_fetched_at: dt.datetime = dt.datetime.min.replace(tzinfo=dt.UTC)
@@ -95,10 +102,16 @@ async def main(poll_interval: float, config_interval: dt.timedelta, role: str, b
 async def main_with_apps(
     runtime: AppRuntime, poll_interval: float, config_interval: dt.timedelta, role: str, batch_size: int
 ) -> None:
-    """Run :func:`main` between the apps' startup and shutdown hooks."""
+    """
+    Run :func:`main` between the apps' startup and shutdown hooks.
+
+    The state manager is initialized first, so startup hooks can use it (as in the
+    Manager and Cleaner).
+    """
+    state_manager = await db.init_state_manager()
     await runtime.startup()
     try:
-        await main(poll_interval, config_interval, role, batch_size)
+        await main(poll_interval, config_interval, role, batch_size, state_manager)
     finally:
         await runtime.shutdown()
 
