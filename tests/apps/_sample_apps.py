@@ -48,6 +48,11 @@ async def _broken() -> None:
     raise RuntimeError("cannot connect")
 
 
+@broken_start.on_shutdown
+async def _broken_stop() -> None:  # pragma: no cover  (must not run: its startup failed)
+    events.append("broken_start:stop")
+
+
 needs_new_base = JobbersApp(name="needs_new_base", version="1.0", requires_apps={"base": ">=2"})
 future = JobbersApp(name="future", version="1.0", requires_jobbers=">=99")
 cyc_a = JobbersApp(name="cyc_a", version="1.0", requires_apps={"cyc_b": ""})
