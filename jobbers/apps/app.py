@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -25,6 +26,13 @@ logger = logging.getLogger(__name__)
 
 APP_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _TASK_NAME_RE = re.compile(rf"^{TASK_NAME_PATTERN}$")
+
+#: Keyword options @app.task accepts: register_task_function's, minus what the app supplies.
+_TASK_OPTION_NAMES = frozenset(
+    p.name
+    for p in inspect.signature(registry.register_task_function).parameters.values()
+    if p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD and p.name not in {"func", "name", "version"}
+)
 
 #: Process names a lifecycle hook can be filtered to.
 PROCESS_NAMES = frozenset({"manager", "worker", "scheduler", "cleaner", "migrate"})
@@ -167,6 +175,14 @@ class JobbersApp:
         """
         if not isinstance(name, str) or not _TASK_NAME_RE.match(name):
             raise AppDefinitionError(f"App {self.name!r}: invalid task name {name!r}")
+        # Check option names now, so a typo fails at import rather than half-way through
+        # install() after earlier tasks were already registered.
+        unknown = set(options) - _TASK_OPTION_NAMES
+        if unknown:
+            raise AppDefinitionError(
+                f"App {self.name!r}: task {name!r} got unknown option(s) {sorted(unknown)}; "
+                f"valid options: {sorted(_TASK_OPTION_NAMES)}"
+            )
 
         def decorator(func: Callable[..., Any]) -> TaskWrapper:
             if not callable(func):

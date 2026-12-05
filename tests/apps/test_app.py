@@ -198,3 +198,42 @@ def test_hook_unknown_process_rejected() -> None:
     app = JobbersApp(name="email", version="1.0")
     with pytest.raises(AppDefinitionError, match="unknown process"):
         app.on_startup(processes={"wroker"})
+
+
+def test_unknown_task_option_rejected_at_declaration() -> None:
+    app = JobbersApp(name="email", version="1.0")
+    with pytest.raises(AppDefinitionError, match=r"unknown option\(s\) \['max_retires'\]"):
+        app.task(name="b", version=1, max_retires=3)
+    with pytest.raises(AppDefinitionError, match="unknown option"):
+        app.task(name="b", version=1, warn_on_reregister=False)  # internal, not a task option
+
+
+def test_all_register_task_options_accepted() -> None:
+    import datetime as dt
+
+    from jobbers.models.task_config import BackoffStrategy
+    from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
+
+    app = JobbersApp(name="email", version="1.0")
+
+    @app.task(
+        name="send",
+        version=1,
+        max_concurrent=2,
+        timeout=10,
+        max_retries=1,
+        retry_delay=5,
+        max_retry_delay=60,
+        expected_exceptions=(TimeoutError,),
+        max_heartbeat_interval=dt.timedelta(minutes=1),
+        backoff_strategy=BackoffStrategy.CONSTANT,
+        dead_letter_policy=DeadLetterPolicy.SAVE,
+        on_shutdown=TaskShutdownPolicy.CONTINUE,
+    )
+    async def send() -> None:  # pragma: no cover
+        pass
+
+    app.install()
+    conf = get_task_config("email.send", 1)
+    assert conf.timeout == 10
+    assert conf.on_shutdown == TaskShutdownPolicy.CONTINUE
