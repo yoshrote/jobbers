@@ -103,6 +103,7 @@ class JobbersApp:
         requires_apps: dict[str, str] | None = None,
         settings: type[BaseModel] | None = None,
         migrations: Sequence[Any] = (),
+        migration_engine: str | None = None,
         description: str = "",
     ) -> None:
         if not isinstance(name, str) or not APP_NAME_RE.match(name):
@@ -127,12 +128,29 @@ class JobbersApp:
         self.settings_model = settings
         self._resolved_settings: ResolvedSettings | None = None
         self.settings_dependency: Callable[[], Any] = self._make_settings_dependency()
-        self.migrations: list[Any] = list(migrations)
+        from jobbers.apps.migrations import MigrationError, validate_migrations
+
+        try:
+            self.migrations: list[Any] = validate_migrations(name, migrations)
+        except MigrationError as exc:
+            raise AppDefinitionError(str(exc)) from exc
+        if migration_engine is not None and (
+            settings is None or migration_engine not in settings.model_fields
+        ):
+            raise AppDefinitionError(
+                f"App {name!r}: migration_engine={migration_engine!r} must name a field of its settings model"
+            )
+        self.migration_engine = migration_engine
         self._tasks: dict[tuple[str, int], AppTask] = {}
         self._hooks = _Hooks()
 
     def __repr__(self) -> str:
         return f"JobbersApp(name={self.name!r}, version={self.version!r})"
+
+    @property
+    def schema_version(self) -> int:
+        """The schema version this code expects: the highest migration id (0 if none)."""
+        return max((m.id for m in self.migrations), default=0)
 
     # ── Tasks ────────────────────────────────────────────────────────────────
 
