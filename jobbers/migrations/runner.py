@@ -152,7 +152,10 @@ async def run_cli(args: argparse.Namespace | None = None, out: TextIO | None = N
     if not apps:
         return 0
 
-    await runtime.startup()
+    # A dry run only reads ledgers, so it must not run hooks: they may write data or
+    # call external services.
+    if not args.dry_run:
+        await runtime.startup()
     try:
         async with environment_migrator() as migrator:
             for app in apps:
@@ -164,7 +167,8 @@ async def run_cli(args: argparse.Namespace | None = None, out: TextIO | None = N
                 else:
                     print(f"{app.name}: up to date (schema version {app.schema_version})", file=out)
     finally:
-        await runtime.shutdown()
+        if not args.dry_run:
+            await runtime.shutdown()
     return 0
 
 

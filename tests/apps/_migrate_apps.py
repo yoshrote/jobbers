@@ -38,3 +38,16 @@ inventory = JobbersApp(
     requires_apps={"catalog": ">=1"},
     migrations=[SQLMigration(1, "seed widgets", up=_seed)],
 )
+
+
+hook_events: list[str] = []
+
+
+@catalog.on_startup(processes={"migrate"})
+async def _catalog_start() -> None:
+    hook_events.append("start")
+
+
+@catalog.on_shutdown(processes={"migrate"})
+async def _catalog_stop() -> None:
+    hook_events.append("stop")

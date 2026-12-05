@@ -130,6 +130,7 @@ def app_db(tmp_path, monkeypatch):
         monkeypatch.setattr(f"jobbers.db.{name}", "redis")
     clear_registry()
     _migrate_apps.order.clear()
+    _migrate_apps.hook_events.clear()
     yield url
     clear_registry()
 
@@ -202,6 +203,13 @@ async def test_dry_run_changes_nothing(app_db):
     ]
     assert await _tables(app_db) == set()
     assert _migrate_apps.order == []
+    assert _migrate_apps.hook_events == []  # no lifecycle hooks on a dry run
+
+
+@pytest.mark.asyncio
+async def test_apply_runs_migrate_hooks(app_db):
+    await _cli(*_app_args())
+    assert _migrate_apps.hook_events == ["start", "stop"]
 
 
 @pytest.mark.asyncio
