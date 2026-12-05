@@ -396,3 +396,42 @@ async def test_mixed_targets_status(engine, fake_redis) -> None:
         st = await migrator.status(app)
     assert st.status == AppMigrationStatusKind.UP_TO_DATE
     assert st.applied_ids == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_redis_lock_renewed_for_migrations_longer_than_ttl(fake_redis) -> None:
+    """A migration outliving lock_ttl keeps the lock, so a racing migrator can't run it again."""
+    counter = Counter()
+
+    async def slow(client) -> None:
+        counter.calls += 1
+        await asyncio.sleep(0.5)  # > 2x lock_ttl
+
+    app = JobbersApp(name="shop", version="1", migrations=[RedisMigration(1, "slow", up=slow)])
+    m1, m2 = AppMigrator(redis=fake_redis), AppMigrator(redis=fake_redis)
+    m1._ledgers["redis"] = RedisLedger(fake_redis, lock_ttl=0.2, poll=0.01)
+    m2._ledgers["redis"] = RedisLedger(fake_redis, lock_ttl=0.2, poll=0.01)
+
+    async def second() -> list:
+        await asyncio.sleep(0.3)  # start after the original TTL would have expired
+        return await m2.apply(app)
+
+    first_result, second_result = await asyncio.gather(m1.apply(app), second())
+    assert [m.id for m in first_result] == [1]
+    assert second_result == []
+    assert counter.calls == 1
+    assert not await fake_redis.exists("jobbers:app_migrations_lock:shop")
+
+
+@pytest.mark.asyncio
+async def test_redis_lost_lock_refuses_to_record(fake_redis) -> None:
+    async def steal_lock(client) -> None:
+        await client.set("jobbers:app_migrations_lock:shop", "someone-else")
+
+    app = JobbersApp(name="shop", version="1", migrations=[RedisMigration(1, "x", up=steal_lock)])
+    async with AppMigrator(redis=fake_redis) as migrator:
+        with pytest.raises(MigrationLockError, match="Lost migration lock"):
+            await migrator.apply(app)
+        assert (await migrator.status(app)).pending_ids == [1]
+    # The other holder's lock is left alone.
+    assert await fake_redis.get("jobbers:app_migrations_lock:shop") == b"someone-else"
