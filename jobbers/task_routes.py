@@ -32,9 +32,11 @@ from jobbers.validation import ValidationError, validate_task
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await db.init_state_manager()
     runtime = get_current_runtime()
-    if runtime is not None:
-        await runtime.startup()
     try:
+        # Inside the try so DB connections are closed even if app startup fails
+        # (e.g. the strict schema check refuses to start).
+        if runtime is not None:
+            await runtime.startup()
         yield
     finally:
         if runtime is not None:
