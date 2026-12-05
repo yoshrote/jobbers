@@ -547,10 +547,29 @@ return 0
 """
 
 
+_RENEW_LOCK_LUA = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('pexpire', KEYS[1], ARGV[2])
+end
+return 0
+"""
+
+# Write the ledger entry only while we still own the lock, atomically.
+_RECORD_IF_LOCKED_LUA = """
+if redis.call('get', KEYS[1]) ~= ARGV[1] then
+    return 0
+end
+redis.call('hset', KEYS[2], ARGV[2], ARGV[3])
+return 1
+"""
+
+
 class _RedisLedgerSession:
-    def __init__(self, client: redis.Redis, app: str) -> None:
+    def __init__(self, client: redis.Redis, app: str, lock_key: str, token: str) -> None:
         self._client = client
         self._app = app
+        self._lock_key = lock_key
+        self._token = token
 
     async def applied(self) -> dict[int, AppliedMigration]:
         return await _read_redis_ledger(self._client, self._app)
@@ -562,7 +581,21 @@ class _RedisLedgerSession:
             "applied_at": _now().isoformat(),
             "app_version": app_version,
         }
-        await self._client.hset(REDIS_LEDGER_KEY.format(app=self._app), str(migration.id), json.dumps(entry))
+        written = await self._client.eval(
+            _RECORD_IF_LOCKED_LUA,
+            2,
+            self._lock_key,
+            REDIS_LEDGER_KEY.format(app=self._app),
+            self._token,
+            str(migration.id),
+            json.dumps(entry),
+        )
+        if not written:
+            raise MigrationLockError(
+                f"Lost migration lock {self._lock_key!r} while applying app {self._app!r} migration "
+                f"{migration.id}; another process may have applied it concurrently. Check the ledger "
+                "and the migration's effects before re-running."
+            )
 
 
 async def _read_redis_ledger(client: redis.Redis, app: str) -> dict[int, AppliedMigration]:
@@ -582,7 +615,13 @@ async def _read_redis_ledger(client: redis.Redis, app: str) -> dict[int, Applied
 
 
 class RedisLedger:
-    """Ledger hash in Redis; sessions hold a ``SET NX PX`` lock per app."""
+    """
+    Ledger hash in Redis; sessions hold a ``SET NX PX`` lock per app.
+
+    The lock is renewed in the background while a session is open, so a migration that
+    runs longer than ``lock_ttl`` keeps it; the TTL only matters if this process dies. The
+    ledger entry is written only if the lock is still ours.
+    """
 
     def __init__(
         self, client: redis.Redis, *, lock_ttl: float = 300.0, lock_timeout: float = 600.0, poll: float = 0.05
@@ -614,10 +653,36 @@ class RedisLedger:
                         "(another jobbers_migrate may be running)"
                     )
                 await asyncio.sleep(self.poll)
+            # Keep the lock alive for as long as the migration runs, however long that is.
+            # Stopped with an event rather than cancel(): a cancel landing inside a redis-py
+            # call can surface as an ordinary exception and be retried instead of stopping.
+            stop = asyncio.Event()
+            renewer = asyncio.create_task(self._renew(key, token, stop))
             try:
-                yield _RedisLedgerSession(self.client, app), self.client
+                yield _RedisLedgerSession(self.client, app, key, token), self.client
             finally:
+                stop.set()
+                await renewer
                 await self.client.eval(_RELEASE_LOCK_LUA, 1, key, token)
+
+    async def _renew(self, key: str, token: str, stop: asyncio.Event) -> None:
+        """Extend the lock's TTL every third of a TTL until *stop* is set or the lock is lost."""
+        ttl_ms = int(self.lock_ttl * 1000)
+        while True:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self.lock_ttl / 3)
+                return
+            except TimeoutError:
+                pass
+            try:
+                still_held = await self.client.eval(_RENEW_LOCK_LUA, 1, key, token, ttl_ms)
+            except Exception:
+                logger.exception("Failed to renew migration lock %r; retrying", key)
+                continue
+            if not still_held:
+                # record() refuses to write the ledger without the lock, so just stop.
+                logger.error("Migration lock %r was lost (expired or taken)", key)
+                return
 
 
 # ── Status ────────────────────────────────────────────────────────────────────
