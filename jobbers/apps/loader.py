@@ -32,9 +32,12 @@ from packaging.version import Version
 
 import jobbers
 from jobbers.apps.app import APP_NAME_RE, PROCESS_NAMES, AppError, JobbersApp
+from jobbers.apps.schema_check import SchemaCheckMode, check_app_schemas, resolve_schema_check_mode
 
 if TYPE_CHECKING:
     import argparse
+
+    from jobbers.apps.migrations import AppMigrationStatus, AppMigrator
 
 logger = logging.getLogger(__name__)
 
@@ -270,10 +273,17 @@ class LoadedApp:
 class AppRuntime:
     """The set of apps loaded into this process, in dependency order."""
 
-    def __init__(self, process: str, loaded: Sequence[LoadedApp], config: JobbersConfig) -> None:
+    def __init__(
+        self,
+        process: str,
+        loaded: Sequence[LoadedApp],
+        config: JobbersConfig,
+        schema_check: SchemaCheckMode = SchemaCheckMode.STRICT,
+    ) -> None:
         self.process = process
         self.loaded = list(loaded)
         self.config = config
+        self.schema_check = schema_check
         self._started: list[JobbersApp] = []
 
     @property
@@ -286,8 +296,28 @@ class AppRuntime:
                 return la
         return None
 
-    async def startup(self) -> None:
-        """Run startup hooks in dependency order; on failure, shut down what started."""
+    async def check_schema(self, migrator: AppMigrator | None = None) -> list[AppMigrationStatus]:
+        """
+        Run the startup schema check (skipped for ``jobbers_migrate`` and in ``off`` mode).
+
+        Uses *migrator* if given, else one built from the environment for the duration of
+        the check. Raises :class:`~jobbers.apps.schema_check.SchemaCheckError` in ``strict``
+        mode when an app's migrations are pending or its ledger is unreadable.
+        """
+        if self.process == "migrate" or self.schema_check == SchemaCheckMode.OFF:
+            return []
+        if not any(app.migrations for app in self.apps):
+            return []
+        if migrator is not None:
+            return await check_app_schemas(self.apps, migrator, self.schema_check)
+        from jobbers.apps.environment import environment_migrator
+
+        async with environment_migrator(with_routing_backend=False) as env_migrator:
+            return await check_app_schemas(self.apps, env_migrator, self.schema_check)
+
+    async def startup(self, *, migrator: AppMigrator | None = None) -> None:
+        """Check app schemas, then run startup hooks in dependency order; on failure, shut down what started."""
+        await self.check_schema(migrator)
         for app in self.apps:
             self._started.append(app)
             for hook in app.startup_hooks(self.process):
@@ -371,7 +401,8 @@ def load_apps(
     if task_module:
         load_task_module(task_module)
 
-    runtime = AppRuntime(process, resolved, config)
+    mode = resolve_schema_check_mode(config.raw.get("schema_check"), env)
+    runtime = AppRuntime(process, resolved, config, schema_check=mode)
     set_current_runtime(runtime)
     return runtime
 
