@@ -158,7 +158,7 @@ duplicate them. **Today `submit_task` does not dedupe an existing id; it sets th
 - **Router choice**: routers are pure, so re-running on the same stored results picks the same
   candidate. Its submission is then covered by the pre-assigned-id rule.
 
-### Optional: retry inline before giving up (not done; open question 4)
+### Retry inline before giving up (done)
 
 Most continuation failures will be transient store errors. Once redoing is safe, `post_process`
 can retry a small fixed number of times with a short backoff before setting the status. Cheap, and
@@ -318,8 +318,9 @@ ages out normally.
 1. ~~**Phase 5 (expired joins)**~~: resolved by defaulting `fan_in_ttl` to off (see phase 5).
 2. ~~**`TaskResult.outcome` (phase 2)**~~: decided, not added.
 3. ~~**The new status's name**~~: decided, `CONTINUATION_FAILED`.
-4. **Phase 1b's inline retry**: do it, or drop it. Redoing is now safe, so it is only a question
-   of whether a blip should cost an operator resume.
+4. ~~**Phase 1b's inline retry**~~: done. `TaskProcessor._post_process_retrying`: 3 attempts in
+   all, 0.2s and 1s apart, every retry a redo (`redo=True`). Counted in `continuation_retries`.
+   Tests: the inline-retry section of `tests/test_continuation_redo.py`.
 5. ~~**Single-task cancel of a queued DAG task**~~: done. `request_task_cancellation` now goes
    through `_cancel_unstarted`, which records the task against its run.
 6. ~~**`request_task_cancellation`'s saga branch**~~: resolved by the cancel/pickup
@@ -330,6 +331,6 @@ ages out normally.
    The same race existed on every atomic backend: a pop between cancel's read and its write
    left the task running, reported cancelled, with no signal sent. Tests:
    `tests/test_cancel_claim_race.py` (Redis and SQL).
-7. **A stall-discarded result still runs `post_process`.** When the Cleaner has already marked a
-   task `STALLED` and its function then finishes, `handle_success` discards the result but the
-   follow-on work runs and submits successors. Recommendation: skip it.
+7. ~~**A stall-discarded result still runs `post_process`.**~~: fixed. When `handle_success`'s
+   compare-and-set from `STARTED` fails, `process()` returns without post-processing or closing
+   the task out of its run. Test: `tests/test_stalled_result_discarded.py`.

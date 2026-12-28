@@ -431,6 +431,11 @@ class DAGNode:
         """Pre-assigned task ULID for this node."""
         return self._id
 
+    @property
+    def queue(self) -> str:
+        """The queue this node's task runs on."""
+        return self._queue
+
     # ------------------------------------------------------------------
     # Graph construction helpers
     # ------------------------------------------------------------------

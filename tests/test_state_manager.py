@@ -26,6 +26,7 @@ from jobbers.models.task_config import DeadLetterPolicy, TaskConfig
 from jobbers.models.task_status import TaskStatus
 from jobbers.state_manager import (
     CancelReason,
+    RateLimitedMultiRootDAGError,
     StaleTaskCancelledError,
     StateManager,
     TaskException,
@@ -3372,3 +3373,52 @@ async def test_paused_queue_does_not_block_other_queues(state_manager_real_ta):
     popped = await sm.get_next_task({"default", "other"}, pop_timeout=1)
     assert popped is not None
     assert popped.queue == "other"
+
+
+# ── multi-root DAGs on rate-limited queues ────────────────────────────────────
+
+
+@pytest.fixture(params=["redis", "sql"])
+def real_sm(request):
+    return request.getfixturevalue(
+        "state_manager_real_ta" if request.param == "redis" else "state_manager_sql"
+    )
+
+
+async def _limit(sm, queue: str) -> None:
+    await sm.routing.save_queue_config(
+        QueueConfig(name=queue, rate_numerator=5, rate_denominator=1, rate_period=RatePeriod.MINUTE)
+    )
+
+
+@pytest.mark.asyncio
+async def test_submit_dag_rejects_several_roots_when_one_root_queue_is_rate_limited(real_sm):
+    """The limit could admit some roots and reject the rest, so the DAG is refused, with nothing written."""
+    await _limit(real_sm, "limited")
+    free = DAGNode("t", queue="default")
+    limited = DAGNode("t", queue="limited")
+
+    with pytest.raises(RateLimitedMultiRootDAGError, match="limited"):
+        await real_sm.submit_dag(free, limited, name="t")
+
+    for node in (free, limited):
+        assert await real_sm.task_state.get_task(node.id) is None
+    assert await real_sm.task_submit.get_next_task({"default", "limited"}, pop_timeout=1) is None
+
+
+@pytest.mark.asyncio
+async def test_submit_dag_accepts_a_single_root_on_a_rate_limited_queue(real_sm):
+    await _limit(real_sm, "limited")
+    root = DAGNode("t", queue="limited")
+    root.then(DAGNode("t", queue="default"), DAGNode("t", queue="default"))
+
+    _, (task,) = await real_sm.submit_dag(root, name="t")
+
+    assert task.status == TaskStatus.SUBMITTED
+
+
+@pytest.mark.asyncio
+async def test_submit_dag_accepts_several_roots_when_no_root_queue_is_rate_limited(real_sm):
+    _, submitted = await real_sm.submit_dag(DAGNode("t"), DAGNode("t"), name="t")
+
+    assert [t.status for t in submitted] == [TaskStatus.SUBMITTED, TaskStatus.SUBMITTED]

@@ -59,6 +59,25 @@ Interpreted as: **10 tasks every 1 minute**. The rate period in seconds is `rate
 
 Rate limiting is enforced at **submission time** and is supported by `redis`, `redis_json`, and `sql` (`TASK_BACKEND`); the mechanism differs per backend but the windowing semantics are identical.
 
+#### Rate limits and DAGs
+
+In a DAG run, only the **root tasks** go through a rate limiter. Everything the run submits after that (successors, joins, router choices, fan-out arms, collectors) bypasses it, so a rate limit on a queue used further into a DAG does not apply there.
+
+A DAG's roots are submitted one at a time. Over a rate limit, that could admit some roots and reject the rest: the admitted ones would run, and a join waiting on a rejected one would never fire. So **a DAG with several roots is rejected if any root's queue is rate-limited**: `submit_dag` raises `RateLimitedMultiRootDAGError` (HTTP 400 from `POST /submit-dag`) before writing anything. A single root over its queue's limit is rejected whole, as `TaskRateLimitedError` (HTTP 429), with nothing submitted; the caller retries. Cron DAGs always have exactly one root.
+
+**If you rate-limit a queue a DAG starts on, give the DAG a single root.** When the work naturally starts in several places, add one starting task on the rate-limited queue and make the former roots its successors. The whole run is then admitted, or not, by that one task:
+
+```mermaid
+flowchart TD
+    start((start)) -->|partner_api| S["start_sync"]
+    S --> A["load_orders"]
+    S --> B["load_customers"]
+    A --> J["merge"]
+    B --> J
+```
+
+`start_sync` can be a task that does nothing but return. Its successors run on their own queues, unlimited, as the rest of a run always does.
+
 On `redis`/`redis_json`, an atomic Lua script on a Redis sorted set (`rate-limiter:{queue}`):
 
 1. Removes entries older than the rate window.

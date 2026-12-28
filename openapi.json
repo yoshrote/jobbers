@@ -1329,7 +1329,7 @@
     "/submit-dag": {
       "post": {
         "summary": "Submit Dag",
-        "description": "Submit an ad-hoc DAG defined as a mermaid flowchart.\n\nParses the diagram, assigns ULIDs to each node, initialises fan-in Redis\nsets, and enqueues all root tasks.  Returns the IDs of the submitted root\ntasks.",
+        "description": "Submit an ad-hoc DAG defined as a mermaid flowchart.\n\nParses the diagram, assigns ULIDs to each node, initialises fan-in Redis\nsets, and enqueues all root tasks.  Returns the IDs of the submitted root\ntasks.\n\nReturns 400 for a DAG with several roots when any root's queue is rate-limited\n(the limit could admit some roots and reject the rest), and 429 when a single\nroot is rejected by its queue's rate limit; nothing is submitted in either case.",
         "operationId": "submit_dag_submit_dag_post",
         "requestBody": {
           "content": {

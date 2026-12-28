@@ -87,6 +87,16 @@ _UNSTARTED_STATUSES = frozenset({TaskStatus.SCHEDULED, TaskStatus.SUBMITTED, Tas
 _CANCEL_ATTEMPTS = 4
 
 
+def _is_rate_limited(queue_config: QueueConfig | None) -> bool:
+    """Whether a first submit to this queue goes through its rate limiter."""
+    return bool(
+        queue_config
+        and queue_config.rate_numerator
+        and queue_config.rate_denominator
+        and queue_config.rate_period
+    )
+
+
 def _dag_run_uses_fan_in(tasks: list[Task]) -> bool:
     """
     Whether a DAG run has fan-in or scope tracking that should already exist.
@@ -173,6 +183,16 @@ class TaskRateLimitedError(TaskException):
     """Raised by submit_task() when the queue's rate limiter rejects the submission."""
 
     pass
+
+
+class RateLimitedMultiRootDAGError(TaskException):
+    """
+    Raised by submit_dag() for a DAG with several roots when any root's queue is rate-limited.
+
+    The roots are submitted one at a time, so a rate limit could accept some and reject
+    the rest: the accepted roots would run, and a join waiting on a rejected one would
+    never fire. A DAG on a rate-limited queue needs a single root.
+    """
 
 
 class UnsupportedDagRunTrackingError(TaskException):
@@ -762,12 +782,7 @@ class StateManager:
             await self.refresh_config_if_stale()
             queue_config = await self.get_queue_config(task.queue)
 
-            is_rate_limited = bool(
-                queue_config
-                and queue_config.rate_numerator
-                and queue_config.rate_denominator
-                and queue_config.rate_period
-            )
+            is_rate_limited = _is_rate_limited(queue_config)
 
             # Write reschedule + fan-in sets atomically BEFORE submitting the root task.
             # This ensures the cron entry is never permanently lost even if submit_task crashes.
@@ -1676,12 +1691,7 @@ class StateManager:
         # restart to take effect on another Manager replica.
         await self.refresh_config_if_stale()
         queue_config = await self.get_queue_config(task.queue)
-        is_rate_limited = bool(
-            queue_config
-            and queue_config.rate_numerator
-            and queue_config.rate_denominator
-            and queue_config.rate_period
-        )
+        is_rate_limited = _is_rate_limited(queue_config)
         previous_status = task.status
         # Must precede submit: sets submitted_at, which the adapters assert is present.
         task.set_status(TaskStatus.SUBMITTED)
@@ -1737,7 +1747,25 @@ class StateManager:
         optional override so a caller that needs to know the ID in advance (in
         order to build that default) can supply it; every other caller lets this
         method self-generate one exactly as before.
+
+        A DAG with several roots is rejected (``RateLimitedMultiRootDAGError``) before
+        anything is written if any root's queue is rate-limited: the roots are submitted
+        one at a time, so the limit could let some through and reject the rest. A
+        single root rejected by its rate limit raises ``TaskRateLimitedError`` with
+        nothing submitted.
         """
+        if len(roots) > 1:
+            await self.refresh_config_if_stale()
+            limited = sorted(
+                {root.queue for root in roots if _is_rate_limited(await self.get_queue_config(root.queue))}
+            )
+            if limited:
+                raise RateLimitedMultiRootDAGError(
+                    f"This DAG has {len(roots)} roots, and rate-limited queue(s) {', '.join(limited)} "
+                    "would admit them one at a time: some could run while the rest are rejected. "
+                    "Give the DAG a single root task on the rate-limited queue that starts the rest."
+                )
+
         all_fan_ins: dict[str, set[ULID]] = {}
         for root in roots:
             for key, ids in root.fan_in_predecessors().items():

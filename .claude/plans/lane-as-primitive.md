@@ -27,7 +27,7 @@ everything in §4.1 (root routers), §4.2 (edge weights) and §6.
 §6.1 (DAG label validation via `collect_lanes` + `submit_dag`), §6.2 (no-role
 warning), §6.3 (delete guards), §6.5 (queue selection is unordered, still live), §5.1
 (`priority`), §4.1 and §4.2. §6.4 (`paused`) is done, §6.6 is decided (`queue`), and
-§6.8's D-L3 is withdrawn in favour of an all-or-nothing root submit, not yet decided. §3's default destination is half-done:
+§6.8's D-L3 is replaced by a multi-root rejection, done. §3's default destination is half-done:
 there is no identity default any more, but nothing seeds a `default` queue, there is
 no `DEFAULT_LANE` startup check, and `TaskGenerator.DEFAULT_QUEUES = {"default"}`
 still short-circuits the backend.
@@ -423,9 +423,11 @@ measurable, which recovers flat-lanes **S1**/**S2** for free.
   is at the start: `submit_dag` submits the roots one at a time, each against its
   queue's rate limit, so a later root's 429 leaves earlier roots running and any join
   on the rejected root waiting forever, while the API reports that nothing was
-  submitted. The cron path has the same gap. Proposed instead, **not yet decided**:
-  submit the roots all-or-nothing, and warn at submit about rate-limited queues used
-  past the roots, since those limits are silently ignored.
+  submitted. **Decided and done:** a DAG with several roots is rejected at submission
+  (`RateLimitedMultiRootDAGError`, HTTP 400) when any root's queue is rate-limited, and
+  the docs recommend a single starting task on the rate-limited queue instead
+  ([resource-management.md](../../docs/resource-management.md#rate-limits-and-dags)).
+  Cron DAGs already require a single root, so they never had the gap.
 - **D-L4** — all-three-or-none validation on the rate fields, replacing the
   four-way truthy checks with `is_rate_limited()`.
 - A cron spec referencing a since-deleted destination is not re-validated at

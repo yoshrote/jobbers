@@ -13,7 +13,7 @@ from jobbers.models.dag import DAGRunDetail, DAGRunPagination, DagRunStatus, DAG
 from jobbers.models.queue_config import QueueConfig
 from jobbers.models.task import Task
 from jobbers.models.task_config import TaskConfig
-from jobbers.state_manager import TaskException, TaskRateLimitedError
+from jobbers.state_manager import RateLimitedMultiRootDAGError, TaskException, TaskRateLimitedError
 from jobbers.task_routes import app
 
 ULID1 = ULID.from_str("01JQC31AJP7TSA9X8AEP64XG08")
@@ -1607,6 +1607,28 @@ async def test_submit_dag_raises_429_on_rate_limited_error():
 
     assert response.status_code == 429
     assert "queue is full" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_submit_dag_returns_400_for_a_multi_root_dag_on_a_rate_limited_queue():
+    """POST /submit-dag returns 400 when the state manager refuses a multi-root DAG over a rate limit."""
+    diagram = 'flowchart TD\n  A["my_task@1"]\n  B["my_task@1"]'
+
+    async def task_function(**kwargs: object) -> None: ...
+
+    test_task_config = TaskConfig(name="my_task", version=1, function=task_function)
+    mock_sm = MagicMock()
+    mock_sm.submit_dag = AsyncMock(side_effect=RateLimitedMultiRootDAGError("single root"))
+
+    with (
+        patch("jobbers.task_routes.db.get_state_manager", return_value=mock_sm),
+        patch("jobbers.registry.get_task_config", return_value=test_task_config),
+    ):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post("/submit-dag", json={"diagram": diagram})
+
+    assert response.status_code == 400
+    assert "single root" in response.json()["detail"]
 
 
 @pytest.mark.asyncio

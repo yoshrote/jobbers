@@ -100,13 +100,15 @@ Workers apply the `on_shutdown` policy on SIGTERM: `STOP` (→ STALLED), `RESUBM
 
 ### Continuation failures
 
-`CONTINUATION_FAILED` is a task whose function succeeded but whose post-processing (`TaskProcessor.post_process`: fan-outs, routers, successors, joins, the scope close) raised. It is terminal and stuck, so it holds its run and arm like `FAILED`. The task stores `continuation_pending` and, for a fan-out the function returned, `pending_fanout` (a `StoredFanOut`); a resume or DLQ resubmit requeues it and the worker's `_redo_continuation` skips the function and reruns `post_process(redo=True)` on the stored results. Every step is safe to redo:
+`CONTINUATION_FAILED` is a task whose function succeeded but whose post-processing (`TaskProcessor.post_process`: fan-outs, routers, successors, joins, the scope close) raised. It is terminal and stuck, so it holds its run and arm like `FAILED`. The task stores `continuation_pending` and, for a fan-out the function returned, `pending_fanout` (a `StoredFanOut`); a resume or DLQ resubmit requeues it and the worker's `_redo_continuation` skips the function and reruns `post_process(redo=True)` on the stored results. Before giving up, the worker retries inline (`TaskProcessor._post_process_retrying`: `CONTINUATION_ATTEMPTS` attempts, waiting `CONTINUATION_RETRY_DELAYS` between them), every retry a redo, so a brief store error rarely needs a resume. Every step is safe to redo:
 
 - Successors, router choices and collectors are submitted with `only_new` (`StateManager.submit_in_scope`/`submit_tasks_batch`, backed by `AtomicTaskStateProtocol.submit_tasks_if_new`): a task whose stored record is anything but absent or `UNSUBMITTED` is left alone and not re-registered in its scope. Re-registering one that already closed would hold its scope open forever.
 - A fan-out is dispatched in one transaction (`StateManager.dispatch_fanout`, using `stage_init_fanout`), so its collector's record is proof the whole dispatch happened; the redo skips it then.
 - A router with a placeholder under its id is left to the placeholder.
 - A `-1` from `fan_in_complete` or from closing in a scope may be this task's own report from the failed attempt, so the redo asks `get_fan_in_remaining` / `get_scope_fanout` whether the join or collector is due.
 - `resume_dag_run` does not call `reopen_scope_task` for a continuation failure: its registrant mark must survive, because what it registered stays registered.
+
+A task whose result is discarded because the Cleaner already marked it `STALLED` (`handle_success`'s compare-and-set from `STARTED` fails) runs no post-processing and is not closed out of its run: the stored `STALLED` stands, and the stall was already recorded against the run.
 
 ## Router Registration
 
@@ -181,6 +183,7 @@ All metrics use the OTLP exporter (configured in `jobbers/utils/otel.py`) and ar
 | ------ | ---- | ---- | ------ | ----------- |
 | `hit_counter` | UpDownCounter | — | `task_routes.py` | Active in-flight HTTP requests (increments on entry, decrements on exit) |
 | `cancellations_requested` | Counter | `1` | `task_routes.py` | Task cancellation requests (tagged with `queue`, `task`) |
+| `continuation_retries` | Counter | `1` | `task_processor.py` | Inline retries of a completed task's post-processing before it is marked `CONTINUATION_FAILED` (tagged with `queue`, `task`) |
 | `tasks_claim_lost` | Counter | `1` | `task_processor.py` | Popped tasks a worker dropped unrun because they were no longer stored `SUBMITTED`, almost always a cancel that won the race against the pickup (tagged with `queue`, `task`) |
 | `time_in_queue` | Histogram | `ms` | `task_generator.py` | Time a task spent waiting in the queue before being picked up (tagged with `queue`, `role`, `task`) |
 | `tasks_selected` | Counter | `1` | `task_generator.py` | Tasks pulled from a queue by a worker (tagged with `queue`, `role`, `task`) |

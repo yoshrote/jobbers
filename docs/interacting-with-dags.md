@@ -36,7 +36,7 @@ middle.then(end)
 dag_run_id, submitted_roots = await get_state_manager().submit_dag(root)
 ```
 
-`submit_dag` accepts multiple root nodes for multi-root DAGs. It returns the shared `dag_run_id` (a ULID) and the list of root `Task` objects that were enqueued.
+`submit_dag` accepts multiple root nodes for multi-root DAGs. It returns the shared `dag_run_id` (a ULID) and the list of root `Task` objects that were enqueued. A multi-root DAG is rejected (`RateLimitedMultiRootDAGError`) if any root's queue is rate-limited; give such a DAG a single starting task instead (see [Rate limits and DAGs](resource-management.md#rate-limits-and-dags)).
 
 Using `@register_task` wrappers:
 
@@ -62,7 +62,7 @@ Content-Type: application/json
 }
 ```
 
-Returns `dag_run_id` and the IDs of the submitted root tasks. All task names in the diagram must already be registered on the workers that will receive them.
+Returns `dag_run_id` and the IDs of the submitted root tasks. All task names in the diagram must already be registered on the workers that will receive them. Returns `400` for a DAG with several roots when any root's queue is rate-limited, and `429` when a single root is over its queue's rate limit; nothing is submitted in either case.
 
 ### Checking run status
 
@@ -229,6 +229,8 @@ When one or more tasks in a run end up `FAILED`, `STALLED`, `CANCELLED`, `DROPPE
 > **This is why DAG tasks lean less on the DLQ than standalone tasks do.** [DLQ resubmit](interacting-with-tasks.md#4-resubmitting-from-the-dead-letter-queue) puts a single task back on its queue — for a DAG task, that skips reintegration with the run's fan-in tracking and DAG-run counters. Resume operates at the run level and keeps that bookkeeping intact, so for DAG tasks it's the primary recovery path even if `dead_letter_policy=SAVE` also saved a copy to the DLQ.
 
 A **continuation failure** is resumed without re-running the task. `CONTINUATION_FAILED` means the task's function succeeded but its post-processing did not finish: a store error while submitting its successors, reporting to a join, dispatching a fan-out or submitting a collector. The results are kept, and the task carries `continuation_pending` (plus `pending_fanout`, a copy of any fan-out the function returned, which otherwise exists only in the worker's memory). Resuming requeues it like any stuck task; the worker sees the marker, skips the function, and redoes only the post-processing from the stored results. The task's code isn't needed for that, so a task type removed since is still recoverable.
+
+Before it gets that far, the worker retries the post-processing itself: three attempts in all, about 0.2s and then 1s apart, each retry a redo as described below. A brief store error is usually absorbed there, with no resume needed; each retry is counted in the `continuation_retries` metric. Only when every attempt has failed does the task end `CONTINUATION_FAILED`.
 
 The redo skips whatever the failed attempt already did, so nothing runs twice:
 

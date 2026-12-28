@@ -29,7 +29,12 @@ from jobbers.models.queue_config import QUEUE_NAME_PATTERN, QueueConfig
 from jobbers.models.task import Task, TaskPagination
 from jobbers.models.task_status import TaskStatus
 from jobbers.protocols import RoutingBackendReadOnlyError
-from jobbers.state_manager import StateManager, TaskException, TaskRateLimitedError
+from jobbers.state_manager import (
+    RateLimitedMultiRootDAGError,
+    StateManager,
+    TaskException,
+    TaskRateLimitedError,
+)
 from jobbers.utils.mermaid_dag import MermaidParseError, dag_spec_to_mermaid, parse_mermaid_dag
 from jobbers.validation import ValidationError, validate_task
 
@@ -609,6 +614,10 @@ async def submit_dag(request: SubmitDAGRequest) -> dict[str, Any]:
     Parses the diagram, assigns ULIDs to each node, initialises fan-in Redis
     sets, and enqueues all root tasks.  Returns the IDs of the submitted root
     tasks.
+
+    Returns 400 for a DAG with several roots when any root's queue is rate-limited
+    (the limit could admit some roots and reject the rest), and 429 when a single
+    root is rejected by its queue's rate limit; nothing is submitted in either case.
     """
     try:
         roots = parse_mermaid_dag(request.diagram)
@@ -625,6 +634,8 @@ async def submit_dag(request: SubmitDAGRequest) -> dict[str, Any]:
     sm = db.get_state_manager()
     try:
         dag_run_id, submitted = await sm.submit_dag(*roots, name=name, dag_run_id=dag_run_id)
+    except RateLimitedMultiRootDAGError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except TaskRateLimitedError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     return {"dag_run_id": str(dag_run_id), "root_task_ids": [str(t.id) for t in submitted]}

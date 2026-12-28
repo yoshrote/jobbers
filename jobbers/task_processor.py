@@ -198,6 +198,13 @@ router_failures = meter.create_counter("router_failures", unit="1")
 router_fallbacks = meter.create_counter("router_fallbacks", unit="1")
 tasks_completed_after_stale = meter.create_counter("tasks_completed_after_stale", unit="1")
 tasks_claim_lost = meter.create_counter("tasks_claim_lost", unit="1")
+continuation_retries = meter.create_counter("continuation_retries", unit="1")
+
+# A completed task's post-processing is retried inline this many times in all before the
+# task is marked CONTINUATION_FAILED, waiting the matching delay (seconds) before each
+# retry. Most such failures are a brief store error, which a resume would be overkill for.
+CONTINUATION_ATTEMPTS = 3
+CONTINUATION_RETRY_DELAYS: tuple[float, ...] = (0.2, 1.0)
 
 _OMIT = object()  # sentinel: key legitimately absent — let the function's own Python default apply
 
@@ -438,6 +445,7 @@ class TaskProcessor:
         ex: BaseException | None = None
 
         dynamic_fanout: DynamicFanOut | None = None
+        result_kept = True
         if task.task_config is None:
             if not await self.handle_dropped_task(task):
                 return task
@@ -525,11 +533,16 @@ class TaskProcessor:
                         else:
                             await self.handle_unexpected_exception(task, exc)
                     else:
-                        await self.handle_success(task)
+                        result_kept = await self.handle_success(task)
                     finally:
                         _current_task_cv.reset(_token)
 
             await self.state_manager.remove_task_heartbeat(task)
+            if not result_kept:
+                # The Cleaner marked the task STALLED while it ran, and that stored status
+                # stands. Its follow-on work would build on a result the run never keeps,
+                # and the stall was already recorded against its run, so stop here.
+                return task
 
         # Metrics recording
         tasks_processed.add(1, {"queue": task.queue, "task": task.name, "status": task.status})
@@ -551,7 +564,7 @@ class TaskProcessor:
 
         if task.status == TaskStatus.COMPLETED:
             try:
-                await self.post_process(task, dynamic_fanout)
+                await self._post_process_retrying(task, dynamic_fanout)
             except Exception as exc:
                 await self._handle_continuation_failure(
                     task, exc, dynamic_fanout, expected=TaskStatus.COMPLETED
@@ -749,6 +762,35 @@ class TaskProcessor:
         collector.parent_ids = await self.state_manager.get_fanout_terminals(dag_run_id, fanout_id)
         await self.state_manager.submit_tasks_batch([collector], only_new=only_new)
 
+    async def _post_process_retrying(
+        self, task: Task, dynamic_fanout: DynamicFanOut | None, *, redo: bool = False
+    ) -> None:
+        """
+        Run ``post_process``, retrying a failure inline before letting it raise.
+
+        Every retry is a redo (``redo=True``): it skips what the failed attempt already
+        did, exactly as a resume would. Raises the last attempt's exception once
+        ``CONTINUATION_ATTEMPTS`` attempts have failed.
+        """
+        for attempt in range(CONTINUATION_ATTEMPTS):
+            try:
+                await self.post_process(task, dynamic_fanout, redo=redo or attempt > 0)
+                return
+            except Exception as exc:
+                if attempt + 1 >= CONTINUATION_ATTEMPTS:
+                    raise
+                delay = CONTINUATION_RETRY_DELAYS[min(attempt, len(CONTINUATION_RETRY_DELAYS) - 1)]
+                logger.warning(
+                    "Post-processing failed for task %s (attempt %d of %d); retrying in %ss: %s",
+                    task.id,
+                    attempt + 1,
+                    CONTINUATION_ATTEMPTS,
+                    delay,
+                    exc,
+                )
+                continuation_retries.add(1, {"queue": task.queue, "task": task.name})
+                await asyncio.sleep(delay)
+
     async def _handle_continuation_failure(
         self,
         task: Task,
@@ -794,7 +836,7 @@ class TaskProcessor:
         await self.state_manager.update_task_heartbeat(task)
         try:
             try:
-                await self.post_process(task, fanout, redo=True)
+                await self._post_process_retrying(task, fanout, redo=True)
             except Exception as exc:
                 await self._handle_continuation_failure(task, exc, fanout, expected=TaskStatus.STARTED)
             else:
@@ -1230,7 +1272,8 @@ class TaskProcessor:
         logger.warning("Task %s timed out after %s seconds.", task.id, timeout)
         return await self._handle_retry(task, f"Task {task.id} timed out after {timeout} seconds")
 
-    async def handle_success(self, task: Task) -> None:
+    async def handle_success(self, task: Task) -> bool:
+        """Save the task COMPLETED. Returns False if its result was discarded because it had been marked stalled."""
         logger.info("Task %s completed.", task.id)
         task.set_status(TaskStatus.COMPLETED)
         if task.cron_id is not None:
@@ -1240,3 +1283,5 @@ class TaskProcessor:
             if not applied:
                 logger.warning("Task %s completed after being marked stale; discarding this result.", task.id)
                 tasks_completed_after_stale.add(1, {"queue": task.queue, "task": task.name})
+                return False
+        return True

@@ -37,6 +37,12 @@ from jobbers.state_manager import StateManager
 from tests._redis_helpers import real_redis_connection
 
 
+@pytest.fixture(autouse=True)
+def _no_continuation_retry_delay(monkeypatch):
+    """Keep the inline post-processing retry, but without its real waits between attempts."""
+    monkeypatch.setattr("jobbers.task_processor.CONTINUATION_RETRY_DELAYS", (0.0,))
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def redis():
     """Fixture to reset the tasks in the real Redis before each test."""

@@ -65,6 +65,17 @@ def _registry():
     reset_registry()
 
 
+@pytest.fixture
+def single_attempt(monkeypatch):
+    """
+    Turn the inline retry off, so one injected failure ends the task CONTINUATION_FAILED.
+
+    The resume tests below are about the redo a resume runs; with the inline retry on, the
+    worker would redo the step itself before giving up (see the inline-retry tests).
+    """
+    monkeypatch.setattr("jobbers.task_processor.CONTINUATION_ATTEMPTS", 1)
+
+
 @pytest.fixture(params=["redis", "sql"])
 def sm(request):
     return request.getfixturevalue(
@@ -148,7 +159,7 @@ flowchart TD
 
 
 @pytest.mark.asyncio
-async def test_a_lost_join_submission_is_made_by_the_redo(sm):
+async def test_a_lost_join_submission_is_made_by_the_redo(sm, single_attempt):
     """
     The last predecessor reports to the join, then fails to submit it.
 
@@ -198,7 +209,7 @@ flowchart TD
 
 
 @pytest.mark.asyncio
-async def test_a_successor_the_failed_attempt_submitted_is_not_submitted_again(sm):
+async def test_a_successor_the_failed_attempt_submitted_is_not_submitted_again(sm, single_attempt):
     """
     The router's choice is submitted, and has even run, before the chain successor fails.
 
@@ -238,7 +249,7 @@ async def test_a_successor_the_failed_attempt_submitted_is_not_submitted_again(s
 
 
 @pytest.mark.asyncio
-async def test_a_routing_that_failed_into_a_placeholder_is_left_to_it(sm, monkeypatch):
+async def test_a_routing_that_failed_into_a_placeholder_is_left_to_it(sm, monkeypatch, single_attempt):
     """
     The router is not registered (a rolling deploy), so it halts into a placeholder; then a later step fails.
 
@@ -302,7 +313,7 @@ def _collector_id(dispatcher: Task) -> ULID:
 
 
 @pytest.mark.asyncio
-async def test_a_fanout_dispatch_is_all_or_nothing(sm):
+async def test_a_fanout_dispatch_is_all_or_nothing(sm, single_attempt):
     """
     Recording the fan-out fails after the arm joins and the collector were staged.
 
@@ -344,7 +355,7 @@ async def test_a_fanout_dispatch_is_all_or_nothing(sm):
 
 
 @pytest.mark.asyncio
-async def test_a_dispatched_fanout_is_not_dispatched_again(sm):
+async def test_a_dispatched_fanout_is_not_dispatched_again(sm, single_attempt):
     """The fan-out went out, then a successor failed: the redo submits the successor and no second set of arms."""
     processor = TaskProcessor(sm)
     RESULTS["split"] = {"items": [{"i": 0}, {"i": 1}]}
@@ -369,7 +380,7 @@ async def test_a_dispatched_fanout_is_not_dispatched_again(sm):
 
 
 @pytest.mark.asyncio
-async def test_a_lost_collector_submission_is_made_by_the_redo(sm):
+async def test_a_lost_collector_submission_is_made_by_the_redo(sm, single_attempt):
     """
     The last arm closes its fan-out, then fails to submit the collector.
 
@@ -401,7 +412,7 @@ async def test_a_lost_collector_submission_is_made_by_the_redo(sm):
 
 
 @pytest.mark.asyncio
-async def test_a_returned_fanout_is_stored_and_dispatched_by_the_redo(sm):
+async def test_a_returned_fanout_is_stored_and_dispatched_by_the_redo(sm, single_attempt):
     """
     A fan-out the function returned exists only in the worker's memory, so it is stored with the failure.
 
@@ -433,7 +444,7 @@ async def test_a_returned_fanout_is_stored_and_dispatched_by_the_redo(sm):
 
 
 @pytest.mark.asyncio
-async def test_a_failing_redo_fails_again_and_stays_resumable(sm):
+async def test_a_failing_redo_fails_again_and_stays_resumable(sm, single_attempt):
     """A redo whose post-processing fails again ends CONTINUATION_FAILED again, still without calling the function."""
     processor = TaskProcessor(sm)
     dag_run_id, (a, b) = await sm.submit_dag(*parse_mermaid_dag(JOIN), name="t")
@@ -447,6 +458,109 @@ async def test_a_failing_redo_fails_again_and_stays_resumable(sm):
     assert b.status == TaskStatus.CONTINUATION_FAILED
     assert b.continuation_pending is True
     assert CALLS["second"] == 1
+
+    await _resume(sm, dag_run_id)
+    b = await _run(processor, b.id)
+    assert b.status == TaskStatus.COMPLETED
+    assert len((await _tasks(sm, dag_run_id))["join"]) == 1
+
+
+# ── the inline retry ──────────────────────────────────────────────────────────
+#
+# Before marking a task CONTINUATION_FAILED, the worker retries its post-processing
+# (CONTINUATION_ATTEMPTS attempts in all), each retry a redo. These tests run with that
+# retry on: a brief failure is absorbed without a resume, and nothing is done twice.
+
+
+def failing_times(obj: Any, method: str, when: Callable[..., bool], times: int):
+    """Like ``failing_once``, but raise on the first *times* matching calls."""
+    real = getattr(obj, method)
+    fired: list[bool] = []
+
+    async def _async(*args: Any, **kwargs: Any) -> Any:
+        if len(fired) < times and when(*args, **kwargs):
+            fired.append(True)
+            raise ConnectionError("store unavailable")
+        return await real(*args, **kwargs)
+
+    return _async, fired
+
+
+@pytest.mark.asyncio
+async def test_a_brief_failure_is_retried_inline_and_the_join_is_submitted_once(sm):
+    """The lost-join case, absorbed by the worker: the retry finds the join due and submits it, once."""
+    processor = TaskProcessor(sm)
+    dag_run_id, (a, b) = await sm.submit_dag(*parse_mermaid_dag(JOIN), name="t")
+    await _run(processor, a.id)
+
+    with failing_once(sm, "submit_in_scope", submitting("join")) as fired:
+        b = await _run(processor, b.id)
+    assert fired
+
+    assert b.status == TaskStatus.COMPLETED
+    assert b.continuation_pending is False
+    assert await sm.dead_queue.get_by_ids([str(b.id)]) == []
+    assert CALLS["second"] == 1
+    (join,) = (await _tasks(sm, dag_run_id))["join"]
+    assert join.parent_ids == sorted([a.id, b.id])
+    await _run(processor, join.id)
+    assert await _run_status(sm, dag_run_id) == DagRunStatus.COMPLETE
+
+
+@pytest.mark.asyncio
+async def test_an_inline_retry_does_not_resubmit_what_the_failed_attempt_did(sm):
+    """The router's choice went out before the chain successor failed: the retry submits only the successor."""
+
+    @register_router(name="pick", version=0)
+    def pick(results: dict[str, Any]) -> str:
+        return "fast"
+
+    processor = TaskProcessor(sm)
+    dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(ROUTED), name="t")
+    with failing_once(sm, "submit_in_scope", submitting("notify")):
+        a = await _run(processor, a.id)
+
+    assert a.status == TaskStatus.COMPLETED
+    after = await _tasks(sm, dag_run_id)
+    assert len(after["fast"]) == 1
+    assert len(after["notify"]) == 1
+    assert "slow" not in after
+
+
+@pytest.mark.asyncio
+async def test_an_inline_retry_does_not_dispatch_a_fanout_twice(sm):
+    processor = TaskProcessor(sm)
+    RESULTS["split"] = {"items": [{"i": 0}, {"i": 1}]}
+    dag_run_id, (d,) = await sm.submit_dag(*parse_mermaid_dag(FANOUT_AND_SUCCESSOR), name="t")
+    with failing_once(sm, "submit_in_scope", submitting("notify")):
+        d = await _run(processor, d.id)
+
+    assert d.status == TaskStatus.COMPLETED
+    after = await _tasks(sm, dag_run_id)
+    assert len(after["leaf"]) == 2
+    assert len(after["notify"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failure_on_every_attempt_ends_continuation_failed(sm, monkeypatch):
+    """Once every inline attempt has failed, the task is marked CONTINUATION_FAILED, as before."""
+    from jobbers import task_processor
+
+    processor = TaskProcessor(sm)
+    dag_run_id, (a, b) = await sm.submit_dag(*parse_mermaid_dag(JOIN), name="t")
+    await _run(processor, a.id)
+
+    failing, fired = failing_times(
+        sm, "submit_in_scope", submitting("join"), task_processor.CONTINUATION_ATTEMPTS
+    )
+    with monkeypatch.context() as m:
+        m.setattr(sm, "submit_in_scope", failing)
+        b = await _run(processor, b.id)
+
+    assert len(fired) == task_processor.CONTINUATION_ATTEMPTS
+    assert b.status == TaskStatus.CONTINUATION_FAILED
+    assert sum("post_process failed" in e for e in b.errors) == 1
+    assert "join" not in await _tasks(sm, dag_run_id)
 
     await _resume(sm, dag_run_id)
     b = await _run(processor, b.id)
