@@ -24,9 +24,9 @@ everything in §4.1 (root routers), §4.2 (edge weights) and §6.
 
 ## What remains
 
-Only §4.2 (edge weights), still undecided (W2 and W5 carry recommendations, not
-decisions). §4.1 (root routers) was **rejected**; see §4.1. Everything else in this plan
-is built:
+Nothing to build now. §4.2 (edge weights) is **deferred** (2026-12-28): W2, W5 and the
+points listed in §4.2 stay open until it is picked up. §4.1 (root routers) was
+**rejected**; see §4.1. Everything else in this plan is built:
 
 - §6.5 and §5.1: the worker's queues are an ordered list by `priority`, highest first,
   ties rotating one place per fetch; Redis (key order) and SQL (list position before
@@ -247,7 +247,20 @@ Shape:
 | **RR6** | Does `POST /submit-task` get this too? It has no diagram, so no declared branches. | No. A bare single-task submit names its destination. If you want spread on one task, submit a one-node DAG with a root router — which keeps the "selector over declared candidates" constraint instead of reintroducing free-form destinations. |
 | **RR7** | Parser rules for a root router. | Needs ≥1 outgoing edge, distinct labels, no chaining (unchanged); mixed roots (a task root and a router root in one diagram) should be allowed. |
 
-### 4.2 Weights on the edge label
+### 4.2 Weights on the edge label — **DEFERRED**
+
+**Deferred (2026-12-28), not built.** Still open when picked up:
+
+- **W2:** a built-in `weighted` router (recommended).
+- **W5:** how a custom router gets edge parameters. `RouterBranch` does not exist:
+  routers are called as `(results, **node parameters)` and their candidates
+  (`RouterSpec.candidates`) carry no per-edge data. Options are a new argument for
+  every router, or passing them only to routers that declare a `branches` argument
+  (preferred: existing routers stay untouched).
+- Whether a router's edges must all carry a weight or none, whether weights must be
+  positive, whether the random choice can be made repeatable (tests, resume), and
+  whether a weighted router may decline.
+
 
 Declaring the weight beside the destination moves weights out of the router
 function and into the diagram:
@@ -587,7 +600,7 @@ destination).
    `RouteTo` deletion — unchanged by the pivot except that an edge label now names
    a queue.
 7. ~~§4.1 root routers~~ — rejected; patterns A and B documented instead.
-8. §4.2 edge weights: `RouterBranch.parameters`, the colon lexing, the built-in
+8. §4.2 edge weights (**deferred**): `RouterBranch.parameters`, the colon lexing, the built-in
    `weighted` router, and submit-time schema validation (W3). Also after step 6.
 9. §6.6 vocabulary decision, then docs, `openapi.json`, frontend.
 

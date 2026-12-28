@@ -293,6 +293,10 @@ first and writes their placeholders after, so a placeholder can see whether anot
 One case stays approximate: two routers on one parent that both halt, where one later resumes and
 chooses while the other resumes and declines. The decliner reports the parent as a terminal; an
 inline run would not have. Which way the other router goes is unknowable when the flag is written.
+**Accepted as is (2026-12-28).** The collector gets the parent's result as one extra input. The
+alternatives, deciding at the last placeholder's close (per-parent counting on Redis and SQL) or
+rejecting two routers on one node inside an arm at parse time, were declined unless the shape turns
+up in a real diagram.
 Test: `test_a_resumed_router_that_declines_ends_the_arm_as_an_inline_decline_would`.
 
 
