@@ -190,7 +190,8 @@ The Cleaner is a one-shot command run on a cron schedule. It prunes expired stat
 
 ```bash
 # Every 5 minutes: detect stalled tasks (heartbeat older than 10 minutes)
-*/5 * * * * jobbers_cleaner --stale-time 600 --static-config /path/to/routing.json
+# and DAG tasks whose post-processing never finished
+*/5 * * * * jobbers_cleaner --stale-time 600 --frozen-continuation-age 600 --static-config /path/to/routing.json
 
 # Nightly: prune old state
 0 2 * * * jobbers_cleaner \
@@ -203,6 +204,7 @@ The Cleaner is a one-shot command run on a cron schedule. It prunes expired stat
 | Argument | Description |
 | --- | --- |
 | `--stale-time <s>` | Mark tasks whose heartbeat is older than this many seconds as `STALLED`. |
+| `--frozen-continuation-age <s>` | Mark completed DAG tasks whose post-processing never finished (a worker killed mid-way) as `CONTINUATION_FAILED`, so their run can be resumed. |
 | `--completed-task-age <s>` | Delete stored state for terminal tasks older than this. |
 | `--dlq-age <s>` | Remove dead letter queue entries older than this. |
 | `--rate-limit-age <s>` | Prune rate-limit tracking keys older than this. |
@@ -211,6 +213,7 @@ The Cleaner is a one-shot command run on a cron schedule. It prunes expired stat
 
 **Recommended frequencies:**
 
+- **Frozen continuations** (`--frozen-continuation-age`): in the same frequent run as stall detection, if you use DAGs. The threshold must exceed your slowest post-processing (a large fan-out dispatch); 600 seconds is a reasonable start.
 - **Stall detection** (`--stale-time`): every 1–5 minutes. Pick an interval shorter than your shortest `max_heartbeat_interval` so stalled tasks are caught promptly. The threshold should be slightly longer than your longest expected heartbeat gap to avoid false positives.
 - **State pruning** (`--completed-task-age`, `--dlq-age`, `--rate-limit-age`): once daily, off-peak hours.
 - **Orphan recovery** (`--recover-orphaned-scheduled`): include in the nightly run or after any unclean Scheduler restart.

@@ -258,6 +258,17 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     async def task_exists(self, task_id: ULID) -> bool: ...
     async def get_active_tasks(self, queues: set[str]) -> list[Task]: ...
     def get_stale_tasks(self, queues: set[str], stale_time: dt.timedelta) -> AsyncGenerator[Task, None]: ...
+    async def get_frozen_continuations(self, completed_before: dt.datetime) -> list[Task]:
+        """
+        DAG tasks stored COMPLETED with ``continuation_pending`` set, completed before the cutoff.
+
+        Such a task's function finished, but its post-processing never got as far as
+        closing it out of its run, which clears the flag in the same transaction: its
+        worker was killed, or lost, in between. The Cleaner marks them
+        CONTINUATION_FAILED (``StateManager.clean(frozen_continuation_age=...)``).
+        """
+        ...
+
     async def get_all_tasks(self, pagination: TaskPagination) -> list[Task]: ...
 
     async def compare_and_set_status(self, task_id: ULID, expected: TaskStatus, new: TaskStatus) -> bool:
@@ -643,16 +654,36 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         task: Task,
         expected: TaskStatus,
         stage_extra: Callable[[TransactionHandle], None],
+        *,
+        require: Callable[[Task], bool] | None = None,
     ) -> bool:
         """
         Apply the same guard as ``save_task_if_status``, plus a same-transaction extra staged op.
 
-        Reads the stored task's status under lock; if it matches ``expected``, stages
-        the caller-supplied ``task`` save and calls stage_extra(pipe) (e.g. a dead-letter
-        add) before committing both atomically. Returns False -- nothing staged or
-        committed -- if the stored status no longer matches.
+        Reads the stored task under lock; if its status matches ``expected`` and
+        ``require`` (if given) accepts the stored task, stages the caller-supplied
+        ``task`` save and calls stage_extra(pipe) (e.g. a dead-letter add) before
+        committing both atomically. Returns False -- nothing staged or committed --
+        otherwise.
 
         Locking strategy: WATCH/MULTI (Redis) or SELECT FOR UPDATE (SQL).
+        """
+        ...
+
+    async def atomic_save_if_status_results(
+        self,
+        task: Task,
+        expected: TaskStatus,
+        stage_extra: Callable[[TransactionHandle], None],
+        *,
+        require: Callable[[Task], bool] | None = None,
+    ) -> list[Any] | None:
+        """
+        ``atomic_save_if_status``, returning the transaction's per-op results, or None if not applied.
+
+        The save's result comes first, then whatever ``stage_extra`` staged, in order:
+        for a caller that needs a staged op's result (``finalize_dag_run_task`` reads its
+        run's remaining pending count from the close it stages).
         """
         ...
 
@@ -723,9 +754,7 @@ class AtomicDagRunProtocol(AtomicDagRunTerminalProtocol, Protocol):  # pragma: n
     StateManager reads back from the transaction's result list.
     """
 
-    async def stage_close_dag_run_task(
-        self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID
-    ) -> None:
+    def stage_close_dag_run_task(self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID) -> None:
         """Stage close_dag_run_task's SREM/SADD/SCARD move onto pipe (see stage_record_dag_run_task_terminal)."""
         ...
 

@@ -2103,9 +2103,16 @@ def test_every_task_state_adapter_stages_the_run_close(task_adapter):
     assert isinstance(state, AtomicDagRunProtocol)
 
 
-async def _record_and_close(state, task: Task) -> int:
-    """Run StateManager's own pipelined record+close against *state* and return remaining."""
-    holder = SimpleNamespace(_atomic_dag_run=state)
+async def _record_and_close(state, task: Task) -> int | None:
+    """
+    Run StateManager's own pipelined record+close against *state* and return remaining.
+
+    The close is a compare-and-set on the task being stored COMPLETED, as a worker's is.
+    """
+    if task.status != TaskStatus.COMPLETED:
+        task.set_status(TaskStatus.COMPLETED)
+        await state.save_task(task)
+    holder = SimpleNamespace(_atomic_dag_run=state, _atomic_state=state)
     return await StateManager._record_terminal_and_close_atomic(holder, task)  # type: ignore[arg-type]
 
 
@@ -2135,6 +2142,85 @@ async def test_staged_close_reports_minus_one_for_a_task_that_is_not_pending(tas
 
     assert await _record_and_close(state, task) == 0
     assert await _record_and_close(state, task) == -1
+
+
+@pytest.mark.asyncio
+async def test_staged_close_is_refused_for_a_task_no_longer_stored_completed(task_adapter):
+    """A task the Cleaner marked CONTINUATION_FAILED is not closed: nothing is written."""
+    state, submit = task_adapter
+    task = make_task(ULID2, submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    await submit.submit_task(task)
+    stored = task.model_copy()
+    stored.set_status(TaskStatus.CONTINUATION_FAILED)
+    await state.save_task(stored)
+
+    task.set_status(TaskStatus.COMPLETED)
+    holder = SimpleNamespace(_atomic_dag_run=state, _atomic_state=state)
+    assert await StateManager._record_terminal_and_close_atomic(holder, task) is None  # type: ignore[arg-type]
+    assert (await state.get_task(ULID2)).status == TaskStatus.CONTINUATION_FAILED
+    # Still pending: once it is stored COMPLETED again (a resumed redo), it closes as the last task.
+    await state.save_task(task)
+    assert await _record_and_close(state, task) == 0
+
+
+@pytest.mark.asyncio
+async def test_atomic_save_if_status_require_checks_the_stored_task(task_adapter):
+    state, _ = task_adapter
+    stored = make_task(ULID2, status=TaskStatus.COMPLETED)
+    stored.continuation_pending = False
+    await state.save_task(stored)
+    update = stored.model_copy()
+    update.set_status(TaskStatus.CONTINUATION_FAILED)
+
+    def _stage(_pipe):
+        return None
+
+    assert not await state.atomic_save_if_status(
+        update, TaskStatus.COMPLETED, _stage, require=lambda current: current.continuation_pending
+    )
+    assert (await state.get_task(ULID2)).status == TaskStatus.COMPLETED
+
+    stored.continuation_pending = True
+    await state.save_task(stored)
+    results = await state.atomic_save_if_status_results(
+        update, TaskStatus.COMPLETED, _stage, require=lambda current: current.continuation_pending
+    )
+    assert results is not None
+    assert (await state.get_task(ULID2)).status == TaskStatus.CONTINUATION_FAILED
+
+
+# ── get_frozen_continuations ──────────────────────────────────────────────────
+
+
+async def _completed_dag_task(
+    submit, state, task_id: ULID, *, flagged: bool, completed_at: dt.datetime
+) -> Task:
+    task = make_task(task_id, submitted_at=completed_at - dt.timedelta(minutes=1))
+    task.dag_run_id = ULID5
+    await submit.submit_task(task)
+    task.set_status(TaskStatus.COMPLETED)
+    task.completed_at = completed_at
+    task.continuation_pending = flagged
+    await state.save_task(task)
+    return task
+
+
+@pytest.mark.asyncio
+async def test_get_frozen_continuations_finds_flagged_completed_tasks_older_than_the_cutoff(task_adapter):
+    state, submit = task_adapter
+    old = FROZEN_TIME - dt.timedelta(hours=1)
+    await _completed_dag_task(submit, state, ULID1, flagged=True, completed_at=old)
+    await _completed_dag_task(submit, state, ULID2, flagged=True, completed_at=FROZEN_TIME)  # too recent
+    await _completed_dag_task(submit, state, ULID3, flagged=False, completed_at=old)  # finished
+    standalone = make_task(ULID4, status=TaskStatus.COMPLETED)
+    standalone.completed_at = old
+    standalone.continuation_pending = True
+    await state.save_task(standalone)  # not in a run
+
+    frozen = await state.get_frozen_continuations(FROZEN_TIME - dt.timedelta(minutes=10))
+
+    assert [t.id for t in frozen] == [ULID1]
 
 
 # ── parent lookups keep parent_ids order ──────────────────────────────────────

@@ -31,6 +31,17 @@ parser.add_argument(
     help="Mark tasks as stalled if their heartbeat is older than this many seconds",
 )
 parser.add_argument(
+    "--frozen-continuation-age",
+    type=lambda x: dt.timedelta(seconds=int(x)),
+    default=None,
+    help=(
+        "Mark CONTINUATION_FAILED any DAG task that completed more than this many seconds ago "
+        "but whose post-processing never finished (its worker was killed after the function "
+        "returned), so its run can be resumed. Must exceed the slowest post-processing, "
+        "e.g. a large fan-out dispatch; 600 is a reasonable start."
+    ),
+)
+parser.add_argument(
     "--dlq-age",
     type=lambda x: dt.timedelta(seconds=int(x)),
     default=None,
@@ -121,6 +132,7 @@ async def cleaner(args: argparse.Namespace) -> None:
         cancel_queued_tasks=args.cancel_queued_tasks,
         clear_scheduled_and_dlq=args.clear_scheduled_and_dlq,
         report_stranded_scheduled=args.report_stranded_scheduled,
+        frozen_continuation_age=args.frozen_continuation_age,
     )
 
 

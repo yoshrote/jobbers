@@ -385,12 +385,20 @@ Findings 1, 4 and 5 were fixed separately:
 
 Two older problems found while fixing these, reproduced in the same file:
 
-- **7.** (Not fixed; still `xfail(strict=True)`.) A SIGTERM while a completed task's
+- **7.** (Fixed.) A SIGTERM while a completed task's
   post-processing runs: the `CancelledError` escapes `post_process`, which only catches
   `Exception`. The task stays stored `COMPLETED`, pending in its run, never closed; its
   successors are never submitted. The run reports `running`, `resume-check` says
   `no_stuck_tasks`, and the sweep eventually deletes it, since a `COMPLETED` pending task is
-  not active.
+  not active. Fixed by detecting the frozen state, like a stall: the worker saves
+  `continuation_pending` (and `pending_fanout`) with the `COMPLETED` write, and
+  `finalize_dag_run_task` clears them in the transaction that records the outcome and closes
+  the task, which is now a compare-and-set on `COMPLETED`. The Cleaner's
+  `--frozen-continuation-age` marks a task still flagged past the threshold
+  `CONTINUATION_FAILED` (`_mark_frozen_continuations`, compare-and-set on `COMPLETED` with the
+  flag still set), so a resume redoes only the post-processing. A slow worker that finishes
+  afterwards cannot close it; it counts `tasks_completed_after_stale`. Tests:
+  `tests/test_frozen_continuations.py`.
 - **8.** (Fixed.) Mixed backends in atomic mode. `StateManager` staged a scheduler's or DLQ's
   writes into the task state's transaction whenever the store implemented its Atomic
   sub-protocol, without checking they shared a datastore, so with SQL task state and a Redis

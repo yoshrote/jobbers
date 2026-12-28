@@ -187,7 +187,7 @@ jobbers_cleaner \
   --rate-limit-age 604800
 ```
 
-Duration arguments (`--stale-time`, `--completed-task-age`, `--dlq-age`, `--rate-limit-age`) are in seconds. All arguments are optional.
+Duration arguments (`--stale-time`, `--frozen-continuation-age`, `--completed-task-age`, `--dlq-age`, `--rate-limit-age`) are in seconds. All arguments are optional.
 
 | Argument | Description |
 | --- | --- |
@@ -196,6 +196,7 @@ Duration arguments (`--stale-time`, `--completed-task-age`, `--dlq-age`, `--rate
 | `--clear-scheduled-and-dlq` | Cancel every scheduled task (delayed retries and delayed submissions) and empty the dead letter queue, for resetting in development. DAG runs record the cancellations. A dead-lettered task keeps its `failed` record, so its run stays resumable. |
 | `--report-stranded-scheduled` | Read-only. Logs a warning for every deleted queue that still holds scheduled tasks; the Scheduler never dispatches those. Recreate the queue and put it in a role to release them. |
 | `--cancel-queued-tasks` | Cancel every task waiting in a queue, for resetting queues in development. Each task is taken off its queue and marked `cancelled`, so a DAG run records it and stays resumable. Running tasks and scheduled retries are untouched. A task a worker picks up during the reset runs instead of being cancelled, so stop workers first for a clean slate. Replaces `--min-queue-age`/`--max-queue-age`, which removed queue entries without updating their tasks and left DAG runs waiting forever. |
+| `--frozen-continuation-age <s>` | Mark a completed DAG task whose post-processing (successors, joins, fan-out dispatch, router choices) never finished this long after it completed as `continuation_failed`, so its run becomes resumable. This catches a worker killed mid-post-processing, which otherwise leaves the run reporting `running` with nothing in flight. Resume then redoes only the post-processing, without calling the function. Must exceed your slowest legitimate post-processing; 600 is a reasonable start. A worker that finishes after the Cleaner acted cannot undo the mark; the resume completes what is missing. |
 | `--sweep-in-progress-dag-runs` | With `--completed-task-age`, also delete DAG runs that still have tasks in flight. For developer environments, where abandoned runs (a worker killed mid-task, no heartbeat interval set) would otherwise be kept forever. A swept run's remaining joins and collectors never fire. |
 | `--dlq-age <s>` | Remove dead letter queue entries older than this. |
 | `--rate-limit-age <s>` | Prune rate-limit tracking entries older than this. |
@@ -214,8 +215,8 @@ Putting the drop in `jobbers_migrate` would collapse steps 1 and 4 into the same
 Recommended cron setup:
 
 ```cron
-# Every 5 minutes: detect stalled tasks
-*/5 * * * * jobbers_cleaner --stale-time 300
+# Every 5 minutes: detect stalled tasks and frozen DAG continuations
+*/5 * * * * jobbers_cleaner --stale-time 300 --frozen-continuation-age 600
 
 # Nightly: prune old state
 0 2 * * * jobbers_cleaner --completed-task-age 86400 --dlq-age 2592000 --rate-limit-age 604800

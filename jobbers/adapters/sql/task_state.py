@@ -381,6 +381,8 @@ class SQLTaskState:
         task: Task,
         expected: TaskStatus,
         stage_extra: Callable[[TransactionHandle], None],
+        *,
+        require: Callable[[Task], bool] | None = None,
     ) -> bool:
         """
         Apply the same guard as ``save_task_if_status``, plus a same-transaction extra staged op.
@@ -388,17 +390,29 @@ class SQLTaskState:
         Uses SELECT FOR UPDATE (non-SQLite) to lock the row for the duration of the
         transaction — no retry loop required, unlike the Redis WATCH/MULTI path.
         Returns False -- nothing staged or committed -- if the stored status no longer
-        matches ``expected``.
+        matches ``expected``, or ``require`` rejects the stored task.
         """
+        return (
+            await self.atomic_save_if_status_results(task, expected, stage_extra, require=require) is not None
+        )
+
+    async def atomic_save_if_status_results(
+        self,
+        task: Task,
+        expected: TaskStatus,
+        stage_extra: Callable[[TransactionHandle], None],
+        *,
+        require: Callable[[Task], bool] | None = None,
+    ) -> list[Any] | None:
+        """``atomic_save_if_status``, returning the batch's per-op results (save first), or None if not applied."""
         pipe = self.pipeline(transaction=True)
         current = await self.read_for_watch(pipe, task.id)
-        if current is None or current.status != expected:
+        if current is None or current.status != expected or (require is not None and not require(current)):
             await pipe.execute()
-            return False
+            return None
         self.stage_save(pipe, task)
         stage_extra(pipe)
-        await pipe.execute()
-        return True
+        return list(await pipe.execute())
 
     async def submit_tasks_if_new(self, tasks: list[Task]) -> list[Task]:
         """
@@ -486,6 +500,19 @@ class SQLTaskState:
                 select(tasks).where(
                     tasks.c.queue.in_(queues),
                     tasks.c.heartbeat_at.is_not(None),
+                )
+            )
+            return [_row_to_task(row) for row in result.all()]
+
+    async def get_frozen_continuations(self, completed_before: dt.datetime) -> list[Task]:
+        """Return DAG tasks whose post-processing never finished (see TaskStateProtocol)."""
+        async with self._sf() as session:
+            result = await session.execute(
+                select(tasks).where(
+                    tasks.c.status == TaskStatus.COMPLETED.value,
+                    tasks.c.continuation_pending.is_(True),
+                    tasks.c.dag_run_id.is_not(None),
+                    tasks.c.completed_at < completed_before,
                 )
             )
             return [_row_to_task(row) for row in result.all()]
@@ -1134,9 +1161,7 @@ class SQLTaskState:
             async with session.begin():
                 return await self._close_in_session(session, dag_run_id, task_id)
 
-    async def stage_close_dag_run_task(
-        self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID
-    ) -> None:
+    def stage_close_dag_run_task(self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID) -> None:
         """
         Stage close_dag_run_task onto pipe (AtomicDagRunProtocol).
 

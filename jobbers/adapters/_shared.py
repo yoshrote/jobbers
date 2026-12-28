@@ -445,28 +445,47 @@ class SharedTaskAdapterMixin(ABC):
         task: Task,
         expected: TaskStatus,
         stage_extra: Callable[[TransactionHandle], None],
+        *,
+        require: Callable[[Task], bool] | None = None,
     ) -> bool:
         """
         Apply the same guard as ``save_task_if_status``, plus a same-transaction extra staged op.
 
-        Reads the stored task under WATCH; if its status matches ``expected``, stages
-        the caller-supplied ``task`` save and calls stage_extra(pipe) (e.g. a
-        dead-letter add) before committing both atomically. Retries on WatchError.
+        Reads the stored task under WATCH; if its status matches ``expected`` (and
+        ``require``, if given, accepts the stored task), stages the caller-supplied
+        ``task`` save and calls stage_extra(pipe) (e.g. a dead-letter add) before
+        committing both atomically. Retries on WatchError.
         """
+        return (
+            await self.atomic_save_if_status_results(task, expected, stage_extra, require=require) is not None
+        )
+
+    async def atomic_save_if_status_results(
+        self,
+        task: Task,
+        expected: TaskStatus,
+        stage_extra: Callable[[TransactionHandle], None],
+        *,
+        require: Callable[[Task], bool] | None = None,
+    ) -> list[Any] | None:
+        """``atomic_save_if_status``, returning the transaction's results (save first), or None if not applied."""
         task_key = self.TASK_DETAILS(task_id=task.id)
         while True:
             pipe = self.data_store.pipeline()
             await pipe.watch(task_key)
             current = await self.read_for_watch(pipe, task.id)
-            if current is None or current.status != expected:
+            if (
+                current is None
+                or current.status != expected
+                or (require is not None and not require(current))
+            ):
                 await pipe.unwatch()  # type: ignore[no-untyped-call]
-                return False
+                return None
             pipe.multi()  # type: ignore[no-untyped-call]
             self.stage_save(pipe, task)
             stage_extra(pipe)
             try:
-                await pipe.execute()
-                return True
+                return await pipe.execute()
             except WatchError:
                 continue
 
@@ -736,6 +755,41 @@ class SharedTaskAdapterMixin(ABC):
         fetched = await self.get_tasks_bulk([ULID.from_bytes(b) for b in task_id_bytes])
         return [t for t in fetched if t is not None]
 
+    async def get_frozen_continuations(self, completed_before: dt.datetime) -> list[Task]:
+        """
+        Return DAG tasks whose post-processing never finished (see TaskStateProtocol).
+
+        There is no status index here, so candidates come from the runs' pending sets: a
+        task whose post-processing has not finished has not closed out of its run.
+        """
+        raw_runs = cast("list[bytes]", await self.data_store.zrange(self.DAG_RUNS, 0, -1))
+        run_ids: list[ULID] = []
+        for raw in raw_runs:
+            try:
+                run_ids.append(ULID.from_bytes(raw))
+            except ValueError:
+                continue  # malformed index entry; clean_dag_runs removes it
+        frozen: list[Task] = []
+        for start in range(0, len(run_ids), 500):
+            read = self.data_store.pipeline(transaction=False)
+            for dag_run_id in run_ids[start : start + 500]:
+                read.smembers(self.DAG_RUN_PENDING(dag_run_id=dag_run_id))
+            pending = [ULID.from_bytes(b) for members in await read.execute() for b in members]
+            if not pending:
+                continue
+            for task_id, raw in zip(pending, await self._fetch_task_data_bulk(pending), strict=True):
+                if not raw:
+                    continue
+                task = self._decode_task(task_id, raw)
+                if (
+                    task.status == TaskStatus.COMPLETED
+                    and task.continuation_pending
+                    and task.completed_at is not None
+                    and task.completed_at < completed_before
+                ):
+                    frozen.append(task)
+        return frozen
+
     async def get_stale_tasks(self, queues: set[str], stale_time: dt.timedelta) -> AsyncGenerator[Task, None]:
         """Get tasks that have not had a heartbeat update in the stale time."""
         now = dt.datetime.now(dt.UTC)
@@ -992,22 +1046,22 @@ class SharedTaskAdapterMixin(ABC):
         )
         return int(results[1])
 
-    async def stage_close_dag_run_task(
-        self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID
-    ) -> None:
+    def stage_close_dag_run_task(self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID) -> None:
         """
         Stage close_dag_run_task's SREM/SADD/SCARD move onto pipe (part of AtomicDagRunProtocol).
 
-        Must be awaited: registered Lua scripts are coroutines under redis-py's async
-        client even when `client` is a pipeline -- awaiting only queues the EVALSHA
-        command here, it does not execute it. The real [removed, remaining] result is
-        only available in the list returned by the eventual `await pipe.execute()`.
+        Synchronous, so it can be staged from an ``atomic_save_if_status`` callback: an
+        EVAL of the script source queues on the pipeline (a registered script object's
+        call is a coroutine). The [removed, remaining] result is in the list returned by
+        the eventual ``pipe.execute()``.
         """
         p: Any = pipe
-        await self._close_dag_run_task_script(
-            keys=[self.DAG_RUN_PENDING(dag_run_id=dag_run_id), self.DAG_RUN_CLOSED(dag_run_id=dag_run_id)],
-            args=[bytes(task_id)],
-            client=p,
+        p.eval(
+            self._CLOSE_DAG_RUN_TASK_SCRIPT,
+            2,
+            self.DAG_RUN_PENDING(dag_run_id=dag_run_id),
+            self.DAG_RUN_CLOSED(dag_run_id=dag_run_id),
+            bytes(task_id),
         )
 
     async def task_exists(self, task_id: ULID) -> bool:

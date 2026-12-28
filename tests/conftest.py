@@ -114,6 +114,17 @@ class DummyTaskState:
         task.set_status(new)  # type: ignore[arg-type]
         return True
 
+    async def get_frozen_continuations(self, completed_before: dt.datetime) -> list[Task]:
+        return [
+            t
+            for t in self._store.values()
+            if t.dag_run_id is not None
+            and t.status == TaskStatus.COMPLETED
+            and t.continuation_pending
+            and t.completed_at is not None
+            and t.completed_at < completed_before
+        ]
+
     async def save_task_if_status(self, task: Task, expected: object) -> bool:
         current = self._store.get(task.id)
         if current is None or current.status != expected:
@@ -324,15 +335,23 @@ class AtomicDummyTaskState(DummyTaskState):
         await pipe.execute()
         return True
 
-    async def atomic_save_if_status(self, task: Task, expected: object, stage_extra: object) -> bool:
+    async def atomic_save_if_status(
+        self, task: Task, expected: object, stage_extra: object, *, require: object = None
+    ) -> bool:
+        return (
+            await self.atomic_save_if_status_results(task, expected, stage_extra, require=require) is not None
+        )
+
+    async def atomic_save_if_status_results(
+        self, task: Task, expected: object, stage_extra: object, *, require: object = None
+    ) -> list[object] | None:
         current = self._store.get(task.id)
-        if current is None or current.status != expected:
-            return False
+        if current is None or current.status != expected or (require is not None and not require(current)):  # type: ignore[operator]
+            return None
         pipe = self._data_store.pipeline(transaction=True)  # type: ignore[union-attr]
         self.stage_save(pipe, task)
         stage_extra(pipe)  # type: ignore[operator]
-        await pipe.execute()
-        return True
+        return await pipe.execute()
 
     def stage_init_fan_in(
         self, pipe: object, dag_run_id: ULID, fan_in_key: str, predecessor_ids: object, ttl: int | None = None

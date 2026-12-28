@@ -84,7 +84,7 @@ All four run as separate processes (separate Docker containers in production).
 
 ```mermaid
 UNSUBMITTED → SUBMITTED → STARTED → COMPLETED → [DAG callbacks / fan-out children]
-                                             → CONTINUATION_FAILED (post-processing raised) → [DLQ if policy=SAVE]
+                                             → CONTINUATION_FAILED (post-processing raised, or never finished → Cleaner) → [DLQ if policy=SAVE]
                                                → resume → SUBMITTED → STARTED → COMPLETED (post-processing redone, function not called)
            → SCHEDULED (task.schedule() / POST /schedule-task) → re-queued by scheduler → SUBMITTED
                                   → [router node picks the next task, or none]
@@ -107,6 +107,8 @@ Workers apply the `on_shutdown` policy on SIGTERM: `STOP` (→ STALLED), `RESUBM
 - A router with a placeholder under its id is left to the placeholder.
 - A `-1` from `fan_in_complete` or from closing in a scope may be this task's own report from the failed attempt, so the redo asks `get_fan_in_remaining` / `get_scope_fanout` whether the join or collector is due.
 - `resume_dag_run` does not call `reopen_scope_task` for a continuation failure: its registrant mark must survive, because what it registered stays registered.
+
+**Frozen continuations.** A worker killed (SIGTERM, OOM, a lost host) while a completed DAG task's post-processing runs leaves the task stored `COMPLETED` and pending in its run, with nothing in flight to notice. So the worker writes `continuation_pending=True` (and `pending_fanout`) with the `COMPLETED` save itself, and `finalize_dag_run_task` clears both in the transaction that records the outcome and closes the task out of the run. That close is a compare-and-set on `COMPLETED` (`atomic_save_if_status_results`; the saga path uses `save_task_if_status`), so a worker that finishes after the Cleaner acted cannot close a task now stored `CONTINUATION_FAILED`; it logs and counts `tasks_completed_after_stale` instead, and a resume redoes only what is missing. The Cleaner's `--frozen-continuation-age` (`StateManager._mark_frozen_continuations`, over `TaskStateProtocol.get_frozen_continuations`) marks a task still flagged that long after `completed_at` as `CONTINUATION_FAILED` through `_save_failure` with `require=` the flag, so a worker whose close lands between the Cleaner's read and its write wins. The threshold is the framework's, not the task's `max_heartbeat_interval`: it must exceed the slowest legitimate post-processing (a large fan-out dispatch). A task outside a DAG run is never flagged: nothing waits on its post-processing.
 
 A task whose result is discarded because the Cleaner already marked it `STALLED` (`handle_success`'s compare-and-set from `STARTED` fails) runs no post-processing and is not closed out of its run: the stored `STALLED` stands, and the stall was already recorded against the run.
 
@@ -190,6 +192,7 @@ All metrics use the OTLP exporter (configured in `jobbers/utils/otel.py`) and ar
 | `hit_counter` | UpDownCounter | — | `task_routes.py` | Active in-flight HTTP requests (increments on entry, decrements on exit) |
 | `cancellations_requested` | Counter | `1` | `task_routes.py` | Task cancellation requests (tagged with `queue`, `task`) |
 | `continuation_retries` | Counter | `1` | `task_processor.py` | Inline retries of a completed task's post-processing before it is marked `CONTINUATION_FAILED` (tagged with `queue`, `task`) |
+| `frozen_continuations_marked` | Counter | `1` | `state_manager.py` | Completed DAG tasks the Cleaner marked `CONTINUATION_FAILED` because their post-processing never finished (`--frozen-continuation-age`; tagged with `queue`, `task`) |
 | `tasks_claim_lost` | Counter | `1` | `task_processor.py` | Popped tasks a worker dropped unrun because they were no longer stored `SUBMITTED`, almost always a cancel that won the race against the pickup (tagged with `queue`, `task`) |
 | `time_in_queue` | Histogram | `ms` | `task_generator.py` | Time a task spent waiting in the queue before being picked up (tagged with `queue`, `role`, `task`) |
 | `tasks_selected` | Counter | `1` | `task_generator.py` | Tasks pulled from a queue by a worker (tagged with `queue`, `role`, `task`) |
@@ -305,7 +308,7 @@ Each protocol has an **Atomic sub-protocol** that extends it with pipeline-stagi
 
 | Atomic sub-protocol | Adds over base |
 | --- | --- |
-| `AtomicTaskStateProtocol` | `pipeline()`, `stage_save()`, `stage_requeue()`, `stage_submit_task()`, `stage_remove_from_queue()`, `stage_remove_heartbeat()`, `stage_init_fan_in()`, `stage_register_dag_run_task()`, `read_for_watch()`, `atomic_dispatch_scheduled()` |
+| `AtomicTaskStateProtocol` | `pipeline()`, `stage_save()`, `stage_requeue()`, `stage_submit_task()`, `stage_remove_from_queue()`, `stage_remove_heartbeat()`, `stage_init_fan_in()`, `stage_register_dag_run_task()`, `read_for_watch()`, `atomic_dispatch_scheduled()`, `atomic_save_if_status()`/`atomic_save_if_status_results()` (compare-and-set save, optional `require` predicate on the stored task) |
 | `AtomicTaskSchedulerProtocol` | `pipeline()`, `stage_add()`, `stage_remove()` |
 | `AtomicDeadQueueProtocol` | `backend_key`, `pipeline()` |
 | `AtomicCronDAGSchedulerProtocol` | `backend_key`, `pipeline()`, `stage_reschedule()`, `stage_set_active_run()`, `stage_clear_active_run()` |
@@ -321,7 +324,7 @@ Two further additive sub-protocols cover DAG-run bookkeeping, split because they
 | Sub-protocol | Adds | Implemented by |
 | --- | --- | --- |
 | `AtomicDagRunTerminalProtocol` | `pipeline()`, `stage_record_dag_run_task_terminal()` | `RedisTaskState`, `RedisJSONTaskState`, `SQLTaskState` |
-| `AtomicDagRunProtocol` (extends it) | `stage_close_dag_run_task()` | `RedisTaskState`, `RedisJSONTaskState`, `SQLTaskState` |
+| `AtomicDagRunProtocol` (extends it) | `stage_close_dag_run_task()` (sync: it only stages) | `RedisTaskState`, `RedisJSONTaskState`, `SQLTaskState` |
 
 Staging the outcome write is about atomicity, not round trips — a task registered into its run's pending set whose outcome never posted leaves the run reporting `running` with a stuck task in it — so SQL implements it even though its `record_dag_run_task_terminal` is already a single transaction. Staging the pending→closed *move* puts a task's outcome and its close in one transaction, so a run can never count a task as closed without its outcome, or the reverse. SQL's staged close shares `_close_in_session` with the direct call, including the anchor-row lock on `dag_runs` that serialises concurrent closers. Its batch op returns `[removed, remaining]`, Redis's Lua shape, because `SQLTransactionBatch.execute()` returns one result per staged op the way a Redis pipeline does. `finalize_dag_run_task` checks the wide protocol; `record_terminal_task` checks the narrow one.
 

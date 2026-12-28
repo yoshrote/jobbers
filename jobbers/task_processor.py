@@ -476,6 +476,15 @@ class TaskProcessor:
                     else:
                         await self.handle_unexpected_exception(task, exc)
                 else:
+                    if task.dag_run_id is not None:
+                        # Saved with the COMPLETED write, cleared when the task closes out of
+                        # its run (finalize_dag_run_task): until then its post-processing has
+                        # not finished. If the worker dies in between, the Cleaner finds the
+                        # flag and marks the task CONTINUATION_FAILED, and a resume redoes the
+                        # post-processing from what is stored here, returned fan-out included.
+                        task.continuation_pending = True
+                        if dynamic_fanout is not None:
+                            task.pending_fanout = StoredFanOut.from_fanout(dynamic_fanout)
                     result_kept = await self.handle_success(task)
                 finally:
                     _current_task_cv.reset(_token)
@@ -797,7 +806,8 @@ class TaskProcessor:
         the stored results (and stored fan-out) are what post-processing works from. The
         task is STARTED while the redo runs, with a heartbeat, so a worker that dies
         midway leaves a task the Cleaner can mark stalled and a resume can retry. It ends
-        COMPLETED with the marker cleared, or CONTINUATION_FAILED again.
+        COMPLETED, with the marker cleared when it closes out of its run, or
+        CONTINUATION_FAILED again.
         """
         logger.info("Task %s: redoing its post-processing; its function already succeeded.", task.id)
         fanout = _stored_to_fanout(task.pending_fanout)
@@ -815,8 +825,11 @@ class TaskProcessor:
                     logger.warning("Task %s failed its redo after being marked stale; discarding.", task.id)
                     return task
             else:
-                task.continuation_pending = False
-                task.pending_fanout = None
+                if task.dag_run_id is None:
+                    task.continuation_pending = False
+                    task.pending_fanout = None
+                # A DAG task keeps both until it closes out of its run, as on a first
+                # attempt (see process): finalize_dag_run_task clears them with the close.
                 task.set_status(TaskStatus.COMPLETED)
                 if not await self.state_manager.task_state.save_task_if_status(task, TaskStatus.STARTED):
                     logger.warning("Task %s finished its redo after being marked stale; discarding.", task.id)

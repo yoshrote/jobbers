@@ -70,6 +70,7 @@ meter = metrics.get_meter(__name__)
 tasks_dead_lettered = meter.create_counter("tasks_dead_lettered", unit="1")
 stale_cancellations_published = meter.create_counter("stale_cancellations_published", unit="1")
 tasks_completed_after_stale = meter.create_counter("tasks_completed_after_stale", unit="1")
+frozen_continuations_marked = meter.create_counter("frozen_continuations_marked", unit="1")
 config_refreshes = meter.create_counter("config_refreshes", unit="1")
 
 # How often a process re-checks the shared config version before trusting its cached
@@ -388,6 +389,7 @@ class StateManager:
         *,
         stage_extra: Callable[[TransactionHandle], None] | None = None,
         saga_extra: Callable[[], Awaitable[None]] | None = None,
+        require: Callable[[Task], bool] | None = None,
     ) -> bool:
         """
         Save *task* if its stored status is still *expected*, recording its run outcome with it.
@@ -400,7 +402,8 @@ class StateManager:
         failure or cancel. *stage_extra* adds ops to the transaction; *saga_extra* runs
         after the save applies, for a write that cannot join it (saga mode, or a store on
         another datastore, such as a DLQ that does not share the task state's
-        connection). Returns whether the write applied.
+        connection). *require*, if given, must also accept the stored task. Returns
+        whether the write applied.
         """
         if self._atomic_state is not None:
             staged = False
@@ -411,13 +414,19 @@ class StateManager:
                     stage_extra(pipe)
                 staged = self._stage_outcome(pipe, task)
 
-            applied = await self._atomic_state.atomic_save_if_status(task, expected, _stage)
+            applied = await self._atomic_state.atomic_save_if_status(task, expected, _stage, require=require)
             if applied:
                 if saga_extra is not None:
                     await saga_extra()
                 if not staged:
                     await self._record_outcome(task)
             return applied
+        if require is not None:
+            # Saga mode has no stored-task guard: check first, then compare-and-set on the
+            # status, which leaves a window a real backend's transaction closes.
+            (stored,) = await self.task_state.get_tasks_bulk([task.id])
+            if stored is None or not require(stored):
+                return False
         applied = await self.task_state.save_task_if_status(task, expected)
         if applied:
             if saga_extra is not None:
@@ -456,9 +465,15 @@ class StateManager:
         cancel_queued_tasks: bool = False,
         clear_scheduled_and_dlq: bool = False,
         report_stranded_scheduled: bool = False,
+        frozen_continuation_age: dt.timedelta | None = None,
     ) -> None:
         """
         Clean up the state manager.
+
+        ``frozen_continuation_age`` marks CONTINUATION_FAILED every DAG task whose function
+        completed more than that long ago but whose post-processing never finished
+        (``_mark_frozen_continuations``): the stall check's counterpart for the part of a
+        task's lifetime after its function returns.
 
         ``sweep_in_progress_dag_runs`` lets ``completed_task_age`` also delete DAG runs
         that still have a task in flight. Meant for developer environments: a swept run's
@@ -511,6 +526,9 @@ class StateManager:
         if recover_orphaned_scheduled:
             clean_ops.append(self.task_scheduler.recover_orphans(now))
 
+        if frozen_continuation_age:
+            clean_ops.append(self._mark_frozen_continuations(now - frozen_continuation_age))
+
         if stale_time:
             # The heartbeat interval and DLQ policy are read off the task itself, copied
             # there from its TaskConfig by Task.attach_config: the Cleaner never imports
@@ -561,6 +579,49 @@ class StateManager:
                     await asyncio.gather(*stale_cancel_publishes)
 
         await asyncio.gather(*clean_ops)
+
+    async def _mark_frozen_continuations(self, completed_before: dt.datetime) -> None:
+        """
+        Mark CONTINUATION_FAILED each DAG task whose post-processing never finished.
+
+        A worker saves a DAG task COMPLETED with ``continuation_pending`` set, runs its
+        post-processing (successors, routers, fan-outs, joins, the scope close), then
+        closes it out of its run, clearing the flag in the same transaction. A task
+        still flagged long after it completed lost its worker in between: SIGKILL, an
+        out-of-memory kill, a lost machine, or a SIGTERM the worker could not finish
+        through. Nothing else would ever notice -- the task is not stuck, so the run
+        reports ``running`` and cannot be resumed, its successors never run, and the
+        sweep deletes the run once it is old, since a COMPLETED task is not in flight.
+
+        Marked CONTINUATION_FAILED, it is stuck like any failure: the run shows it, it
+        goes to the DLQ per its stored policy, and a resume redoes only the
+        post-processing, which is safe to redo. The write is guarded on the stored task
+        still being COMPLETED with the flag set, so a worker that was only slow and
+        closed the task in the meantime wins; one still running when this lands finds
+        its own close refused (``finalize_dag_run_task``) and leaves the task to a resume.
+        """
+        for stored in await self.task_state.get_frozen_continuations(completed_before):
+            task = stored.model_copy(deep=True)
+            completed = stored.completed_at.isoformat() if stored.completed_at else "an unknown time"
+            task.errors.append(
+                f"post_process did not finish: the task completed at {completed} but was never "
+                "closed out of its run (its worker was likely killed); marked by the Cleaner"
+            )
+            task.set_status(TaskStatus.CONTINUATION_FAILED)
+            applied = await self._save_failure(
+                task,
+                TaskStatus.COMPLETED,
+                needs_dlq=task.dead_letter_policy == DeadLetterPolicy.SAVE,
+                require=lambda current: current.continuation_pending,
+                report_lost=False,
+            )
+            if applied:
+                logger.warning(
+                    "Task %s completed at %s but its post-processing never finished; marked CONTINUATION_FAILED.",
+                    task.id,
+                    completed,
+                )
+                frozen_continuations_marked.add(1, {"queue": task.queue, "task": task.name})
 
     async def _drop_stale_indexes(self) -> None:
         """Drop RediSearch indexes from older schema generations across all adapters."""
@@ -687,7 +748,15 @@ class StateManager:
         needs_dlq = task.dead_letter_policy == DeadLetterPolicy.SAVE
         return await self._save_failure(task, expected, needs_dlq=needs_dlq)
 
-    async def _save_failure(self, task: Task, expected: TaskStatus, *, needs_dlq: bool) -> bool:
+    async def _save_failure(
+        self,
+        task: Task,
+        expected: TaskStatus,
+        *,
+        needs_dlq: bool,
+        require: Callable[[Task], bool] | None = None,
+        report_lost: bool = True,
+    ) -> bool:
         now = dt.datetime.now(dt.UTC)
         if self._atomic_state is not None and self._atomic_dlq is not None:
             atomic_dlq = self._atomic_dlq
@@ -696,17 +765,18 @@ class StateManager:
                 if needs_dlq:
                     atomic_dlq.stage_add(pipe, task, now)
 
-            applied = await self._save_if_status(task, expected, stage_extra=_stage_dlq)
+            applied = await self._save_if_status(task, expected, stage_extra=_stage_dlq, require=require)
         else:
 
             async def _add_to_dlq() -> None:
                 if needs_dlq:
                     await self.dead_queue.add_to_dlq(task, now)
 
-            applied = await self._save_if_status(task, expected, saga_extra=_add_to_dlq)
+            applied = await self._save_if_status(task, expected, saga_extra=_add_to_dlq, require=require)
         if not applied:
-            logger.warning("Task %s failed after being marked stale; discarding this result.", task.id)
-            tasks_completed_after_stale.add(1, {"queue": task.queue, "task": task.name})
+            if report_lost:
+                logger.warning("Task %s failed after being marked stale; discarding this result.", task.id)
+                tasks_completed_after_stale.add(1, {"queue": task.queue, "task": task.name})
             return False
         if needs_dlq:
             logger.info("Task %s sent to dead letter queue.", task.id)
@@ -2043,26 +2113,56 @@ class StateManager:
         if task.status in TaskStatus.stuck_statuses():
             # Recorded by the status write itself (_save_if_status), and only if it applied.
             return
-        if self._atomic_dag_run is None:
+        # The close is the end of the task's post-processing: clear the marker that says
+        # it has not finished, which the Cleaner's frozen-continuation check looks for
+        # (see clean(frozen_continuation_age=...)). Saved with the close, and only if the
+        # task is still stored COMPLETED: if the Cleaner already marked it
+        # CONTINUATION_FAILED, that verdict stands and a resume redoes what is missing.
+        task.continuation_pending = False
+        task.pending_fanout = None
+        if self._atomic_dag_run is None or self._atomic_state is None:
+            if not await self.task_state.save_task_if_status(task, TaskStatus.COMPLETED):
+                self._report_close_lost(task)
+                return
             await self.record_dag_run_task_terminal(task)
             await self.close_dag_run_task_and_sweep(task)
             return
         remaining = await self._record_terminal_and_close_atomic(task)
+        if remaining is None:
+            self._report_close_lost(task)
+            return
         await self._finish_dag_run_if_terminal(task, remaining)
 
-    async def _record_terminal_and_close_atomic(self, task: Task) -> int:
-        """
-        Fold record_dag_run_task_terminal + close_dag_run_task into one pipelined round trip.
+    def _report_close_lost(self, task: Task) -> None:
+        logger.warning(
+            "Task %s finished its post-processing after the Cleaner marked it CONTINUATION_FAILED; "
+            "leaving it for a resume, which redoes only what is missing.",
+            task.id,
+        )
+        tasks_completed_after_stale.add(1, {"queue": task.queue, "task": task.name})
 
-        Only called from finalize_dag_run_task for non-stuck tasks, so outcome is
-        always 'completed' here (stuck tasks return before reaching this path).
+    async def _record_terminal_and_close_atomic(self, task: Task) -> int | None:
+        """
+        Save the task, record its 'completed' outcome and close it out of its run, in one transaction.
+
+        Only called from finalize_dag_run_task for non-stuck tasks, so the outcome is
+        always 'completed' here. The save is a compare-and-set on COMPLETED; returns the
+        run's remaining pending count, or None if the task is no longer stored COMPLETED
+        (the Cleaner marked it CONTINUATION_FAILED), in which case nothing was written.
         """
         assert task.dag_run_id is not None  # noqa: S101
         assert self._atomic_dag_run is not None  # noqa: S101
-        pipe = self._atomic_dag_run.pipeline(transaction=True)
-        self._atomic_dag_run.stage_record_dag_run_task_terminal(pipe, task.dag_run_id, task.id, "completed")
-        await self._atomic_dag_run.stage_close_dag_run_task(pipe, task.dag_run_id, task.id)
-        results = await pipe.execute()
+        assert self._atomic_state is not None  # noqa: S101
+        dag_run = self._atomic_dag_run
+        dag_run_id = task.dag_run_id
+
+        def _stage(pipe: TransactionHandle) -> None:
+            dag_run.stage_record_dag_run_task_terminal(pipe, dag_run_id, task.id, "completed")
+            dag_run.stage_close_dag_run_task(pipe, dag_run_id, task.id)
+
+        results = await self._atomic_state.atomic_save_if_status_results(task, TaskStatus.COMPLETED, _stage)
+        if results is None:
+            return None
         close_result = cast("list[int]", results[-1])
         return int(close_result[1])
 

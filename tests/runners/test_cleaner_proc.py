@@ -25,6 +25,7 @@ def _make_args(**kwargs: object) -> argparse.Namespace:
         "cancel_queued_tasks": False,
         "clear_scheduled_and_dlq": False,
         "report_stranded_scheduled": False,
+        "frozen_continuation_age": None,
     }
     defaults.update(kwargs)
     return argparse.Namespace(**defaults)
@@ -53,6 +54,7 @@ async def test_cleaner_calls_state_manager_clean():
         cancel_queued_tasks=False,
         clear_scheduled_and_dlq=False,
         report_stranded_scheduled=False,
+        frozen_continuation_age=None,
     )
 
 
@@ -242,3 +244,26 @@ async def test_cleaner_passes_report_stranded_scheduled():
 
     _, kwargs = state_manager.clean.call_args
     assert kwargs["report_stranded_scheduled"] is True
+
+
+@pytest.mark.asyncio
+async def test_cleaner_passes_frozen_continuation_age():
+    state_manager = MagicMock()
+    state_manager.clean = AsyncMock()
+    age = dt.timedelta(seconds=600)
+
+    args = _make_args(frozen_continuation_age=age)
+
+    with patch("jobbers.db.init_state_manager", return_value=state_manager):
+        await cleaner(args)
+
+    _, kwargs = state_manager.clean.call_args
+    assert kwargs["frozen_continuation_age"] == age
+
+
+def test_frozen_continuation_age_parses_seconds():
+    from jobbers.runners.cleaner_proc import parser
+
+    assert parser.parse_args(["--frozen-continuation-age", "600"]).frozen_continuation_age == dt.timedelta(
+        seconds=600
+    )

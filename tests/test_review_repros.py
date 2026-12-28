@@ -4,10 +4,8 @@ Reproductions of the code-review findings on ``decision-nodes`` (findings 1-6).
 Each test drives the failure scenario the review describes through the worker's own entry
 point (``TaskProcessor.process``/``run``) against real backends (``state_manager_real_ta``:
 RedisTaskState over FakeRedis; ``state_manager_sql``: the SQL adapters over SQLite), and
-asserts the behaviour that should hold. Findings 1-6 and 8 are fixed; their tests stay
-as regression tests. See "Review follow-up" in ``.claude/plans/decision-nodes-review-fixes.md``.
-Finding 7 is not fixed yet: its test is marked ``xfail(strict=True)``, so the suite stays
-green and a fix shows up as an unexpected pass.
+asserts the behaviour that should hold. All eight are fixed; the tests stay as regression
+tests. See "Review follow-up" in ``.claude/plans/decision-nodes-review-fixes.md``.
 """
 
 from __future__ import annotations
@@ -52,10 +50,6 @@ RESULTS: dict[str, dict[str, Any]] = {}
 SM: list[Any] = []
 # What each misbehaving task does on its first call; later calls succeed.
 FIRST_CALL: dict[str, str] = {}
-
-
-def _xfail(finding: int, why: str) -> pytest.MarkDecorator:
-    return pytest.mark.xfail(strict=True, reason=f"review finding {finding}: {why}")
 
 
 async def _cleaner_stalls(sm, task_id: ULID) -> None:
@@ -435,19 +429,19 @@ async def test_a_dlq_resubmit_after_a_resume_does_not_run_the_task_again(sm):
     assert (await _get(sm, a.id)).status == TaskStatus.COMPLETED, "the completed task was queued to run again"
 
 
-# ── finding 7: a SIGTERM during a completed task's follow-on work loses that work ──────
+# ── finding 7: a SIGTERM during a completed task's follow-on work leaves it resumable ──
 
 
-@_xfail(7, "the CancelledError escapes post_process; the task stays COMPLETED, never closed, never stuck")
 @pytest.mark.asyncio
 async def test_a_sigterm_during_post_processing_leaves_the_run_resumable(sm):
     """
     The worker is told to stop while submitting a completed task's successor.
 
     The function's work is done and saved COMPLETED, but its successor was never
-    submitted. Whatever the worker does on the way out, the run must not be left
-    claiming to be running with nothing able to finish it: the task should be stuck
-    (resumable), and a resume should submit the successor without calling the function.
+    submitted. The run must not be left claiming to be running with nothing able to
+    finish it: the Cleaner's frozen-continuation check marks the task stuck
+    (CONTINUATION_FAILED), and a resume submits the successor without calling the
+    function. See tests/test_frozen_continuations.py for the rest of that check.
     """
     dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(ONE), name="t")
 
@@ -462,6 +456,7 @@ async def test_a_sigterm_during_post_processing_leaves_the_run_resumable(sm):
         del sm.submit_in_scope
 
     assert "second" not in await _by_name(sm, dag_run_id)  # the follow-on work was lost
+    await sm.clean(frozen_continuation_age=dt.timedelta(microseconds=1))
     stored = await _get(sm, a.id)
     assert stored.status in TaskStatus.stuck_statuses(), f"stored {stored.status}: nothing can resume it"
     assert (await sm.can_resume_dag_run(dag_run_id)).resumable
