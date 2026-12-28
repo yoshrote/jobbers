@@ -137,45 +137,6 @@ async def test_stage_init_fan_in_creates_members(session_factory):
     assert set(await state.get_fan_in_members(dag_run_id, fan_in_key)) == predecessor_ids
 
 
-# ── clean ─────────────────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_clean_max_queue_age_removes_old_tasks(session_factory):
-    """clean(max_queue_age) removes tasks submitted at or before the cutoff."""
-    state = SQLTaskState(session_factory)
-    submit = SQLTaskSubmit(session_factory)
-    await submit.submit_task(make_task(ULID1, submitted_at=FROZEN_TIME - dt.timedelta(days=2)))
-    await submit.submit_task(make_task(ULID2, submitted_at=FROZEN_TIME))
-    await state.clean(queues={"default"}, now=FROZEN_TIME, max_queue_age=FROZEN_TIME - dt.timedelta(days=1))
-    ids = {t.id for t in await state.get_all_tasks(TaskPagination(queue="default"))}
-    assert ULID1 not in ids
-    assert ULID2 in ids
-
-
-@pytest.mark.asyncio
-async def test_clean_min_queue_age_removes_recent_tasks(session_factory):
-    """clean(min_queue_age) removes tasks submitted at or after the floor."""
-    state = SQLTaskState(session_factory)
-    submit = SQLTaskSubmit(session_factory)
-    await submit.submit_task(make_task(ULID1, submitted_at=FROZEN_TIME - dt.timedelta(days=10)))
-    await submit.submit_task(make_task(ULID2, submitted_at=FROZEN_TIME))
-    await state.clean(queues={"default"}, now=FROZEN_TIME, min_queue_age=FROZEN_TIME - dt.timedelta(days=1))
-    ids = {t.id for t in await state.get_all_tasks(TaskPagination(queue="default"))}
-    assert ULID1 in ids
-    assert ULID2 not in ids
-
-
-@pytest.mark.asyncio
-async def test_clean_noop_when_no_age_params(session_factory):
-    """clean() with no age params is a no-op; all tasks remain."""
-    state = SQLTaskState(session_factory)
-    submit = SQLTaskSubmit(session_factory)
-    await submit.submit_task(make_task())
-    await state.clean(queues={"default"}, now=dt.datetime.now(dt.UTC))
-    assert await state.task_exists(ULID1)
-
-
 # ── close_dag_run_task ────────────────────────────────────────────────────────
 #
 # Decreasing-count/idempotency protocol behaviour is covered once, against all

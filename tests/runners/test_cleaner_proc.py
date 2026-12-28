@@ -15,14 +15,14 @@ def _make_args(**kwargs: object) -> argparse.Namespace:
     defaults = {
         "static_config": None,
         "rate_limit_age": None,
-        "min_queue_age": None,
-        "max_queue_age": None,
         "stale_time": None,
         "dlq_age": None,
         "completed_task_age": None,
         "recover_orphaned_scheduled": False,
         "drop_stale_indexes": False,
         "clean_orphaned_dlq": False,
+        "sweep_in_progress_dag_runs": False,
+        "cancel_queued_tasks": False,
     }
     defaults.update(kwargs)
     return argparse.Namespace(**defaults)
@@ -41,14 +41,14 @@ async def test_cleaner_calls_state_manager_clean():
 
     state_manager.clean.assert_called_once_with(
         rate_limit_age=None,
-        min_queue_age=None,
-        max_queue_age=None,
         stale_time=None,
         dlq_age=None,
         completed_task_age=None,
         recover_orphaned_scheduled=False,
         drop_stale_indexes=False,
         clean_orphaned_dlq=False,
+        sweep_in_progress_dag_runs=False,
+        cancel_queued_tasks=False,
     )
 
 
@@ -153,6 +153,43 @@ async def test_cleaner_passes_clean_orphaned_dlq():
 
     _, kwargs = state_manager.clean.call_args
     assert kwargs["clean_orphaned_dlq"] is True
+
+
+@pytest.mark.asyncio
+async def test_cleaner_passes_sweep_in_progress_dag_runs():
+    state_manager = MagicMock()
+    state_manager.clean = AsyncMock()
+
+    args = _make_args(sweep_in_progress_dag_runs=True)
+
+    with patch("jobbers.db.init_state_manager", return_value=state_manager):
+        await cleaner(args)
+
+    _, kwargs = state_manager.clean.call_args
+    assert kwargs["sweep_in_progress_dag_runs"] is True
+
+
+@pytest.mark.asyncio
+async def test_cleaner_passes_cancel_queued_tasks():
+    state_manager = MagicMock()
+    state_manager.clean = AsyncMock()
+
+    args = _make_args(cancel_queued_tasks=True)
+
+    with patch("jobbers.db.init_state_manager", return_value=state_manager):
+        await cleaner(args)
+
+    _, kwargs = state_manager.clean.call_args
+    assert kwargs["cancel_queued_tasks"] is True
+
+
+def test_cleaner_rejects_removed_queue_age_flags():
+    """--min-queue-age / --max-queue-age are gone: they stranded queued tasks (see --cancel-queued-tasks)."""
+    from jobbers.runners.cleaner_proc import parser
+
+    for flag in ("--min-queue-age", "--max-queue-age"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([flag, "0"])
 
 
 # ── run() otel shutdown ───────────────────────────────────────────────────────

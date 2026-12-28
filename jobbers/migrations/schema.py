@@ -2,7 +2,19 @@
 
 from __future__ import annotations
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, MetaData, String, Table, Text
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+)
 
 metadata = MetaData()
 
@@ -74,6 +86,10 @@ tasks = Table(
     Column("dag_callbacks", Text, nullable=False, default="[]"),
     # The fan-out arm instance the task belongs to (Task.scope_id); NULL at a run's top level.
     Column("scope_id", String(26), nullable=True),
+    # Copies of the registered TaskConfig's values (Task.attach_config), so the Cleaner can
+    # detect stalls without importing the task module. Seconds; NULL means no heartbeat check.
+    Column("max_heartbeat_interval", Float, nullable=True),
+    Column("dead_letter_policy", String, nullable=False, server_default="none"),
 )
 
 Index("idx_tasks_queue_submitted", tasks.c.queue, tasks.c.submitted_at)
@@ -107,9 +123,13 @@ task_fan_in = Table(
     Column("task_id", String(26), nullable=False, primary_key=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("completed", Boolean, nullable=False, server_default="0"),
+    # The run the join belongs to, so clean_dag_runs can delete its rows with the run's.
+    # fan_in_key alone is already unique; this is for cleanup, not lookup.
+    Column("dag_run_id", String(26), nullable=True),
 )
 
 Index("idx_task_fan_in_created", task_fan_in.c.created_at)
+Index("idx_task_fan_in_dag_run", task_fan_in.c.dag_run_id)
 
 # Pure lock anchor, one row per fan_in_key, holding no data of its own -- mirrors
 # rate_limit_anchors below. task_fan_in has no natural one-row-per-fan_in_key anchor
@@ -119,7 +139,10 @@ fan_in_anchors = Table(
     "fan_in_anchors",
     metadata,
     Column("fan_in_key", String, primary_key=True),
+    Column("dag_run_id", String(26), nullable=True),  # for clean_dag_runs, as on task_fan_in
 )
+
+Index("idx_fan_in_anchors_dag_run", fan_in_anchors.c.dag_run_id)
 
 dag_runs = Table(
     "dag_runs",

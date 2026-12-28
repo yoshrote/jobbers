@@ -123,6 +123,8 @@ Three router types in `jobbers/models/router.py` and `models/dag.py` keep the cl
 
 ## Task Registration
 
+`Task.attach_config()` is the one way a `TaskConfig` gets onto a task (validation at submit, and the worker at the start of every attempt). It also copies `max_heartbeat_interval` and `dead_letter_policy` onto the stored task, because the Cleaner, which never imports the task module, reads them from there for stall detection. Don't assign `task.task_config` directly.
+
 ```python
 from jobbers.registry import register_task
 from jobbers.models.task_config import BackoffStrategy, DeadLetterPolicy
@@ -216,14 +218,15 @@ Each fan-out **arm instance** is a scope: `Task.scope_id`, minted per arm when a
 - **The fan-out's id is its collector's id.** The collector keeps its spec id (only arms get fresh ids): `submit_dag` initialises any join downstream of a collector with that id.
 - **Stuck tasks never close** out of their scope, as out of the run: an arm with a failed task holds its collector until the run is resumed. That is what keeps runs resumable; see "When an arm fails" in `docs/dag-composition.md`.
 - **The top level of a run has no scope** (`scope_id=None`): the run's own pending set tracks it, and no scope operation is called for it.
-- **Storage.** Redis: seven flat per-run keys (`DAG_RUN_SCOPE_*`, `DAG_RUN_FANOUTS` in `_shared.py`) and three Lua scripts (register, close-and-cascade, reopen). SQL: `dag_fanouts`, `dag_scopes`, `dag_scope_members`, `dag_scope_terminals`, with the scope row locked `FOR UPDATE` as the close mutex. Each run records `tracking_version` (`DAG_RUN_TRACKING_VERSION`) when it is created -- on every metadata path, including the submit Lua scripts, which take it from the Python constant via a `__TRACKING_VERSION__` placeholder.
+- **Storage.** Redis: seven flat per-run keys (`DAG_RUN_SCOPE_*`, `DAG_RUN_FANOUTS` in `_shared.py`) and three Lua scripts (register, close-and-cascade, reopen). SQL: `dag_fanouts`, `dag_scopes`, `dag_scope_members`, `dag_scope_terminals`, with the scope row locked `FOR UPDATE` as the close mutex. They are part of the `task_state` table group (see SQL Schema below). Each run records `tracking_version` (`DAG_RUN_TRACKING_VERSION`) when it is created -- on every metadata path, including the submit Lua scripts, which take it from the Python constant via a `__TRACKING_VERSION__` placeholder.
+- **Lifetime: no TTL by default; the Cleaner owns it.** Fan-in and scope tracking live exactly as long as the run's index: `clean_dag_runs` (`--completed-task-age`) deletes them with it, and skips any run with a pending task still active (`dag_run_in_progress` in `models/dag.py`, over the pending tasks' statuses, never the run's stored status) so in-flight tracking is never swept; stuck tasks, a still-`UNSUBMITTED` pre-saved collector and pending ids with no blob don't count. The Cleaner's `--sweep-in-progress-dag-runs` (developer environments) skips the check. SQL's `task_fan_in`/`fan_in_anchors` carry `dag_run_id` for that delete. `fan_in_ttl` is an opt-in bound (default `None`); on Redis, "no expiry" is written as an effectively infinite TTL (`_NO_EXPIRY_SECONDS`) rather than a persistent key, so the NX/GT extend-only rule also covers runs mixing set and unset ttls (EXPIRE NX on a persistent key would shrink it). A resume calls `refresh_dag_run_fan_in_ttl(ttl=None)`, lifting any bound.
 - **One entry point, one version check.** Every scope operation goes through `StateManager` (`init_fanout`, `register_scope_tasks`/`submit_in_scope`, `close_scope_task`, `get_fanout_terminals`, `reopen_scope_task`), each starting with `require_scope_tracking`. The current version proceeds; a missing or unknown one raises `UnsupportedDagRunTrackingError` -- there is no legacy path. That method is where a future tracking version would branch. Checked once per run per process (bounded cache). A fan-out that starts its own run passes `new_run=True`, since its run does not exist until its arms are submitted.
 - **Error paths are conditional, like router branches.** The parser tags nodes on an error path, so a join mixing one with other predecessors is a parse error rather than a set silently sized without it. Joins *inside* an error path are initialised when the path fires (`post_process_error`), like a routed branch's when chosen, so a handler re-fired after a resume fires them again; SQL's `init_fan_in` resets existing rows to match Redis's overwrite.
 - **An edge from a dispatcher means "after the dispatcher"**, like any other edge. `B --> J` beside `B ==> X` runs J as soon as B completes, alongside the fan-out; to wait for the fan-out, start the edge at the collector.
 
 `StateManager.record_terminal_task` is what writes a task that is terminal before it exists: `save_task` alone is not enough, because DAG-run membership is a side effect of *enqueueing*, so it also calls `TaskStateProtocol.register_dag_run_task`. Full reasoning in [.claude/plans/router-failure-placeholder-design.md](.claude/plans/router-failure-placeholder-design.md).
 
-`DagRunStatus.DEGRADED` ("every task succeeded but a router fell back") is counted in its own `degraded_count`, never in `failed_count`, so "this run has a failed task" keeps meaning that. Precedence is `failed` > `degraded` > `complete` > `running`; `mark_dag_run_complete` must not clobber it on the run's last close. **Existing SQL deployments need `ALTER TABLE dag_runs ADD COLUMN degraded_count INTEGER NOT NULL DEFAULT 0`** — `run_migrations` uses `metadata.create_all`, which creates tables but does not alter them.
+`DagRunStatus.DEGRADED` ("every task succeeded but a router fell back") is counted in its own `degraded_count`, never in `failed_count`, so "this run has a failed task" keeps meaning that. Precedence is `failed` > `degraded` > `complete` > `running`; `mark_dag_run_complete` must not clobber it on the run's last close.
 
 ## Adapter Architecture
 
@@ -328,6 +331,12 @@ Config file format (`routing.json`):
   "roles": {"default": ["default"]}
 }
 ```
+
+## SQL Schema
+
+Tables are defined in `jobbers/migrations/schema.py` and created by `run_migrations` (`metadata.create_all`, idempotent). Production callers — `jobbers_migrate` and `db.py` — always pass `features` from `needed_sql_features()`, which creates only the tables in the `TABLE_GROUPS` entries for backends set to `sql`. **A new table must be added to its `TABLE_GROUPS` entry**, or it is never created outside tests (which mostly call `run_migrations(features=None)`, creating everything). `test_every_table_belongs_to_exactly_one_feature_group` enforces this.
+
+`create_all` creates missing tables but never alters existing ones; schema changes to an existing table are not migrated.
 
 ## Key Environment Variables
 

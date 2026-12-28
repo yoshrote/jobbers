@@ -239,7 +239,7 @@ Resume depends on state that the Cleaner will eventually prune, so it isn't avai
 | `dag_run_not_found_or_expired` | The run's index was never found, or was pruned by `clean_dag_runs`. |
 | `task_history_incomplete` | The run's index survived, but at least one sibling task's stored blob was pruned by `clean_terminal_tasks` (see `--completed-task-age` in the [operations guide](operations.md#cleaner)). |
 | `no_stuck_tasks` | Every task is still active or already succeeded — nothing to retry. |
-| `fan_in_tracking_expired` | The run uses fan-in and its shared tracking hash has outlived its `fan_in_ttl` (see [dag-composition.md](dag-composition.md) on fan-in TTLs). |
+| `fan_in_tracking_expired` | The run opted into a `fan_in_ttl` and its fan-in or scope tracking has outlived it (see [§ Fan-in tracking lives as long as the run](#fan-in-tracking-lives-as-long-as-the-run)). Never reported for a run without a `fan_in_ttl`. |
 
 Tasks configured with `cleanup_on` that matches a terminal status are deleted as soon as they reach it (see [The Cleaner in README.md](../README.md#the-cleaner)) — a run built entirely from such tasks may lose resumability faster than one relying solely on the Cleaner's age-based sweep.
 
@@ -299,9 +299,11 @@ The setting that actually bounds your resume window is the Cleaner's age-based `
 
 A hung task blocks everything waiting on it — most acutely a fan-in collector, which won't fire until every predecessor reaches a terminal status. Without `max_heartbeat_interval` configured, a hung `STARTED` task has no path to a terminal status at all until something else intervenes (SIGTERM, a manual cancel) — Cleaner-driven stall detection is what turns it into `STALLED`, a resumable stuck status that shows up in `resume-check` and gives you a way out. Set `max_heartbeat_interval` on any DAG task type whose function might legitimately run long, especially fan-in predecessors — without a heartbeat, "hung" and "still working" are indistinguishable from outside the task.
 
-### `fan_in_ttl` bounds the resume window for dynamic fan-out
+### Fan-in tracking lives as long as the run
 
-Static fan-in (two or more `-->` edges into the same node) tracks predecessors permanently until they all resolve — no TTL to worry about. Dynamic fan-out (a `DynamicFanOut` return value, or a `==>` mermaid edge) is different: its fan-in tracking hash expires after `fan_in_ttl` (default `86400` seconds / 24h) regardless of whether the arms have resolved. If an arm stalls and nobody resumes the run within that window, `resume-check` starts reporting `fan_in_tracking_expired` (§4) even though the task history itself may still be intact. If your operational process for noticing and resuming a stuck fan-out run might take longer than a day, raise `fan_in_ttl` on the `DynamicFanOut(...)` call or the `==>` callback accordingly — see [dag-composition.md](dag-composition.md) for where it's set.
+A run's fan-in and fan-out-scope tracking has no expiry of its own. The Cleaner's `clean_dag_runs` (run under `--completed-task-age`) removes it together with the run's index, so tracking is never gone while the run is still visible. A run that still has a task in flight (`submitted`, `started` or `scheduled`) is never aged out, however old, because deleting its tracking would strand that task's joins and collector. This goes by the tasks, not the run's status: a `partial_failure` or `cancelling` run whose other branches are still running is kept too. Once nothing is in flight, and every task left is stuck (`failed`, `stalled`, `cancelled`, `dropped`) or a collector still waiting on stuck arms, the run is waiting for a resume rather than making progress, so it ages out like a finished run. Your resume window for it is `--completed-task-age`, counted from when the run was submitted. In a developer environment, `--sweep-in-progress-dag-runs` drops the in-flight check and ages runs out on submission time alone.
+
+`fan_in_ttl` on a `DynamicFanOut(...)` call or a `==>` callback is an opt-in upper bound on top of that. It defaults to `None` (no bound). When it is set, the run's tracking expires after that many seconds whatever state the arms are in, and `resume-check` then reports `fan_in_tracking_expired` (§4). A resume lifts the bound, handing the tracking back to the Cleaner. Only set it if you want a hard limit on how long a fan-out run can take.
 
 ### `on_shutdown` and retry policy
 

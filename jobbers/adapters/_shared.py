@@ -40,8 +40,7 @@ from opentelemetry import metrics
 from redis.exceptions import WatchError
 from ulid import ULID
 
-from jobbers.constants import TIME_ZERO
-from jobbers.models.dag import ScopeCloseResult
+from jobbers.models.dag import ScopeCloseResult, dag_run_in_progress
 from jobbers.models.task_status import TaskStatus
 
 if TYPE_CHECKING:
@@ -56,6 +55,27 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 tasks_missing_data = metrics.get_meter(__name__).create_counter("tasks_missing_data", unit="1")
+
+# Fan-in and scope tracking lives as long as its run: clean_dag_runs deletes it with the
+# run's index, so it needs no expiry of its own. ``fan_in_ttl`` is an opt-in bound on top.
+# "No expiry" (ttl=None) is written as an effectively infinite TTL rather than as a
+# persistent key, so one extend-only rule covers a run that mixes finite and unset ttls:
+# EXPIRE NX would put a finite TTL on a persistent key, shrinking it.
+_NO_EXPIRY_SECONDS = 100 * 365 * 86400
+
+
+def _stage_extend_expiry(pipe: Any, keys: list[str], ttl: int | None, *, first_set: bool) -> None:
+    """
+    Stage an extend-only expiry of *ttl* seconds (None: no expiry) on each of *keys*.
+
+    With *first_set*, a key with no expiry yet gets one (NX); GT then only ever extends,
+    so a shorter ttl from a later fan-out or refresh never cuts short an earlier one's.
+    """
+    seconds = _NO_EXPIRY_SECONDS if ttl is None else ttl
+    for key in keys:
+        if first_set:
+            pipe.expire(key, seconds, nx=True)
+        pipe.expire(key, seconds, gt=True)
 
 
 class SharedTaskAdapterMixin(ABC):
@@ -260,7 +280,9 @@ class SharedTaskAdapterMixin(ABC):
         """Return details for a DAG run, or None if not registered."""
 
     @abstractmethod
-    async def clean_dag_runs(self, now: dt.datetime, max_age: dt.timedelta) -> None:
+    async def clean_dag_runs(
+        self, now: dt.datetime, max_age: dt.timedelta, *, include_in_progress: bool = False
+    ) -> None:
         """Remove DAG run index entries and all their per-run structures older than ``max_age``."""
 
     @abstractmethod
@@ -434,6 +456,33 @@ class SharedTaskAdapterMixin(ABC):
     def _decode_task(self, task_id: ULID, raw: Any) -> Task:
         return self.unpack(task_id, raw)
 
+    async def _dag_runs_in_progress(self, dag_run_ids: list[ULID]) -> set[ULID]:
+        """
+        Return the runs among *dag_run_ids* that still have a task in flight.
+
+        Reads each run's pending set, then the status of every pending task, and applies
+        ``dag_run_in_progress``. Two batched round trips, whatever the number of runs.
+        """
+        if not dag_run_ids:
+            return set()
+        read = self.data_store.pipeline(transaction=False)
+        for dag_run_id in dag_run_ids:
+            read.smembers(self.DAG_RUN_PENDING(dag_run_id=dag_run_id))
+        pending_sets = cast("list[set[bytes]]", await read.execute())
+        members = [
+            (dag_run_id, ULID.from_bytes(raw))
+            for dag_run_id, pending in zip(dag_run_ids, pending_sets, strict=True)
+            for raw in pending
+        ]
+        if not members:
+            return set()
+        raws = await self._fetch_task_data_bulk([task_id for _, task_id in members])
+        statuses: dict[ULID, list[TaskStatus | None]] = {}
+        for (dag_run_id, task_id), raw in zip(members, raws, strict=True):
+            status = self._decode_task(task_id, raw).status if raw else None
+            statuses.setdefault(dag_run_id, []).append(status)
+        return {dag_run_id for dag_run_id, sts in statuses.items() if dag_run_in_progress(sts)}
+
     async def clean_terminal_tasks(self, now: dt.datetime, max_age: dt.timedelta) -> None:
         """Delete blobs, heartbeat entries, and type-index members for old terminal tasks."""
         terminal_statuses = TaskStatus.terminal_statuses()
@@ -573,7 +622,7 @@ class SharedTaskAdapterMixin(ABC):
         dag_run_id: ULID,
         fan_in_key: str,
         predecessor_ids: set[ULID],
-        ttl: int = 86400,
+        ttl: int | None = None,
     ) -> None:
         """Queue fan-in initialisation commands onto *pipe* without executing."""
         p: Any = pipe
@@ -583,21 +632,17 @@ class SharedTaskAdapterMixin(ABC):
         for pid in predecessor_ids:
             pending_fields[f"pending:{fan_in_key}:{pid}"] = "1"
         p.hset(fanin_key, mapping=pending_fields)
-        # Both hashes are shared by every collector registered under this dag_run_id.
-        # NX sets the expiry the first time the key is created; GT then only ever
-        # extends it on later calls, so a later collector's shorter ttl can never
-        # shrink the expiry out from under an earlier, still-pending collector's
-        # tracking data (plain EXPIRE would overwrite, not extend).
-        p.expire(fanin_key, ttl, nx=True)
-        p.expire(fanin_key, ttl, gt=True)
+        # Both hashes are shared by every collector registered under this dag_run_id, so
+        # the expiry only ever extends: a later collector's shorter ttl must never shrink
+        # it out from under an earlier, still-pending collector (plain EXPIRE would).
+        _stage_extend_expiry(p, [fanin_key], ttl, first_set=True)
         p.hset(members_key, fan_in_key, json.dumps([str(pid) for pid in predecessor_ids]))
         # Members data must outlive the countdown by a margin so get_fan_in_members
         # can still succeed even if read right as the countdown key expires.
-        p.expire(members_key, ttl * 2, nx=True)
-        p.expire(members_key, ttl * 2, gt=True)
+        _stage_extend_expiry(p, [members_key], None if ttl is None else ttl * 2, first_set=True)
 
     async def init_fan_in(
-        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID], ttl: int = 86400
+        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID], ttl: int | None = None
     ) -> None:
         """Pre-populate a fan-in countdown and its permanent member list."""
         pipe = self.data_store.pipeline(transaction=True)
@@ -622,13 +667,15 @@ class SharedTaskAdapterMixin(ABC):
 
     async def dag_run_fan_in_alive(self, dag_run_id: ULID) -> bool:
         """
-        Whether this run's fan-in or scope tracking is still present (not TTL-expired).
+        Whether this run's fan-in or scope tracking is still present (not swept or TTL-expired).
 
         One DAG_RUN_FANIN hash covers every explicit join in the run, and one
         DAG_RUN_SCOPE_META hash every fan-out arm instance, so two EXISTS checks answer
         "has this run's tracking expired" whatever its shape. A run whose fan-outs have no
         join has scope tracking only. Used by StateManager.can_resume_dag_run to detect a
-        run that's been stuck longer than its TTL before attempting to resume it.
+        run whose tracking is gone before attempting to resume it. With no ``fan_in_ttl``
+        (the default) tracking only goes with the run's index, which get_dag_run already
+        reports; this check matters when a run opted into a ttl.
         """
         return bool(
             await self.data_store.exists(
@@ -636,18 +683,26 @@ class SharedTaskAdapterMixin(ABC):
             )
         )
 
-    async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int = 86400) -> None:
+    async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int | None = None) -> None:
         """
         Extend (never shrink) this run's fan-in tracking TTL ahead of a resume.
 
-        No-op if the keys don't exist -- EXPIRE on a missing key is a harmless 0-return,
-        matching stage_init_fan_in's own NX/GT-only-extends convention.
+        ``ttl=None`` lifts any opt-in expiry, leaving the tracking to the Cleaner. No-op if
+        the keys don't exist -- EXPIRE on a missing key is a harmless 0-return.
         """
         pipe = self.data_store.pipeline(transaction=False)
-        pipe.expire(self.DAG_RUN_FANIN(dag_run_id=dag_run_id), ttl, gt=True)
-        pipe.expire(self.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id), ttl * 2, gt=True)
-        for key in self._scope_keys(dag_run_id):
-            pipe.expire(key, ttl, gt=True)
+        _stage_extend_expiry(
+            pipe,
+            [self.DAG_RUN_FANIN(dag_run_id=dag_run_id), *self._scope_keys(dag_run_id)],
+            ttl,
+            first_set=False,
+        )
+        _stage_extend_expiry(
+            pipe,
+            [self.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id)],
+            None if ttl is None else ttl * 2,
+            first_set=False,
+        )
         await pipe.execute()
 
     # -- arm-instance scopes ---------------------------------------------------
@@ -672,7 +727,7 @@ class SharedTaskAdapterMixin(ABC):
             self.DAG_RUN_SCOPE_FIRED_BY(dag_run_id=dag_run_id),
         ]
 
-    async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int = 86400) -> None:
+    async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None) -> None:
         """Record a dispatching fan-out and its instance scopes in one transaction (see TaskStateProtocol)."""
         pipe: Any = self.data_store.pipeline(transaction=True)
         fanout_id = str(fanout.fanout_id)
@@ -694,11 +749,8 @@ class SharedTaskAdapterMixin(ABC):
                 args=[str(fanout.parent_scope_id), str(fanout.registrant), "", fanout_id],
                 client=pipe,
             )
-        # NX sets the expiry the first time a key is created; GT only ever extends it, so
-        # a later fan-out's shorter ttl cannot cut short an earlier one's (as for fan-in).
-        for key in self._scope_keys(dag_run_id):
-            pipe.expire(key, ttl, nx=True)
-            pipe.expire(key, ttl, gt=True)
+        # Extend-only, as for fan-in: a later fan-out's shorter ttl cannot cut short an earlier one's.
+        _stage_extend_expiry(pipe, self._scope_keys(dag_run_id), ttl, first_set=True)
         await pipe.execute()
 
     async def register_scope_tasks(
@@ -814,38 +866,6 @@ class SharedTaskAdapterMixin(ABC):
     async def task_exists(self, task_id: ULID) -> bool:
         does_exists: int = await self.data_store.exists(self.TASK_DETAILS(task_id=task_id))
         return does_exists == 1
-
-    async def clean(
-        self,
-        queues: set[str],
-        now: dt.datetime,
-        min_queue_age: dt.datetime | None = None,
-        max_queue_age: dt.datetime | None = None,
-    ) -> None:
-        """Remove queue entries within a time range."""
-        if max_queue_age or min_queue_age:
-            earliest_time = min_queue_age or TIME_ZERO
-            latest_time = max_queue_age or now
-            for queue in queues:
-                pipe = self.data_store.pipeline(transaction=True)
-                if earliest_time <= latest_time:
-                    pipe.zremrangebyscore(
-                        self.TASKS_BY_QUEUE(queue=queue),
-                        min=earliest_time.timestamp(),
-                        max=latest_time.timestamp(),
-                    )
-                else:
-                    pipe.zremrangebyscore(
-                        self.TASKS_BY_QUEUE(queue=queue),
-                        min=0,
-                        max=earliest_time.timestamp(),
-                    )
-                    pipe.zremrangebyscore(
-                        self.TASKS_BY_QUEUE(queue=queue),
-                        min=latest_time.timestamp(),
-                        max=now.timestamp(),
-                    )
-                await pipe.execute()
 
     async def _add_task_to_results(self, task_id: ULID, results: list[Task]) -> list[Task]:
         task = await self.get_task(task_id)

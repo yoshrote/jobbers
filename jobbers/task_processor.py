@@ -341,8 +341,8 @@ def build_router_placeholder(
         dag_run_id=parent.dag_run_id,
         dag_run_name=parent.dag_run_name,
         scope_id=parent.scope_id,
-        task_config=get_task_config(RERUN_ROUTER_TASK, 0),
     )
+    placeholder.attach_config(get_task_config(RERUN_ROUTER_TASK, 0))
     placeholder.errors.append(str(exc))
     placeholder.submitted_at = dt.datetime.now(dt.UTC)
     placeholder.set_status(TaskStatus.COMPLETED if fell_back else TaskStatus.FAILED)
@@ -411,7 +411,7 @@ class TaskProcessor:
     async def process(self, task: Task) -> Task:
         """Process the task and return the result."""
         logger.debug("Task %s details: %s", task.id, task)
-        task.task_config = get_task_config(task.name, task.version)
+        task.attach_config(get_task_config(task.name, task.version))
         ex: BaseException | None = None
 
         dynamic_fanout: DynamicFanOut | None = None
@@ -546,7 +546,7 @@ class TaskProcessor:
         # and trigger cleanup before its own arms exist.
         #
         # Only terminal statuses close the task out of DAG-run tracking. A task
-        # that is retrying (SCHEDULED / UNSUBMITTED) is not done — closing it here
+        # that is retrying (SCHEDULED, or SUBMITTED again for an immediate retry) is not done — closing it here
         # would desync the DAG-run pending counter and could trigger the sibling
         # sweep while this task is still going to run again.
         if task.status in TaskStatus.terminal_statuses():
@@ -935,7 +935,7 @@ class TaskProcessor:
         parent: Task,
         arms: list[tuple[int, DAGNode]],
         collector: DAGNode,
-        ttl: int,
+        ttl: int | None,
         *,
         registrant: ULID | None,
     ) -> None:

@@ -513,9 +513,9 @@ The graph must be a **DAG** — no cycles. Jobbers does not detect cycles at bui
 
 ### Fan-In Key Lifetime
 
-Fan-in tracking sets are created with a TTL (default 24 hours for dynamic fan-out; permanent for static DAGs until all predecessors complete). If a predecessor task is abandoned without reaching a terminal status within the TTL, the collector will never fire. Use heartbeat monitoring and the Cleaner process to detect stalled tasks early.
+Fan-in and fan-out-scope tracking is stored per DAG run (a fixed set of `dag-run:{id}:*` keys on Redis, or rows carrying `dag_run_id` on SQL). It has no expiry of its own. The Cleaner's `clean_dag_runs` (`--completed-task-age`) removes it together with the run, and never removes a run that still has a task `submitted`, `started` or `scheduled`, whatever the run's own status. A predecessor that hangs therefore holds its collector indefinitely instead of silently losing the join. Use heartbeat monitoring (`max_heartbeat_interval` + the Cleaner's `--stale-time`) to turn a hung task into a resumable `STALLED` one.
 
-See [dag-run-completion-tracking.md](dag-run-completion-tracking.md) for how fan-in state is consolidated per DAG run and cleaned up in a fixed number of keys, instead of relying purely on independent per-key TTLs.
+`fan_in_ttl` (on `DynamicFanOut` or a `==>` callback) is an opt-in upper bound, `None` by default. A run that sets it loses its tracking after that many seconds, and an unfilled join then never fires. See [interacting-with-dags.md](interacting-with-dags.md#fan-in-tracking-lives-as-long-as-the-run).
 
 ### No Cross-Run Dependencies
 

@@ -25,18 +25,6 @@ parser.add_argument(
     help="Rate limit age in seconds (default: 7 days)",
 )
 parser.add_argument(
-    "--min-queue-age",
-    type=lambda x: dt.datetime.fromtimestamp(int(x), tz=dt.UTC),
-    default=None,
-    help="Minimum queue age in seconds (default: 7 days)",
-)
-parser.add_argument(
-    "--max-queue-age",
-    type=lambda x: dt.datetime.fromtimestamp(int(x), tz=dt.UTC),
-    default=None,
-    help="Maximum queue age in seconds (default: 30 days)",
-)
-parser.add_argument(
     "--stale-time",
     type=lambda x: dt.timedelta(seconds=int(x)),
     default=None,
@@ -52,7 +40,29 @@ parser.add_argument(
     "--completed-task-age",
     type=lambda x: dt.timedelta(seconds=int(x)),
     default=None,
-    help="Delete task blobs and heartbeat entries for terminal tasks older than this many seconds",
+    help=(
+        "Delete task blobs and heartbeat entries for terminal tasks older than this many seconds, "
+        "and DAG runs (with their fan-in/scope tracking) submitted longer ago; "
+        "a run with a task still submitted, started or scheduled is kept"
+    ),
+)
+parser.add_argument(
+    "--cancel-queued-tasks",
+    action="store_true",
+    default=False,
+    help=(
+        "Cancel every task waiting in a queue, for resetting queues in development. Tasks are "
+        "taken off their queue and marked cancelled, so DAG runs record them. Stop workers first."
+    ),
+)
+parser.add_argument(
+    "--sweep-in-progress-dag-runs",
+    action="store_true",
+    default=False,
+    help=(
+        "With --completed-task-age, also delete DAG runs that still have tasks in flight. "
+        "For developer environments: a swept run's remaining joins and collectors never fire."
+    ),
 )
 parser.add_argument(
     "--recover-orphaned-scheduled",
@@ -81,14 +91,14 @@ async def cleaner(args: argparse.Namespace) -> None:
     state_manager = await db.init_state_manager()
     await state_manager.clean(
         rate_limit_age=args.rate_limit_age,
-        min_queue_age=args.min_queue_age,
-        max_queue_age=args.max_queue_age,
         stale_time=args.stale_time,
         dlq_age=args.dlq_age,
         completed_task_age=args.completed_task_age,
         recover_orphaned_scheduled=args.recover_orphaned_scheduled,
         drop_stale_indexes=args.drop_stale_indexes,
         clean_orphaned_dlq=args.clean_orphaned_dlq,
+        sweep_in_progress_dag_runs=args.sweep_in_progress_dag_runs,
+        cancel_queued_tasks=args.cancel_queued_tasks,
     )
 
 

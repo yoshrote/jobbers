@@ -183,16 +183,16 @@ jobbers_cleaner \
   --rate-limit-age 604800
 ```
 
-Duration arguments (`--stale-time`, `--completed-task-age`, `--dlq-age`, `--rate-limit-age`) are in seconds. Range arguments (`--min-queue-age`, `--max-queue-age`) take Unix epoch timestamps in seconds. All arguments are optional.
+Duration arguments (`--stale-time`, `--completed-task-age`, `--dlq-age`, `--rate-limit-age`) are in seconds. All arguments are optional.
 
 | Argument | Description |
 | --- | --- |
 | `--stale-time <s>` | Mark tasks whose heartbeat is older than this as `stalled`. |
-| `--completed-task-age <s>` | Delete stored state for terminal tasks older than this. |
+| `--completed-task-age <s>` | Delete stored state for terminal tasks older than this, and DAG runs (with their fan-in/scope tracking) submitted longer ago than this. A run with a task still `submitted`, `started` or `scheduled` is kept however old it is, whatever the run's own status. |
+| `--cancel-queued-tasks` | Cancel every task waiting in a queue, for resetting queues in development. Each task is taken off its queue and marked `cancelled`, so a DAG run records it and stays resumable. Running tasks and scheduled retries are untouched. Stop workers first. Replaces `--min-queue-age`/`--max-queue-age`, which removed queue entries without updating their tasks and left DAG runs waiting forever. |
+| `--sweep-in-progress-dag-runs` | With `--completed-task-age`, also delete DAG runs that still have tasks in flight. For developer environments, where abandoned runs (a worker killed mid-task, no heartbeat interval set) would otherwise be kept forever. A swept run's remaining joins and collectors never fire. |
 | `--dlq-age <s>` | Remove dead letter queue entries older than this. |
 | `--rate-limit-age <s>` | Prune rate-limit tracking entries older than this. |
-| `--min-queue-age <s>` | Lower bound (epoch seconds) for queue entries to consider. |
-| `--max-queue-age <s>` | Upper bound (epoch seconds) for queue entries to consider. |
 | `--recover-orphaned-scheduled` | Re-enqueue scheduled tasks that are missing from the scheduler backend (e.g. after a Redis flush). |
 | `--drop-stale-indexes` | Drop RediSearch indexes left behind by older schema versions (RedisJSON backends only; no-op otherwise). |
 

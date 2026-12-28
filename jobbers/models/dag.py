@@ -66,6 +66,7 @@ from pydantic import BaseModel, Field, field_serializer, model_validator
 from ulid import ULID
 
 from jobbers.models.router import RouterFailureReason, RouterMode
+from jobbers.models.task_status import TaskStatus
 
 # ---------------------------------------------------------------------------
 # Serialisable specs (stored inside Task.dag_callbacks in Redis)
@@ -233,7 +234,7 @@ class DynamicFanOutCallback(BaseModel):
     # router (mermaid ``A ==> R``). Exactly one of the two is always set.
     arm_router: RouterSpec | None = None
     collector: DAGTaskSpec
-    fan_in_ttl: int = 86400
+    fan_in_ttl: int | None = None
     error_callback: DAGTaskSpec | None = None
 
     @model_validator(mode="after")
@@ -728,7 +729,7 @@ class DynamicFanOut:
 
     arms: list[DAGNode]
     collector: DAGNode
-    fan_in_ttl: int = 86400
+    fan_in_ttl: int | None = None
 
 
 @dataclass(frozen=True)
@@ -850,6 +851,37 @@ class DagRunStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+def dag_run_in_progress(pending_statuses: Iterable[TaskStatus | None]) -> bool:
+    """
+    Whether a run still has work in flight, from the statuses of its *pending* tasks.
+
+    True when any task still in the run's pending set is active (``SUBMITTED``,
+    ``STARTED`` or ``SCHEDULED``). The age-based ``clean_dag_runs`` sweep keeps such a run
+    however old it is: its fan-in and scope tracking have no expiry of their own, so the
+    sweep is what removes them, and removing them while a task is in flight would strand
+    that task's joins and collector.
+
+    Deliberately *not* decided from the run's stored status. A ``partial_failure`` or
+    ``cancelling`` run can still have branches running, and those need their tracking
+    as much as a ``running`` run's do.
+
+    Everything else left pending is waiting on an operator, not progressing, so it
+    doesn't hold the run:
+
+    - stuck tasks (``TaskStatus.stuck_statuses()``), which never close out of the run;
+    - ``UNSUBMITTED`` tasks, which is what a pre-saved fan-out collector is while its
+      arms run. If its arms are in flight they hold the run themselves; if they are all
+      stuck, the collector would otherwise keep a failed run forever;
+    - ``None``, a pending id whose task blob is gone.
+
+    A persisted ``UNSUBMITTED`` always means "never submitted". An immediate retry sets it
+    only in memory (``Task.set_status`` bumps ``retry_attempt``) and ``queue_retry_task``
+    moves the task to ``SUBMITTED`` before it is saved, so a live retry never reads as idle.
+    """
+    active = TaskStatus.active_statuses()
+    return any(status in active for status in pending_statuses)
+
+
 # Outcome recorded against a run's aggregate counters when one of its tasks reaches a
 # terminal status -- "completed" for TaskStatus.COMPLETED, "failed" for any status in
 # TaskStatus.stuck_statuses() (FAILED/STALLED/CANCELLED/DROPPED).
@@ -932,7 +964,8 @@ class DAGResumeReason(StrEnum):
     # Every task is still active or already succeeded; nothing in
     # TaskStatus.stuck_statuses() to retry.
     NO_STUCK_TASKS = "no_stuck_tasks"
-    # The run uses fan-in and its shared tracking hash has outlived its fan_in_ttl.
+    # The run opted into a fan_in_ttl and its fan-in or scope tracking outlived it
+    # (without one, tracking only goes with the run, which DAG_RUN_NOT_FOUND_OR_EXPIRED covers).
     FAN_IN_TRACKING_EXPIRED = "fan_in_tracking_expired"
 
 
@@ -970,4 +1003,6 @@ class DAGResumeResult(BaseModel):
 
 # Avoid circular import at module level – Task is only referenced inside methods.
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from jobbers.models.task import Task

@@ -1,3 +1,4 @@
+import datetime as dt
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -5,7 +6,7 @@ from ulid import ULID
 
 from jobbers.models.queue_config import QueueConfig
 from jobbers.models.task import Task
-from jobbers.models.task_config import TaskConfig
+from jobbers.models.task_config import DeadLetterPolicy, TaskConfig
 from jobbers.validation import ValidationError, validate_task
 
 ULID1 = ULID.from_str("01JQC31AJP7TSA9X8AEP64XG08")
@@ -52,6 +53,27 @@ async def test_validate_task_valid_sets_task_config():
         await validate_task(task, _mock_sm(queue_config=QueueConfig(name="default")))
 
     assert task.task_config is task_config
+
+
+@pytest.mark.asyncio
+async def test_validate_task_copies_cleaner_fields_onto_task():
+    """Validation copies the heartbeat interval and DLQ policy onto the task it creates."""
+
+    async def task_function() -> None: ...
+
+    task_config = TaskConfig(
+        name="Test Task",
+        function=task_function,
+        max_heartbeat_interval=dt.timedelta(seconds=90),
+        dead_letter_policy=DeadLetterPolicy.SAVE,
+    )
+    task = Task(id=ULID1, name="Test Task", parameters={})
+
+    with patch("jobbers.registry.get_task_config", return_value=task_config):
+        await validate_task(task, _mock_sm(queue_config=QueueConfig(name="default")))
+
+    assert task.max_heartbeat_interval == dt.timedelta(seconds=90)
+    assert task.dead_letter_policy == DeadLetterPolicy.SAVE
 
 
 # ── queue validity ────────────────────────────────────────────────────────────

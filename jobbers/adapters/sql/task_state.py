@@ -31,7 +31,13 @@ from jobbers.migrations.schema import (
     task_queue,
     tasks,
 )
-from jobbers.models.dag import DAGRunDetail, DagRunStatus, DAGRunSummary, ScopeCloseResult
+from jobbers.models.dag import (
+    DAGRunDetail,
+    DagRunStatus,
+    DAGRunSummary,
+    ScopeCloseResult,
+    dag_run_in_progress,
+)
 from jobbers.models.task import PaginationOrder, Task, TaskPagination
 from jobbers.models.task_status import TaskStatus
 from jobbers.utils.sql_transaction import SQLTransactionBatch
@@ -71,7 +77,19 @@ def _task_to_row(task: Task) -> dict[str, Any]:
         "parent_ids": json.dumps(data.get("parent_ids", [])),
         "dag_callbacks": json.dumps(data.get("dag_callbacks", [])),
         "scope_id": str(task.scope_id) if task.scope_id is not None else None,
+        "max_heartbeat_interval": data["max_heartbeat_interval"],
+        "dead_letter_policy": task.dead_letter_policy.value,
     }
+
+
+def _fan_in_rows(dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID]) -> list[dict[str, Any]]:
+    """Build the task_fan_in rows for one join; dag_run_id is what lets clean_dag_runs find them."""
+    now = dt.datetime.now(dt.UTC)
+    run = str(dag_run_id)
+    return [
+        {"fan_in_key": fan_in_key, "task_id": str(pid), "created_at": now, "dag_run_id": run}
+        for pid in predecessor_ids
+    ]
 
 
 def _ensure_utc(d: dt.datetime | None) -> dt.datetime | None:
@@ -108,6 +126,8 @@ def _row_to_task(row: Any) -> Task:
         "parent_ids": json.loads(row.parent_ids) if row.parent_ids else [],
         "dag_callbacks": json.loads(row.dag_callbacks) if row.dag_callbacks else [],
         "scope_id": row.scope_id,
+        "max_heartbeat_interval": row.max_heartbeat_interval,
+        "dead_letter_policy": row.dead_letter_policy,
     }
     return Task.model_validate(data)
 
@@ -252,21 +272,20 @@ class SQLTaskState:
         dag_run_id: ULID,
         fan_in_key: str,
         predecessor_ids: set[ULID],
-        ttl: int = 86400,
+        ttl: int | None = None,
     ) -> None:
-        """Stage INSERT of predecessor task-ids into task_fan_in (dag_run_id unused: fan_in_key is already unique)."""
-        now = dt.datetime.now(dt.UTC)
-        rows = [{"fan_in_key": fan_in_key, "task_id": str(pid), "created_at": now} for pid in predecessor_ids]
+        """Stage INSERT of predecessor task-ids into task_fan_in (ttl is ignored: the Cleaner removes the rows)."""
+        rows = _fan_in_rows(dag_run_id, fan_in_key, predecessor_ids)
         assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
 
         async def _insert_fan_in(s: AsyncSession) -> None:
-            await self._init_fan_in_in_session(s, fan_in_key, rows)
+            await self._init_fan_in_in_session(s, dag_run_id, fan_in_key, rows)
 
         pipe.add_op(_insert_fan_in)
 
     @staticmethod
     async def _init_fan_in_in_session(
-        session: AsyncSession, fan_in_key: str, rows: list[dict[str, Any]]
+        session: AsyncSession, dag_run_id: ULID, fan_in_key: str, rows: list[dict[str, Any]]
     ) -> None:
         """
         Insert a fan-in's predecessors, resetting any already there to not-completed.
@@ -277,7 +296,9 @@ class SQLTaskState:
         """
         async with session.begin_nested() as sp:
             try:
-                await session.execute(insert(fan_in_anchors).values(fan_in_key=fan_in_key))
+                await session.execute(
+                    insert(fan_in_anchors).values(fan_in_key=fan_in_key, dag_run_id=str(dag_run_id))
+                )
             except IntegrityError:
                 await sp.rollback()
         for row in rows:
@@ -492,14 +513,13 @@ class SQLTaskState:
     # ── Fan-in ─────────────────────────────────────────────────────────────
 
     async def init_fan_in(
-        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID], ttl: int = 86400
+        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID], ttl: int | None = None
     ) -> None:
-        """Persist fan-in predecessor set (TTL and dag_run_id are ignored for SQL)."""
-        now = dt.datetime.now(dt.UTC)
-        rows = [{"fan_in_key": fan_in_key, "task_id": str(pid), "created_at": now} for pid in predecessor_ids]
+        """Persist fan-in predecessor set (ttl is ignored: clean_dag_runs removes the rows with the run)."""
+        rows = _fan_in_rows(dag_run_id, fan_in_key, predecessor_ids)
         async with self._sf() as session:
             async with session.begin():
-                await self._init_fan_in_in_session(session, fan_in_key, rows)
+                await self._init_fan_in_in_session(session, dag_run_id, fan_in_key, rows)
 
     async def fan_in_complete(self, dag_run_id: ULID, fan_in_key: str, task_id: ULID) -> int:
         """
@@ -647,7 +667,7 @@ class SQLTaskState:
             ).first()
             return row.tracking_version if row is not None else None
 
-    async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int = 86400) -> None:
+    async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None) -> None:
         """Record a dispatching fan-out and its instance scopes in one transaction (see TaskStateProtocol)."""
         run_str = str(dag_run_id)
         fanout_str = str(fanout.fanout_id)
@@ -903,34 +923,67 @@ class SQLTaskState:
 
     async def dag_run_fan_in_alive(self, dag_run_id: ULID) -> bool:
         """
-        Report that SQL fan-in tracking is always alive, since it has no independent TTL or sweep.
+        Report that SQL fan-in tracking is always alive, since it has no TTL.
 
-        clean_dag_runs only deletes dag_runs/dag_run_pending rows -- so fan-in
-        tracking (task_fan_in/fan_in_anchors) is always considered alive here;
-        StateManager.can_resume_dag_run's earlier get_dag_run check already covers
-        the "run itself is gone" case.
+        clean_dag_runs deletes fan-in and scope rows together with the run's own row, so
+        StateManager.can_resume_dag_run's earlier get_dag_run check already covers the
+        "tracking is gone" case.
         """
         return True
 
-    async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int = 86400) -> None:
+    async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int | None = None) -> None:
         """No-op: SQL fan-in tracking has no TTL to refresh (see dag_run_fan_in_alive)."""
 
-    async def clean_dag_runs(self, now: dt.datetime, max_age: dt.timedelta) -> None:
-        """Delete DAG run entries (and their pending rows) older than ``max_age``."""
+    async def clean_dag_runs(
+        self, now: dt.datetime, max_age: dt.timedelta, *, include_in_progress: bool = False
+    ) -> None:
+        """
+        Delete DAG run entries, and every per-run row, older than ``max_age``.
+
+        A run with a task still in flight is kept however old it is (see
+        ``dag_run_in_progress``). ``include_in_progress`` drops that guard, for developer
+        environments that want abandoned runs gone on age alone.
+        """
         cutoff = now - max_age
         async with self._sf() as session:
             async with session.begin():
-                stale_result = await session.execute(
+                aged = await session.execute(
                     select(dag_runs.c.dag_run_id).where(dag_runs.c.submitted_at < cutoff)
                 )
-                stale_ids = [row.dag_run_id for row in stale_result.all()]
-                await session.execute(delete(dag_runs).where(dag_runs.c.submitted_at < cutoff))
-                if stale_ids:
-                    await session.execute(
-                        delete(dag_run_pending).where(dag_run_pending.c.dag_run_id.in_(stale_ids))
+                aged_ids = [row.dag_run_id for row in aged.all()]
+                in_progress: set[str] = set()
+                if aged_ids and not include_in_progress:
+                    # A pending member with no tasks row reads as None: a lost blob, not in flight.
+                    pending = await session.execute(
+                        select(dag_run_pending.c.dag_run_id, tasks.c.status)
+                        .select_from(
+                            dag_run_pending.outerjoin(tasks, tasks.c.id == dag_run_pending.c.task_id)
+                        )
+                        .where(
+                            dag_run_pending.c.dag_run_id.in_(aged_ids),
+                            dag_run_pending.c.closed.is_(False),
+                        )
                     )
-                    for table in (dag_fanouts, dag_scopes, dag_scope_members, dag_scope_terminals):
-                        await session.execute(delete(table).where(table.c.dag_run_id.in_(stale_ids)))
+                    statuses: dict[str, list[TaskStatus | None]] = {}
+                    for row in pending.all():
+                        statuses.setdefault(row.dag_run_id, []).append(
+                            TaskStatus(row.status) if row.status else None
+                        )
+                    in_progress = {run_id for run_id, sts in statuses.items() if dag_run_in_progress(sts)}
+                stale_ids = [run_id for run_id in aged_ids if run_id not in in_progress]
+                if not stale_ids:
+                    return
+                for table in (
+                    dag_runs,
+                    dag_run_pending,
+                    dag_fanouts,
+                    dag_scopes,
+                    dag_scope_members,
+                    dag_scope_terminals,
+                    task_fan_in,
+                    fan_in_anchors,
+                ):
+                    await session.execute(delete(table).where(table.c.dag_run_id.in_(stale_ids)))
 
     async def register_dag_run_task(self, dag_run_id: ULID, task_id: ULID, *, closed: bool) -> None:
         """Add task_id straight to the run's membership rows (see TaskStateProtocol)."""
@@ -1193,28 +1246,5 @@ class SQLTaskState:
                     delete(tasks).where(
                         tasks.c.status.in_(statuses),
                         tasks.c.completed_at < cutoff,
-                    )
-                )
-
-    async def clean(
-        self,
-        queues: set[str],
-        now: dt.datetime,
-        min_queue_age: dt.datetime | None = None,
-        max_queue_age: dt.datetime | None = None,
-    ) -> None:
-        """Remove queue entries within a time range."""
-        if not (min_queue_age or max_queue_age):
-            return
-        earliest = min_queue_age or dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
-        latest = max_queue_age or now
-        queue_names = list(queues)
-        async with self._sf() as session:
-            async with session.begin():
-                await session.execute(
-                    delete(tasks).where(
-                        tasks.c.queue.in_(queue_names),
-                        tasks.c.submitted_at >= earliest,
-                        tasks.c.submitted_at <= latest,
                     )
                 )

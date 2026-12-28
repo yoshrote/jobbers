@@ -20,7 +20,7 @@ from .dag import (
     SimpleCallback,
     TaskResult,
 )
-from .task_config import TaskConfig
+from .task_config import DeadLetterPolicy, TaskConfig
 from .task_status import TaskStatus
 
 if TYPE_CHECKING:
@@ -80,6 +80,14 @@ class Task(BaseModel):
     completed_at: Timestamp = None
 
     task_config: TaskConfig | None = Field(default=None, exclude=True)
+    # Copies of the registered TaskConfig's values, stored with the task so a process that
+    # never imports the task module can still act on them: the Cleaner's stall detection
+    # reads both. The registration stays the source of truth; attach_config() refreshes
+    # the copies whenever a config is attached (validation at submit, and the worker at
+    # the start of every attempt), so a STARTED task always carries the values of the
+    # code that is running it.
+    max_heartbeat_interval: dt.timedelta | None = None
+    dead_letter_policy: DeadLetterPolicy = DeadLetterPolicy.NONE
     dag_callbacks: list[DAGCallback] = Field(default_factory=list)
     # Immediate parent task IDs — empty for root tasks, one entry for simple-chain
     # and dynamic fan-out children, many entries for fan-in collectors.
@@ -121,6 +129,12 @@ class Task(BaseModel):
         if mode == "redis_json":
             return value.timestamp()  # float for RediSearch NumericField
         return value.isoformat()  # ISO string for SQL columns and API responses
+
+    @field_serializer("max_heartbeat_interval")
+    def serialize_interval(self, value: dt.timedelta | None) -> float | None:
+        # Seconds, in every mode: msgpack has no timedelta type, and a number reads the
+        # same in JSON, SQL and API responses. Pydantic parses it back to a timedelta.
+        return None if value is None else value.total_seconds()
 
     @field_serializer("cron_id", "dag_run_id", "scope_id")
     def serialize_optional_ulid(self, value: ULID | None, info: FieldSerializationInfo) -> ULID | str | None:
@@ -195,6 +209,13 @@ class Task(BaseModel):
                 # retry_attempt. TaskProcessor.handle_system_cancelled_task re-enqueues
                 # the task via requeue_task() right after calling shutdown().
                 self.set_status(TaskStatus.SUBMITTED)
+
+    def attach_config(self, task_config: TaskConfig | None) -> None:
+        """Attach the registered config and refresh the copies stored with the task."""
+        self.task_config = task_config
+        if task_config is not None:
+            self.max_heartbeat_interval = task_config.max_heartbeat_interval
+            self.dead_letter_policy = task_config.dead_letter_policy
 
     def should_retry(self) -> bool:
         if not self.task_config:

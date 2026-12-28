@@ -17,10 +17,10 @@ import pytest
 from ulid import ULID
 
 from jobbers.adapters.redis import RedisTaskState
-from jobbers.adapters.redis_json import RedisJSONTaskState
 from jobbers.constants import DAG_RUN_TRACKING_VERSION
 from jobbers.models.dag import DAGRunPagination, DagRunStatus, FanoutInit, FanoutInstance, ScopeCloseResult
 from jobbers.models.task import PaginationOrder, Task, TaskPagination
+from jobbers.models.task_config import DeadLetterPolicy
 from jobbers.models.task_status import TaskStatus
 from jobbers.protocols import AtomicDagRunProtocol
 from jobbers.state_manager import StateManager
@@ -44,6 +44,27 @@ def make_task(
     task = Task(id=task_id, name=name, version=version, queue=queue, status=status)
     task.submitted_at = submitted_at
     return task
+
+
+# ── fields copied from TaskConfig ─────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("interval", "policy"),
+    [(dt.timedelta(minutes=5, seconds=30), DeadLetterPolicy.SAVE), (None, DeadLetterPolicy.NONE)],
+)
+async def test_cleaner_fields_round_trip(task_adapter, interval, policy):
+    """max_heartbeat_interval and dead_letter_policy survive storage: the Cleaner reads them back."""
+    state, _ = task_adapter
+    task = make_task(ULID1, status=TaskStatus.STARTED)
+    task.max_heartbeat_interval = interval
+    task.dead_letter_policy = policy
+    await state.save_task(task)
+    loaded = await state.get_task(ULID1)
+    assert loaded is not None
+    assert loaded.max_heartbeat_interval == interval
+    assert loaded.dead_letter_policy == policy
 
 
 # ── get_all_tasks ─────────────────────────────────────────────────────────────
@@ -1013,19 +1034,174 @@ async def test_get_dag_run_task_ids_are_chronologically_ordered(task_adapter):
 
 
 # ── clean_dag_runs ────────────────────────────────────────────────────────────
+#
+# A run is kept, however old, while any task still pending in it is active
+# (SUBMITTED / STARTED / SCHEDULED). The run's stored status is not consulted: a
+# partial_failure or cancelling run can still have branches in flight.
+
+RUN = ULID5
+
+
+async def _submit_old(submit, task_id: ULID, dag_run_id: ULID = RUN) -> Task:
+    """Submit a DAG task 10 days before FROZEN_TIME: SUBMITTED and pending in its run."""
+    task = make_task(task_id, submitted_at=FROZEN_TIME - dt.timedelta(days=10))
+    task.dag_run_id = dag_run_id
+    await submit.submit_task(task)
+    return task
+
+
+async def _settle(state, task: Task, status: TaskStatus) -> None:
+    """Move *task* to *status* the way finalize_dag_run_task would: stuck tasks stay pending."""
+    task.set_status(status)
+    await state.save_task(task)
+    if status in TaskStatus.stuck_statuses():
+        await state.record_dag_run_task_terminal(task.dag_run_id, "failed")
+    else:
+        await state.record_dag_run_task_terminal(task.dag_run_id, "completed")
+        await state.close_dag_run_task(task.dag_run_id, task.id)
+
+
+async def _run_count(state) -> int:
+    _, total = await state.get_dag_runs(DAGRunPagination())
+    return total
 
 
 @pytest.mark.asyncio
-async def test_clean_dag_runs_removes_old_entries(task_adapter):
-    """clean_dag_runs removes DAG run entries older than max_age."""
+async def test_clean_dag_runs_removes_old_finished_run(task_adapter):
+    """A run whose every task completed and closed is removed once older than max_age."""
     state, submit = task_adapter
-    old_task = make_task(submitted_at=FROZEN_TIME - dt.timedelta(days=10))
-    old_task.dag_run_id = ULID1
-    await submit.submit_task(old_task)
+    task = await _submit_old(submit, ULID1)
+    await _settle(state, task, TaskStatus.COMPLETED)
+    await state.mark_dag_run_complete(RUN)
     await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
     runs, total = await state.get_dag_runs(DAGRunPagination())
     assert total == 0
     assert runs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [TaskStatus.SUBMITTED, TaskStatus.STARTED, TaskStatus.SCHEDULED])
+async def test_clean_dag_runs_keeps_old_run_with_active_task(task_adapter, status):
+    """A run with an active pending task is kept however old: its tracking has no other expiry."""
+    state, submit = task_adapter
+    task = await _submit_old(submit, ULID1)
+    if status is not TaskStatus.SUBMITTED:
+        task.set_status(status)
+        await state.save_task(task)
+    await state.init_fan_in(RUN, "fan-in:in-progress", {ULID2})
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 1
+    assert await state.get_fan_in_members(RUN, "fan-in:in-progress") == [ULID2]
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_keeps_failed_run_with_branch_still_running(task_adapter):
+    """
+    A recorded failure doesn't release a run whose other branches are still in flight.
+
+    Regression: the sweep used to keep only runs whose stored status was ``running``, so
+    a ``partial_failure`` run lost its tracking mid-flight once it aged past max_age.
+    """
+    state, submit = task_adapter
+    failed = await _submit_old(submit, ULID1)
+    await _submit_old(submit, ULID2)  # the sibling branch, still SUBMITTED
+    await _settle(state, failed, TaskStatus.FAILED)
+    await state.init_fan_in(RUN, "fan-in:sibling", {ULID2, ULID3})
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 1
+    assert sorted(await state.get_fan_in_members(RUN, "fan-in:sibling")) == [ULID2, ULID3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", sorted(TaskStatus.stuck_statuses()))
+async def test_clean_dag_runs_removes_old_run_with_only_stuck_tasks(task_adapter, status):
+    """A run whose pending tasks are all stuck is waiting on an operator, so it ages out."""
+    state, submit = task_adapter
+    stuck = await _submit_old(submit, ULID1)
+    done = await _submit_old(submit, ULID2)
+    await _settle(state, done, TaskStatus.COMPLETED)
+    await _settle(state, stuck, status)
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 0
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_ignores_unsubmitted_collector(task_adapter):
+    """
+    A pre-saved, still-UNSUBMITTED collector doesn't hold a run whose arms are all stuck.
+
+    It is pending in the run from the moment its fan-out dispatches; counting it as in
+    flight would keep a failed fan-out forever.
+    """
+    state, submit = task_adapter
+    arm = await _submit_old(submit, ULID1)
+    await _settle(state, arm, TaskStatus.FAILED)
+    collector = make_task(ULID2, status=TaskStatus.UNSUBMITTED)
+    collector.dag_run_id = RUN
+    await state.save_task(collector)
+    await state.register_dag_run_task(RUN, ULID2, closed=False)
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 0
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_ignores_pending_id_without_task(task_adapter):
+    """A pending id whose task record is gone can't be in flight, so it doesn't hold the run."""
+    state, submit = task_adapter
+    stuck = await _submit_old(submit, ULID1)
+    await _settle(state, stuck, TaskStatus.STALLED)
+    await state.register_dag_run_task(RUN, ULID3, closed=False)  # never saved
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 0
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_keeps_cancelling_run_until_tasks_settle(task_adapter):
+    """A cancellation request alone doesn't release a run: its tasks may still be running."""
+    state, submit = task_adapter
+    task = await _submit_old(submit, ULID1)
+    await state.mark_dag_run_cancelling(RUN)
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 1
+
+    await _settle(state, task, TaskStatus.CANCELLED)
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 0
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_include_in_progress_removes_active_run(task_adapter):
+    """include_in_progress (developer environments) sweeps on age alone."""
+    state, submit = task_adapter
+    await _submit_old(submit, ULID1)
+    await state.init_fan_in(RUN, "fan-in:dev", {ULID2})
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7), include_in_progress=True)
+    assert await _run_count(state) == 0
+    assert await state.get_fan_in_members(RUN, "fan-in:dev") == []
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_include_in_progress_still_respects_age(task_adapter):
+    """include_in_progress drops the in-flight guard, not the age cutoff."""
+    state, submit = task_adapter
+    recent = make_task(ULID1, submitted_at=FROZEN_TIME - dt.timedelta(hours=1))
+    recent.dag_run_id = RUN
+    await submit.submit_task(recent)
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7), include_in_progress=True)
+    assert await _run_count(state) == 1
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_removes_fan_in_tracking(task_adapter):
+    """Fan-in sets go with their run: the Cleaner, not a TTL, is what removes them."""
+    state, submit = task_adapter
+    task = await _submit_old(submit, ULID1)
+    await state.init_fan_in(RUN, "fan-in:swept", {ULID2})
+    await _settle(state, task, TaskStatus.COMPLETED)
+    await state.mark_dag_run_complete(RUN)
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await state.get_fan_in_members(RUN, "fan-in:swept") == []
+    assert await state.fan_in_complete(RUN, "fan-in:swept", ULID2) == -1
 
 
 @pytest.mark.asyncio
@@ -1558,43 +1734,6 @@ async def test_save_task_if_status_returns_false_for_missing_task(task_adapter):
     missing = make_task(task_id=ULID(), status=TaskStatus.COMPLETED)
     result = await state.save_task_if_status(missing, TaskStatus.STARTED)
     assert result is False
-
-
-# ── clean ─────────────────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_clean_removes_tasks_within_age_window(task_adapter):
-    """clean() removes queue entries whose submitted_at falls within the given range."""
-    state, submit = task_adapter
-    if isinstance(state, RedisJSONTaskState):
-        pytest.xfail(
-            "RedisJSONTaskState.get_all_tasks uses RediSearch (JSON index), not the sorted set "
-            "that clean() modifies; removed entries still appear in search results."
-        )
-    old_task = make_task(ULID1, submitted_at=FROZEN_TIME - dt.timedelta(hours=2))
-    new_task = make_task(ULID2, submitted_at=FROZEN_TIME)
-    await submit.submit_task(old_task)
-    await submit.submit_task(new_task)
-
-    min_age = FROZEN_TIME - dt.timedelta(hours=3)
-    max_age = FROZEN_TIME - dt.timedelta(hours=1)
-    await state.clean({"default"}, FROZEN_TIME, min_queue_age=min_age, max_queue_age=max_age)
-
-    remaining = await state.get_all_tasks(TaskPagination(queue="default"))
-    remaining_ids = {t.id for t in remaining}
-    assert ULID1 not in remaining_ids
-    assert ULID2 in remaining_ids
-
-
-@pytest.mark.asyncio
-async def test_clean_with_no_age_params_is_noop(task_adapter):
-    """clean() with no min/max age does nothing."""
-    state, submit = task_adapter
-    await submit.submit_task(make_task(ULID1))
-    await state.clean({"default"}, FROZEN_TIME)
-    remaining = await state.get_all_tasks(TaskPagination(queue="default"))
-    assert len(remaining) == 1
 
 
 # ── queue round-trip ──────────────────────────────────────────────────────────

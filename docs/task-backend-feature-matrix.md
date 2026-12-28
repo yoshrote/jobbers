@@ -79,7 +79,7 @@ The critical difference in `get_all_tasks`: `redis` does **N+1 round-trips** (on
 | Index overhead | sorted sets per queue + per-name `SADD` sets | RediSearch inverted index (maintained on every write) | B-tree indexes on `tasks.queue`, `tasks.status`, `task_queue.submitted_at` |
 | Schema overhead | none — sparse key-value | none — document store | fixed schema: `tasks`, `task_queue`, `dag_runs`, `task_fan_in` tables |
 | Heartbeat storage | ZADD score in `heartbeats` sorted set | ZADD score in `heartbeats` sorted set | nullable `heartbeat_at` column in `tasks` table |
-| Fan-in sets | Redis sets with TTL (cleaned by Cleaner) | Redis sets with TTL (cleaned by Cleaner) | `task_fan_in` table rows (no TTL, cleaned by Cleaner) |
+| Fan-in sets | per-run hashes, removed with the run by the Cleaner (`fan_in_ttl` opt-in expiry) | per-run hashes, removed with the run by the Cleaner (`fan_in_ttl` opt-in expiry) | `task_fan_in` / `fan_in_anchors` rows keyed by `dag_run_id`, removed with the run by the Cleaner (`fan_in_ttl` ignored) |
 | Rate limit window | sorted set per queue (`ZADD`/`ZREMRANGEBYSCORE`) | sorted set per queue (delegates to `redis` Lua script) | `rate_limit_entries` table row per (queue, task_id) + one `rate_limit_anchors` row per queue for `SELECT FOR UPDATE` serialization; pruned by age via `clean_rate_limiter` (Cleaner) |
 
 ---

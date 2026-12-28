@@ -19,7 +19,7 @@ from jobbers.models.dag import (
     TaskResult,
 )
 from jobbers.models.task import Task, TaskStatus
-from jobbers.models.task_config import BackoffStrategy
+from jobbers.models.task_config import BackoffStrategy, DeadLetterPolicy
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
 from jobbers.registry import TaskConfig, register_task, reset_registry
 from jobbers.state_manager import (
@@ -2798,3 +2798,37 @@ async def test_maybe_cleanup_runs_after_dynamic_fanout_registers_arms():
     submit_index = call_names.index("submit_tasks_batch")
     close_index = call_names.index("finalize_dag_run_task")
     assert submit_index < close_index, "arms must be registered before the dispatcher closes out of the run"
+
+
+@pytest.mark.asyncio
+async def test_process_copies_cleaner_fields_onto_task_before_saving_started():
+    """
+    The STARTED save carries the config's heartbeat interval and DLQ policy.
+
+    The Cleaner reads both off the stored task rather than the registry, because it never
+    imports the task module. The worker refreshes them at the start of every attempt, so
+    they reflect the code actually running the task.
+    """
+    seen: list[tuple[TaskStatus, dt.timedelta | None, DeadLetterPolicy]] = []
+
+    async def task_function() -> None: ...
+
+    task_config = TaskConfig(
+        name="test_task",
+        version=1,
+        function=task_function,
+        max_heartbeat_interval=dt.timedelta(minutes=5),
+        dead_letter_policy=DeadLetterPolicy.SAVE,
+    )
+    task = Task(id=ULID(), name="test_task", version=1, status=TaskStatus.SUBMITTED, queue="default")
+    state_manager = _make_state_manager()
+
+    async def _save(t: Task) -> None:
+        seen.append((t.status, t.max_heartbeat_interval, t.dead_letter_policy))
+
+    state_manager.save_task = AsyncMock(side_effect=_save)
+
+    with patch("jobbers.task_processor.get_task_config", return_value=task_config):
+        await TaskProcessor(state_manager).process(task)
+
+    assert seen[0] == (TaskStatus.STARTED, dt.timedelta(minutes=5), DeadLetterPolicy.SAVE)

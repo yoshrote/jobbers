@@ -2116,9 +2116,15 @@
             "$ref": "#/components/schemas/DAGTaskSpec"
           },
           "fan_in_ttl": {
-            "type": "integer",
-            "title": "Fan In Ttl",
-            "default": 86400
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fan In Ttl"
           },
           "error_callback": {
             "anyOf": [
@@ -2638,6 +2644,22 @@
                 "type": "null"
               }
             ]
+          },
+          "max_heartbeat_interval": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "duration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Heartbeat Interval"
+          },
+          "dead_letter_policy": {
+            "$ref": "#/components/schemas/DeadLetterPolicy",
+            "default": "none"
           },
           "dag_callbacks": {
             "items": {

@@ -189,6 +189,8 @@ The maximum time the Cleaner process will wait between heartbeat updates before 
 
 When the Cleaner finds a task whose last heartbeat is older than `max_heartbeat_interval`, it marks the task as `STALLED`.
 
+The value is copied onto each task, along with `dead_letter_policy`, when the task is validated at submission and again when a worker starts each attempt. The Cleaner reads the copies, so it never imports your task module. A running task is always judged by the interval of the code running it: after a deploy that changes the interval, tasks already running keep the old value until their next attempt.
+
 `None` disables heartbeat monitoring for this task type. Do not set a value for tasks that complete quickly; only use this for tasks that may run for minutes or longer.
 
 ```python

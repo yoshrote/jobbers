@@ -15,7 +15,7 @@ async def validate_task(task: Task, state_manager: StateManager) -> None:
     if task_config is None:
         raise ValidationError(f"Unknown task {task.name} v{task.version}")
 
-    task.task_config = task_config
+    task.attach_config(task_config)
 
     if not task.valid_task_params():
         raise ValidationError(f"Invalid parameters for {task.name} v{task.version}")

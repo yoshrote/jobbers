@@ -33,7 +33,7 @@ All reproduced with throwaway tests on both `state_manager_real_ta` (Redis) and
 | # | Finding | Disposition |
 | --- | --- | --- |
 | F1a/F1c | A join fed by a router's degraded node is sized without it, and a fallback rejoining a candidate is rejected. | **Gone**: degraded nodes are removed. |
-| F1b | A join that never fills isn't detected. At the top level the run reports `complete` and `J` never runs; in an arm the collector is released with `parent_ids == []`. | With error paths and degraded nodes gone, the parser's existing "mixed predecessors" error stops a dead end being drawn. It can still happen at runtime when a fan-in set expires (TTL) before it fills. **Safety net, phase 5.** |
+| F1b | A join that never fills isn't detected. At the top level the run reports `complete` and `J` never runs; in an arm the collector is released with `parent_ids == []`. | With error paths and degraded nodes gone, the parser's existing "mixed predecessors" error stops a dead end being drawn. The other runtime cause, a fan-in set expiring before it fills, is gone too: tracking no longer has a TTL by default (phase 5). **Resolved, phase 5.** |
 | F2 | A router declining after a halt and resume reports a different arm terminal than declining inline (`[classify, side]` vs `[side]`). | **Fix, phase 4.** |
 | F3 | Scope tables missing from `TABLE_GROUPS`. | **Fixed**, with a regression test. |
 | F4 | A stored hyphenated queue name raises `ValidationError` on every read. | **No action**: existing deployments are out of scope. |
@@ -245,18 +245,40 @@ Smaller after phase 3, since only the halt shape exists.
 - Test: an arm with `X --> R; X --> S`; inline decline and halt-resume-decline give the same
   `collect.parent_ids`, with and without the sibling.
 
-## Phase 5: unfilled-join safety net (F1b), optional
+## Phase 5: unfilled-join safety net (F1b) -- done, by removing the TTL
 
-Only reachable now if a fan-in set expires before it fills. Cheap version:
+The only way left for a join to never fill was its fan-in set expiring first. Rather than detect
+that, the expiry is gone:
 
-- When a run's pending count reaches 0 (`_finish_dag_run_if_terminal`), or an arm scope closes,
-  check for initialised fan-in sets that still have members. If any, log, increment a metric, and
-  don't mark the run `complete` (report `partial_failure`, or a dedicated status if one is wanted
-  later).
-- Needs `get_unfilled_fan_ins(dag_run_id, scope_id)` on the three task-state adapters plus a
-  contract test. In an arm, it needs each instance's join keys recorded against its scope.
-- If that cost isn't worth it for a TTL-only edge case, the alternative is documenting
-  `fan_in_ttl` as an upper bound on a run's duration.
+- `fan_in_ttl` defaults to `None`. Fan-in and scope tracking live exactly as long as the run's
+  index, and the Cleaner's `clean_dag_runs` (`--completed-task-age`) deletes them together. The
+  per-run keys already gave a non-scan way to find them from the `dag-runs` zset.
+- `clean_dag_runs` skips any run with a pending task still active (`SUBMITTED` / `STARTED` /
+  `SCHEDULED`; `dag_run_in_progress` in `models/dag.py`), so in-flight tracking is never swept.
+  It goes by the pending tasks, not the run's stored status: an earlier version kept only runs
+  whose status was `running`, which swept a `partial_failure` or `cancelling` run with branches
+  still running. Once nothing is in flight (only stuck tasks, an `UNSUBMITTED` pre-saved
+  collector, or pending ids with no blob) the run is waiting on an operator and ages out.
+- The Cleaner's `--sweep-in-progress-dag-runs` (`clean_dag_runs(include_in_progress=True)`) drops
+  that check, for developer environments with abandoned runs.
+- SQL never honoured the TTL, but leaked `task_fan_in` / `fan_in_anchors` rows forever (nothing could
+  find them by run). Both tables now carry `dag_run_id` and are deleted with the run. (`create_all`
+  does not add the column to an existing table; phase 0 drops compatibility with older data.)
+- `fan_in_ttl` remains as an opt-in upper bound. On Redis, "no expiry" is written as an effectively
+  infinite TTL, so the existing NX/GT extend-only rule covers runs that mix set and unset ttls. A
+  resume refreshes with `ttl=None`, lifting any bound.
+- `FAN_IN_TRACKING_EXPIRED` and `dag_run_fan_in_alive` stay, reachable only with an opt-in TTL.
+  An unfilled join in that case is the documented consequence of choosing the bound.
+
+- The Cleaner's stall path now records the `failed` outcome against the run (`clean` ->
+  `record_dag_run_task_terminal`), as `finalize_dag_run_task` would have if the worker had
+  survived. Before, a run whose worker died reported `running` forever, which would now mean it
+  is never swept. It also left resume's per-stuck-task reconcile undoing an increment that was
+  never made.
+
+Known limit: a run whose task hangs with no `max_heartbeat_interval` stays `running` and is never
+swept. Heartbeats are the documented remedy: a stalled task records a failure, so the run then
+ages out normally.
 
 ## Decisions
 
@@ -268,8 +290,7 @@ Only reachable now if a fan-in set expires before it fills. Cheap version:
 
 ## Open questions
 
-1. **Phase 5 (expired joins):** recommendation is to document `fan_in_ttl` as an upper limit on
-   how long a run can take, and build the check only if long-running DAGs become a real use case.
+1. ~~**Phase 5 (expired joins)**~~: resolved by defaulting `fan_in_ttl` to off (see phase 5).
 2. **`TaskResult.outcome` (phase 2):** recommendation is to skip it for now; authors report
    handled failures in their results.
 3. **The new status's name**: `CONTINUATION_FAILED`, `POST_PROCESS_FAILED`, or something shorter.

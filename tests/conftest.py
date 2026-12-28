@@ -141,7 +141,7 @@ class DummyTaskState:
         self._heartbeats.pop(task.id, None)
 
     async def init_fan_in(
-        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: object, ttl: int = 86400
+        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: object, ttl: int | None = None
     ) -> None:
         pass
 
@@ -167,7 +167,9 @@ class DummyTaskState:
             task_ids=task_ids,
         )
 
-    async def clean_dag_runs(self, now: object, max_age: object) -> None:
+    async def clean_dag_runs(
+        self, now: object, max_age: object, *, include_in_progress: bool = False
+    ) -> None:
         raise NotImplementedError("DummyTaskState.clean_dag_runs")
 
     async def close_dag_run_task(self, dag_run_id: ULID, task_id: ULID) -> int:
@@ -198,7 +200,7 @@ class DummyTaskState:
     async def dag_run_fan_in_alive(self, dag_run_id: ULID) -> bool:
         raise NotImplementedError("DummyTaskState.dag_run_fan_in_alive")
 
-    async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int = 86400) -> None:
+    async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int | None = None) -> None:
         """No-op: saga-mode tests exercising this only assert on the task-save/enqueue sequence."""
 
     # Arm-instance scopes: recorded, not modelled. Scope semantics (counts, terminals,
@@ -207,7 +209,7 @@ class DummyTaskState:
     async def get_dag_run_tracking_version(self, dag_run_id: ULID) -> int | None:
         return DAG_RUN_TRACKING_VERSION
 
-    async def init_fanout(self, dag_run_id: ULID, fanout: object, ttl: int = 86400) -> None:
+    async def init_fanout(self, dag_run_id: ULID, fanout: object, ttl: int | None = None) -> None:
         self.scope_calls.append(("init_fanout", dag_run_id, fanout))
 
     async def register_scope_tasks(
@@ -241,9 +243,6 @@ class DummyTaskState:
 
     async def clean_terminal_tasks(self, now: object, max_age: object) -> None:
         raise NotImplementedError("DummyTaskState.clean_terminal_tasks")
-
-    async def clean(self, queues: object, now: object, min_queue_age: object, max_queue_age: object) -> None:
-        raise NotImplementedError("DummyTaskState.clean")
 
     # ── TaskStateProtocol: write ──────────────────────────────────────────────
 
@@ -328,7 +327,7 @@ class AtomicDummyTaskState(DummyTaskState):
         return True
 
     def stage_init_fan_in(
-        self, pipe: object, dag_run_id: ULID, fan_in_key: str, predecessor_ids: object, ttl: int = 86400
+        self, pipe: object, dag_run_id: ULID, fan_in_key: str, predecessor_ids: object, ttl: int | None = None
     ) -> None:
         pass
 

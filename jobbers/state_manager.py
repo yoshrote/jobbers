@@ -27,7 +27,7 @@ from jobbers.models.dag import (
     FanInCallback,
     collect_fan_in_keys,
 )
-from jobbers.models.task import Task
+from jobbers.models.task import Task, TaskPagination
 from jobbers.models.task_config import DeadLetterPolicy
 from jobbers.models.task_status import TaskStatus
 from jobbers.protocols import CancellationKind
@@ -346,18 +346,31 @@ class StateManager:
     async def clean(
         self,
         rate_limit_age: dt.timedelta | None = None,
-        min_queue_age: dt.datetime | None = None,
-        max_queue_age: dt.datetime | None = None,
         stale_time: dt.timedelta | None = None,
         dlq_age: dt.timedelta | None = None,
         completed_task_age: dt.timedelta | None = None,
         recover_orphaned_scheduled: bool = False,
         drop_stale_indexes: bool = False,
         clean_orphaned_dlq: bool = False,
+        sweep_in_progress_dag_runs: bool = False,
+        cancel_queued_tasks: bool = False,
     ) -> None:
-        """Clean up the state manager."""
+        """
+        Clean up the state manager.
+
+        ``sweep_in_progress_dag_runs`` lets ``completed_task_age`` also delete DAG runs
+        that still have a task in flight. Meant for developer environments: a swept run's
+        remaining joins and collectors never fire.
+
+        ``cancel_queued_tasks`` empties every queue through ``cancel_queued_tasks``, for
+        developer environments. It runs before the other operations, so a later
+        ``completed_task_age`` sweep in the same call sees the cancellations.
+        """
         now = dt.datetime.now(dt.UTC)
         queues = set(await self.get_all_queues())
+
+        if cancel_queued_tasks:
+            await self.cancel_queued_tasks(queues)
 
         clean_ops = []
 
@@ -368,43 +381,35 @@ class StateManager:
         if rate_limit_age:
             clean_ops.append(self.task_submit.clean_rate_limiter(queues, now, rate_limit_age))
 
-        if max_queue_age or min_queue_age:
-            clean_ops.append(self.task_state.clean(queues, now, min_queue_age, max_queue_age))
-
         if dlq_age:
             clean_ops.append(self.dead_queue.clean(now - dlq_age))
 
         if completed_task_age:
             clean_ops.append(self.task_state.clean_terminal_tasks(now, completed_task_age))
-            clean_ops.append(self.task_state.clean_dag_runs(now, completed_task_age))
+            clean_ops.append(
+                self.task_state.clean_dag_runs(
+                    now, completed_task_age, include_in_progress=sweep_in_progress_dag_runs
+                )
+            )
 
         if recover_orphaned_scheduled:
             clean_ops.append(self.task_scheduler.recover_orphans(now))
 
         if stale_time:
-            stale_tasks_by_type: dict[tuple[str, int], list[Task]] = defaultdict(list)
-            async for task in self.task_state.get_stale_tasks(queues, stale_time):
-                if task.status != TaskStatus.STARTED:
-                    continue
-                stale_tasks_by_type[(task.name, task.version)].append(task)
-
+            # The heartbeat interval and DLQ policy are read off the task itself, copied
+            # there from its TaskConfig by Task.attach_config: the Cleaner never imports
+            # the task module, so the registry here holds only system tasks.
             stale_candidates: list[tuple[Task, bool]] = []
-            for (task_type, task_version), type_tasks in stale_tasks_by_type.items():
-                task_config = registry.get_task_config(task_type, task_version)
-                if task_config and task_config.max_heartbeat_interval:
-                    needs_dlq = task_config.dead_letter_policy == DeadLetterPolicy.SAVE
-                    for task in type_tasks:
-                        if (
-                            task.heartbeat_at
-                            and (now - task.heartbeat_at) > task_config.max_heartbeat_interval
-                        ):
-                            # A stalled task never calls generate_callbacks(), so it
-                            # never closes out of its DAG run's pending counter — a
-                            # run containing it simply stays open (see
-                            # TaskProcessor._maybe_cleanup), preserving fan-in
-                            # tracking and sibling task records within their TTLs.
-                            task.set_status(TaskStatus.STALLED)
-                            stale_candidates.append((task, needs_dlq))
+            async for task in self.task_state.get_stale_tasks(queues, stale_time):
+                if task.status != TaskStatus.STARTED or task.max_heartbeat_interval is None:
+                    continue
+                if task.heartbeat_at and (now - task.heartbeat_at) > task.max_heartbeat_interval:
+                    # A stalled task never calls generate_callbacks(), so it never
+                    # closes out of its DAG run's pending counter — a run containing it
+                    # simply stays open (see TaskProcessor._maybe_cleanup), preserving
+                    # fan-in tracking and sibling task records for a resume.
+                    task.set_status(TaskStatus.STALLED)
+                    stale_candidates.append((task, task.dead_letter_policy == DeadLetterPolicy.SAVE))
 
             if stale_candidates:
                 applied_flags = await asyncio.gather(
@@ -412,6 +417,7 @@ class StateManager:
                 )
 
                 dlq_saga_tasks: list[Task] = []
+                stale_dag_records = []
                 stale_cancel_publishes = []
                 for (task, needs_dlq), applied in zip(stale_candidates, applied_flags, strict=True):
                     if not applied:
@@ -422,6 +428,12 @@ class StateManager:
                             "Task %s resolved before the Cleaner could mark it stale; skipping.", task.id
                         )
                         continue
+                    if task.dag_run_id is not None:
+                        # The worker that would have called finalize_dag_run_task is gone,
+                        # so record the stuck outcome here, as it would have: the run then
+                        # reports the failure, resume's per-stuck-task reconcile has an
+                        # increment to undo, and clean_dag_runs can age the run out.
+                        stale_dag_records.append(self.record_dag_run_task_terminal(task))
                     if needs_dlq and (self._atomic_state is None or self._atomic_dlq is None):
                         dlq_saga_tasks.append(task)
                     if needs_dlq:
@@ -436,6 +448,8 @@ class StateManager:
 
                 if dlq_saga_tasks:
                     await asyncio.gather(*(self.dead_queue.add_to_dlq(t, now) for t in dlq_saga_tasks))
+                if stale_dag_records:
+                    await asyncio.gather(*stale_dag_records)
                 if stale_cancel_publishes:
                     await asyncio.gather(*stale_cancel_publishes)
 
@@ -815,6 +829,83 @@ class StateManager:
                 raise TaskException(f"Task has status '{task.status}' and cannot be cancelled.")
         return task
 
+    async def _cancel_unstarted(
+        self, scheduled: list[Task], submitted_or_unsubmitted: list[Task]
+    ) -> list[Task]:
+        """
+        Cancel tasks no worker has started: take them off the scheduler or queue, save CANCELLED.
+
+        Shared by ``request_dag_cancellation`` and ``cancel_queued_tasks``. Writes without
+        a compare-and-set, like the DAG cancel always has: a worker that pops one of these
+        tasks between the caller's read and this write has its STARTED save overwritten.
+        Returns the cancelled tasks.
+        """
+        to_cancel = scheduled + submitted_or_unsubmitted
+        for task in to_cancel:
+            task.set_status(TaskStatus.CANCELLED)
+
+        if to_cancel:
+            if self._atomic_state is not None and self._atomic_scheduler is not None:
+                pipe = self._atomic_state.pipeline(transaction=True)
+                for task in scheduled:
+                    self._atomic_scheduler.stage_remove(pipe, task.id, task.queue)
+                    self._atomic_state.stage_save(pipe, task)
+                for task in submitted_or_unsubmitted:
+                    # A no-op ZREM/DELETE for a task never enqueued (UNSUBMITTED) —
+                    # harmless, same as removing an already-absent queue member.
+                    self._atomic_state.stage_remove_from_queue(pipe, task)
+                    self._atomic_state.stage_save(pipe, task)
+                await pipe.execute()
+            else:
+                for task in scheduled:
+                    await self.task_scheduler.remove(task.id, task.queue)
+                    await self.task_state.save_task(task)
+                for task in submitted_or_unsubmitted:
+                    await self.task_state.save_task(task)
+
+            # These tasks never go through TaskProcessor (which is what normally
+            # calls finalize_dag_run_task -> record_dag_run_task_terminal on a
+            # terminal transition), so the run's aggregate completed/failed
+            # counters would otherwise never reflect them -- and get_dag_run's
+            # CANCELLING-vs-CANCELLED derivation (§4.4) depends on those counters
+            # reaching len(task_ids) to ever report CANCELLED. Mirror what
+            # finalize_dag_run_task would have recorded: CANCELLED is a stuck
+            # status, so only the counters are updated -- these tasks intentionally
+            # stay in DAG_RUN_PENDING like any other stuck-status task.
+            await asyncio.gather(
+                *(self.record_dag_run_task_terminal(t) for t in to_cancel if t.dag_run_id is not None)
+            )
+        return to_cancel
+
+    async def cancel_queued_tasks(self, queues: set[str]) -> int:
+        """
+        Cancel every task waiting in *queues*, for resetting queues in development.
+
+        Each queued (``SUBMITTED``) task is taken off its queue and saved ``CANCELLED``, the
+        way a cancel request would, so nothing is left half-gone: a DAG task becomes a
+        stuck task its run records, and the run stays resumable or ages out like any other.
+        Scheduled retries and running tasks are not touched. Run it with workers stopped:
+        a task a worker pops mid-reset can be overwritten (see ``_cancel_unstarted``).
+        Returns the number of tasks cancelled.
+        """
+        cancelled = 0
+        for queue in sorted(queues):
+            seen: set[ULID] = set()
+            while True:
+                page = await self.task_state.get_all_tasks(
+                    TaskPagination(queue=queue, status=TaskStatus.SUBMITTED, limit=100)
+                )
+                # A page of only ids already handled means the backend can't see past them
+                # (a saga-mode queue entry outlives its CANCELLED save); stop rather than spin.
+                fresh = [t for t in page if t.id not in seen and t.status == TaskStatus.SUBMITTED]
+                if not fresh:
+                    break
+                seen.update(t.id for t in fresh)
+                cancelled += len(await self._cancel_unstarted([], fresh))
+        if cancelled:
+            logger.info("Cancelled %d queued tasks across %d queues", cancelled, len(queues))
+        return cancelled
+
     async def request_dag_cancellation(self, dag_run_id: ULID) -> DAGCancelResult | None:
         """
         Cancel every non-terminal task belonging to a DAG run.
@@ -857,39 +948,7 @@ class StateManager:
                 # covers both the same way.
                 submitted_or_unsubmitted.append(task)
 
-        to_cancel = scheduled + submitted_or_unsubmitted
-        for task in to_cancel:
-            task.set_status(TaskStatus.CANCELLED)
-
-        if to_cancel:
-            if self._atomic_state is not None and self._atomic_scheduler is not None:
-                pipe = self._atomic_state.pipeline(transaction=True)
-                for task in scheduled:
-                    self._atomic_scheduler.stage_remove(pipe, task.id, task.queue)
-                    self._atomic_state.stage_save(pipe, task)
-                for task in submitted_or_unsubmitted:
-                    # A no-op ZREM/DELETE for a task never enqueued (UNSUBMITTED) —
-                    # harmless, same as removing an already-absent queue member.
-                    self._atomic_state.stage_remove_from_queue(pipe, task)
-                    self._atomic_state.stage_save(pipe, task)
-                await pipe.execute()
-            else:
-                for task in scheduled:
-                    await self.task_scheduler.remove(task.id, task.queue)
-                    await self.task_state.save_task(task)
-                for task in submitted_or_unsubmitted:
-                    await self.task_state.save_task(task)
-
-            # These tasks never go through TaskProcessor (which is what normally
-            # calls finalize_dag_run_task -> record_dag_run_task_terminal on a
-            # terminal transition), so the run's aggregate completed/failed
-            # counters would otherwise never reflect them -- and get_dag_run's
-            # CANCELLING-vs-CANCELLED derivation (§4.4) depends on those counters
-            # reaching len(task_ids) to ever report CANCELLED. Mirror what
-            # finalize_dag_run_task would have recorded: CANCELLED is a stuck
-            # status, so only the counters are updated -- these tasks intentionally
-            # stay in DAG_RUN_PENDING like any other stuck-status task.
-            await asyncio.gather(*(self.record_dag_run_task_terminal(t) for t in to_cancel))
+        to_cancel = await self._cancel_unstarted(scheduled, submitted_or_unsubmitted)
 
         if started:
             await self.cancellation_bus.publish_dag_cancellation(dag_run_id)
@@ -1123,7 +1182,7 @@ class StateManager:
             self._tracked_runs.popitem(last=False)
 
     async def init_fanout(
-        self, dag_run_id: ULID, fanout: FanoutInit, *, ttl: int = 86400, new_run: bool = False
+        self, dag_run_id: ULID, fanout: FanoutInit, *, ttl: int | None = None, new_run: bool = False
     ) -> None:
         """
         Record a dispatching fan-out (see ``TaskStateProtocol.init_fanout``).
@@ -1430,7 +1489,7 @@ class StateManager:
             )
 
     async def init_fan_in(
-        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID], ttl: int = 86400
+        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID], ttl: int | None = None
     ) -> None:
         await self.task_state.init_fan_in(dag_run_id, fan_in_key, predecessor_ids, ttl)
 
@@ -1518,7 +1577,7 @@ class StateManager:
         a task never calls ``generate_callbacks()``, so its ``FanInCallback``/
         ``DynamicFanOutCallback`` never fires and the DAG can't complete on its own.
         Leaving the counter open preserves the run's fan-in tracking and sibling task
-        records (within their TTLs) instead of sweeping them away.
+        records for a resume instead of sweeping them away.
 
         When the task-state adapter implements ``AtomicDagRunProtocol`` (every
         task-state backend), the record + close steps for non-stuck tasks are folded into one

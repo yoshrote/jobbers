@@ -21,7 +21,7 @@ from jobbers.constants import RERUN_ROUTER_TASK
 from jobbers.models.cron_dag import ConcurrencyPolicy, CronDAGEntry
 from jobbers.models.dag import DAGNode, DagRunStatus, DAGTaskSpec, FanInCallback
 from jobbers.models.queue_config import QueueConfig, RatePeriod
-from jobbers.models.task import Task
+from jobbers.models.task import Task, TaskPagination
 from jobbers.models.task_config import DeadLetterPolicy, TaskConfig
 from jobbers.models.task_status import TaskStatus
 from jobbers.state_manager import (
@@ -223,6 +223,18 @@ async def test_clean_dlq_age_keeps_recent_entries(redis, state_manager):
     assert await redis.zscore("dlq", ULID1.bytes) is not None
 
 
+def _without_task_module():
+    """Patch the registry to know no user task, as in the Cleaner, which never imports the task module."""
+    return patch.object(registry, "get_task_config", return_value=None)
+
+
+async def _attach_config(sm, task_id, task_config):
+    """Do to the stored task what the worker does at the start of an attempt: Task.attach_config."""
+    task = await sm.task_state.get_task(task_id)
+    task.attach_config(task_config)
+    await sm.task_state.save_task(task)
+
+
 @pytest.mark.asyncio
 async def test_clean_stale_time_skips_terminal_tasks(redis, state_manager_real_ta):
     """A COMPLETED task with a stale heartbeat entry is NOT re-marked STALLED."""
@@ -242,12 +254,36 @@ async def test_clean_stale_time_skips_terminal_tasks(redis, state_manager_real_t
     stale_config = TaskConfig(
         name="my_task", function=dummy_fn, max_heartbeat_interval=dt.timedelta(minutes=5)
     )
-    with patch.object(registry, "get_task_config", return_value=stale_config):
+    await _attach_config(state_manager_real_ta, ULID1, stale_config)
+    with _without_task_module():
         await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
 
     saved = await state_manager_real_ta.task_state.get_task(ULID1)
     assert saved is not None
     assert saved.status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_clean_stale_time_skips_task_without_heartbeat_interval(redis, state_manager_real_ta):
+    """A STARTED task carrying no max_heartbeat_interval is never stalled, however old its heartbeat."""
+    two_hours_ago = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)
+    started = Task(
+        id=ULID1,
+        name="my_task",
+        queue="default",
+        status=TaskStatus.STARTED,
+        started_at=two_hours_ago,
+        heartbeat_at=two_hours_ago,
+    )
+    await state_manager_real_ta.task_state.save_task(started)
+    await redis.zadd("task-heartbeats:default", {ULID1.bytes: two_hours_ago.timestamp()})
+    await state_manager_real_ta.routing.save_queue_config(QueueConfig(name="default"))
+
+    await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
+
+    saved = await state_manager_real_ta.task_state.get_task(ULID1)
+    assert saved is not None
+    assert saved.status == TaskStatus.STARTED
 
 
 @pytest.mark.asyncio
@@ -269,7 +305,8 @@ async def test_clean_stale_time_removes_heartbeat_on_stall(redis, state_manager_
     stale_config = TaskConfig(
         name="my_task", function=dummy_fn, max_heartbeat_interval=dt.timedelta(minutes=5)
     )
-    with patch.object(registry, "get_task_config", return_value=stale_config):
+    await _attach_config(state_manager_real_ta, ULID1, stale_config)
+    with _without_task_module():
         await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
 
     saved = await state_manager_real_ta.task_state.get_task(ULID1)
@@ -297,8 +334,9 @@ async def test_clean_stale_time_publishes_stale_cancellation_and_counts_it(redis
     stale_config = TaskConfig(
         name="my_task", function=dummy_fn, max_heartbeat_interval=dt.timedelta(minutes=5)
     )
+    await _attach_config(state_manager_real_ta, ULID1, stale_config)
     with (
-        patch.object(registry, "get_task_config", return_value=stale_config),
+        _without_task_module(),
         patch.object(
             state_manager_real_ta.cancellation_bus, "publish_stale_cancellation", new=AsyncMock()
         ) as mock_publish,
@@ -345,7 +383,8 @@ async def test_clean_stale_time_signals_live_worker_via_real_cancellation_bus(re
             monitor = asyncio.create_task(state_manager_real_ta.monitor_task_cancellation(ULID1))
             await asyncio.sleep(0.05)  # let the listener subscribe
 
-            with patch.object(registry, "get_task_config", return_value=stale_config):
+            await _attach_config(state_manager_real_ta, ULID1, stale_config)
+            with _without_task_module():
                 await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
 
             with pytest.raises(StaleTaskCancelledError):
@@ -411,8 +450,13 @@ async def test_clean_stale_time_stalled_dag_task_leaves_run_open(redis, state_ma
     pending task. A STALLED task never calls generate_callbacks(), so its
     FanInCallback/DynamicFanOutCallback never fires and the DAG can't complete on
     its own — the run must stay open (fan-in tracking and sibling records
-    preserved within their TTLs) instead of being swept away as if it had
+    preserved for a resume) instead of being swept away as if it had
     completed normally.
+
+    The stall is still recorded against the run as a failure, as finalize_dag_run_task
+    would have done had the worker survived: otherwise the run reports ``running``
+    forever, clean_dag_runs (which keeps running runs) never ages it out, and resume's
+    per-stuck-task reconcile undoes an increment that was never made.
     """
     two_hours_ago = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)
     dag_run_id = ULID()
@@ -436,12 +480,16 @@ async def test_clean_stale_time_stalled_dag_task_leaves_run_open(redis, state_ma
         max_heartbeat_interval=dt.timedelta(minutes=5),
         cleanup_on=frozenset({TaskStatus.STALLED}),
     )
-    with patch.object(registry, "get_task_config", return_value=stale_config):
+    await _attach_config(state_manager_real_ta, ULID1, stale_config)
+    with _without_task_module():
         await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
 
     saved = await state_manager_real_ta.task_state.get_task(ULID1)
     assert saved is not None
     assert saved.status == TaskStatus.STALLED
+    run = await state_manager_real_ta.get_dag_run(dag_run_id)
+    assert run is not None
+    assert run.status == DagRunStatus.FAILED
     # Never closed out of DAG_RUN_PENDING: close_dag_run_task still finds it
     # pending and decrements successfully, instead of reporting -1 (already closed).
     assert await state_manager_real_ta.close_dag_run_task(dag_run_id, ULID1) == 0
@@ -470,7 +518,8 @@ async def test_clean_stale_time_stalled_task_with_dlq_policy_moves_to_dlq(redis,
         max_heartbeat_interval=dt.timedelta(minutes=5),
         dead_letter_policy=DeadLetterPolicy.SAVE,
     )
-    with patch.object(registry, "get_task_config", return_value=stale_config):
+    await _attach_config(state_manager_real_ta, ULID1, stale_config)
+    with _without_task_module():
         await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
 
     saved = await state_manager_real_ta.task_state.get_task(ULID1)
@@ -501,7 +550,8 @@ async def test_clean_stale_time_stalled_task_without_dlq_policy_skips_dlq(redis,
     stale_config = TaskConfig(
         name="my_task", function=dummy_fn, max_heartbeat_interval=dt.timedelta(minutes=5)
     )
-    with patch.object(registry, "get_task_config", return_value=stale_config):
+    await _attach_config(state_manager_real_ta, ULID1, stale_config)
+    with _without_task_module():
         await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
 
     saved = await state_manager_real_ta.task_state.get_task(ULID1)
@@ -532,7 +582,8 @@ async def test_clean_stale_time_stalled_task_with_dlq_policy_saga_mode(saga_stat
         max_heartbeat_interval=dt.timedelta(minutes=5),
         dead_letter_policy=DeadLetterPolicy.SAVE,
     )
-    with patch.object(registry, "get_task_config", return_value=stale_config):
+    await _attach_config(saga_state_manager, ULID1, stale_config)
+    with _without_task_module():
         await saga_state_manager.clean(stale_time=dt.timedelta(minutes=30))
 
     saved = await saga_state_manager.task_state.get_task(ULID1)
@@ -2370,7 +2421,8 @@ async def test_clean_stale_task_saga_mode(saga_state_manager):
     stale_config = TaskConfig(
         name="my_task", function=dummy_fn, max_heartbeat_interval=dt.timedelta(minutes=5)
     )
-    with patch.object(registry, "get_task_config", return_value=stale_config):
+    await _attach_config(saga_state_manager, ULID1, stale_config)
+    with _without_task_module():
         await saga_state_manager.clean(stale_time=dt.timedelta(minutes=30))
 
     saved = await saga_state_manager.task_state.get_task(ULID1)
@@ -3156,3 +3208,79 @@ async def test_a_fanout_that_starts_its_own_run_skips_the_check(state_manager_re
         instances=(FanoutInstance(scope_id=ULID(), item_index=0, root_task_id=ULID()),),
     )
     await sm.init_fanout(ULID(), fanout, new_run=True)  # does not raise
+
+
+# ── cancel_queued_tasks (the Cleaner's --cancel-queued-tasks) ─────────────────
+
+
+@pytest.fixture(params=["redis", "sql"])
+def reset_sm(request):
+    """cancel_queued_tasks runs against a Redis- and a SQL-backed StateManager."""
+    return request.getfixturevalue(
+        "state_manager_real_ta" if request.param == "redis" else "state_manager_sql"
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancel_queued_tasks_empties_queues_and_records_dag_runs(reset_sm):
+    """
+    Every queued task is taken off its queue and saved CANCELLED; running tasks are left.
+
+    A cancelled DAG task is recorded against its run the way a DAG cancel records it, so
+    the run reports the failure instead of sitting at ``running`` with nothing queued.
+    """
+    sm = reset_sm
+    dag_run_id = ULID()
+    plain = Task(id=ULID(), name="my_task", queue="default")
+    in_dag = Task(id=ULID(), name="my_task", queue="other", dag_run_id=dag_run_id, dag_run_name="run")
+    running = Task(id=ULID(), name="my_task", queue="default")
+    # A worker claims `running` off the queue before the others are queued.
+    running.set_status(TaskStatus.SUBMITTED)
+    await sm.task_submit.submit_task(running)
+    claimed = await sm.task_submit.get_next_task({"default"}, pop_timeout=1)
+    assert claimed is not None
+    assert claimed.id == running.id
+    claimed.set_status(TaskStatus.STARTED)
+    await sm.task_state.save_task(claimed)
+    for task in (plain, in_dag):
+        task.set_status(TaskStatus.SUBMITTED)
+        await sm.task_submit.submit_task(task)
+
+    assert await sm.cancel_queued_tasks({"default", "other"}) == 2
+
+    for task_id in (plain.id, in_dag.id):
+        saved = await sm.task_state.get_task(task_id)
+        assert saved is not None
+        assert saved.status == TaskStatus.CANCELLED
+    still_running = await sm.task_state.get_task(running.id)
+    assert still_running is not None
+    assert still_running.status == TaskStatus.STARTED
+    for queue in ("default", "other"):
+        queued = await sm.task_state.get_all_tasks(TaskPagination(queue=queue, status=TaskStatus.SUBMITTED))
+        assert queued == []
+    run = await sm.get_dag_run(dag_run_id)
+    assert run is not None
+    assert run.status != DagRunStatus.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_cancel_queued_tasks_with_nothing_queued(reset_sm):
+    """An empty queue set or empty queues cancel nothing."""
+    assert await reset_sm.cancel_queued_tasks(set()) == 0
+    assert await reset_sm.cancel_queued_tasks({"default"}) == 0
+
+
+@pytest.mark.asyncio
+async def test_clean_cancel_queued_tasks_uses_every_known_queue(state_manager_real_ta):
+    """clean(cancel_queued_tasks=True) resets every queue the routing backend knows."""
+    sm = state_manager_real_ta
+    await sm.routing.save_queue_config(QueueConfig(name="default"))
+    task = Task(id=ULID(), name="my_task", queue="default")
+    task.set_status(TaskStatus.SUBMITTED)
+    await sm.task_submit.submit_task(task)
+
+    await sm.clean(cancel_queued_tasks=True)
+
+    saved = await sm.task_state.get_task(task.id)
+    assert saved is not None
+    assert saved.status == TaskStatus.CANCELLED

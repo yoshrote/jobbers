@@ -290,7 +290,7 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     # Redis backends so key count stays flat regardless of collector/nesting count;
     # SQL backends accept dag_run_id for protocol parity but don't need it for routing)
     async def init_fan_in(
-        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID], ttl: int = 86400
+        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID], ttl: int | None = None
     ) -> None: ...
     async def fan_in_complete(self, dag_run_id: ULID, fan_in_key: str, task_id: ULID) -> int: ...
     async def get_fan_in_members(self, dag_run_id: ULID, fan_in_key: str) -> list[ULID]: ...
@@ -303,7 +303,7 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         """
         ...
 
-    async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int = 86400) -> None:
+    async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int | None = None) -> None:
         """Extend (never shrink) this run's fan-in and scope tracking TTL. No-op if it doesn't exist."""
         ...
 
@@ -322,7 +322,7 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         """
         ...
 
-    async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int = 86400) -> None:
+    async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None) -> None:
         """
         Record a dispatching fan-out: its open-instance count, and one scope per instance.
 
@@ -406,7 +406,17 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
 
     async def get_dag_runs(self, pagination: DAGRunPagination) -> tuple[list[DAGRunSummary], int]: ...
     async def get_dag_run(self, dag_run_id: ULID) -> DAGRunDetail | None: ...
-    async def clean_dag_runs(self, now: dt.datetime, max_age: dt.timedelta) -> None: ...
+    async def clean_dag_runs(
+        self, now: dt.datetime, max_age: dt.timedelta, *, include_in_progress: bool = False
+    ) -> None:
+        """
+        Delete runs submitted more than ``max_age`` ago, with all their tracking.
+
+        Keeps a run that still has a task in flight (``dag_run_in_progress`` over its
+        pending tasks' statuses) unless ``include_in_progress`` is set.
+        """
+        ...
+
     async def close_dag_run_task(self, dag_run_id: ULID, task_id: ULID) -> int:
         """
         Mark task_id resolved within dag_run_id's pending set; return the remaining count.
@@ -468,13 +478,6 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     async def drop_stale_indexes(self) -> list[str]: ...
     async def delete_task(self, task: Task) -> None: ...
     async def clean_terminal_tasks(self, now: dt.datetime, max_age: dt.timedelta) -> None: ...
-    async def clean(
-        self,
-        queues: set[str],
-        now: dt.datetime,
-        min_queue_age: dt.datetime | None,
-        max_queue_age: dt.datetime | None,
-    ) -> None: ...
 
 
 @runtime_checkable
@@ -561,7 +564,7 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         dag_run_id: ULID,
         fan_in_key: str,
         predecessor_ids: set[ULID],
-        ttl: int = 86400,
+        ttl: int | None = None,
     ) -> None: ...
     def stage_register_dag_run_task(
         self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID, *, closed: bool
