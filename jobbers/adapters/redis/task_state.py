@@ -20,26 +20,36 @@ from jobbers.utils.serialization import deserialize
 if TYPE_CHECKING:
     from redis.asyncio.client import Pipeline, Redis
 
-    from jobbers.models.dag import DagRunOutcome, DAGRunPagination
+    from jobbers.models.dag import DAGRunPagination
     from jobbers.protocols import TransactionHandle
 
 
-# Atomically increments the run's completed/failed field in its per-run meta Hash and
-# recomputes+persists the aggregate status. Returns 0 if the run's meta hash is missing
-# (already cleaned up), 1 otherwise. Never itself produces 'complete' -- that's written
-# separately by mark_dag_run_complete, gated on failed_count == 0.
-_RECORD_DAG_RUN_TERMINAL_SCRIPT = """
+# Records or forgets per-task outcomes in the run's two outcome sets (see
+# SharedTaskAdapterMixin._OUTCOMES_SCRIPT) and rewrites the meta record's failed/completed
+# counts and status from the sets' sizes. Never itself produces 'complete' -- that's
+# written separately by mark_dag_run_complete, gated on failed == 0.
+_OUTCOMES_SCRIPT = """
     if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-    local field = 'failed'
-    if ARGV[1] == 'completed' then field = 'completed' end
-    redis.call('HINCRBY', KEYS[1], field, 1)
-    local completed = tonumber(redis.call('HGET', KEYS[1], 'completed')) or 0
-    local failed = tonumber(redis.call('HGET', KEYS[1], 'failed')) or 0
+    local mode = ARGV[1]
+    local changed = 0
+    for i = 2, #ARGV do
+        local id = ARGV[i]
+        if mode == 'failed' then
+            changed = changed + redis.call('SADD', KEYS[2], id) + redis.call('SREM', KEYS[3], id)
+        elseif mode == 'completed' then
+            changed = changed + redis.call('SADD', KEYS[3], id) + redis.call('SREM', KEYS[2], id)
+        else
+            changed = changed + redis.call('SREM', KEYS[2], id) + redis.call('SREM', KEYS[3], id)
+        end
+    end
+    if changed == 0 then return 1 end
+    local failed = redis.call('SCARD', KEYS[2])
+    local completed = redis.call('SCARD', KEYS[3])
     local status = 'running'
     if failed > 0 then
         if completed > 0 then status = 'partial_failure' else status = 'failed' end
     end
-    redis.call('HSET', KEYS[1], 'status', status)
+    redis.call('HSET', KEYS[1], 'failed', failed, 'completed', completed, 'status', status)
     return 1
 """
 
@@ -52,27 +62,6 @@ _MARK_DAG_RUN_COMPLETE_SCRIPT = """
     if failed == 0 then
         redis.call('HSET', KEYS[1], 'status', 'complete')
     end
-    return 1
-"""
-
-# Mirror image of _RECORD_DAG_RUN_TERMINAL_SCRIPT's 'failed' branch: decrements 'failed'
-# by ARGV[1] (floored at 0) instead of incrementing either counter, and recomputes status
-# the same way. Used by reconcile_dag_run_task_retry to undo count stuck tasks' earlier
-# failure records before they're resubmitted, in one
-# round trip rather than one call per task. No-op (returns 0) if the run's meta hash is
-# missing.
-_RECONCILE_DAG_RUN_TASK_RETRY_SCRIPT = """
-    if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-    local failed = tonumber(redis.call('HGET', KEYS[1], 'failed')) or 0
-    local count = tonumber(ARGV[1])
-    failed = math.max(0, failed - count)
-    redis.call('HSET', KEYS[1], 'failed', failed)
-    local completed = tonumber(redis.call('HGET', KEYS[1], 'completed')) or 0
-    local status = 'running'
-    if failed > 0 then
-        if completed > 0 then status = 'partial_failure' else status = 'failed' end
-    end
-    redis.call('HSET', KEYS[1], 'status', status)
     return 1
 """
 
@@ -89,14 +78,11 @@ class RedisTaskState(SharedTaskAdapterMixin):
     DAG_RUNS = "dag-runs"
     # Hash per run: name, status, completed (int), failed (int).
     DAG_RUN_META = "dag-run:{dag_run_id}:meta".format
+    _OUTCOMES_SCRIPT = _OUTCOMES_SCRIPT
 
     def __init__(self, data_store: Redis) -> None:
         super().__init__(data_store)
-        self._record_dag_run_terminal_script = data_store.register_script(_RECORD_DAG_RUN_TERMINAL_SCRIPT)
         self._mark_dag_run_complete_script = data_store.register_script(_MARK_DAG_RUN_COMPLETE_SCRIPT)
-        self._reconcile_dag_run_task_retry_script = data_store.register_script(
-            _RECONCILE_DAG_RUN_TASK_RETRY_SCRIPT
-        )
 
     # -- Storage primitives --------------------------------------------------
 
@@ -279,34 +265,6 @@ class RedisTaskState(SharedTaskAdapterMixin):
     async def clear_dag_run_cancellation(self, dag_run_id: ULID) -> None:
         """Clear a previously-set cancellation marker (HDEL). No-op if it wasn't set."""
         await self.data_store.hdel(self.DAG_RUN_META(dag_run_id=dag_run_id), "cancelled_at")
-
-    async def reconcile_dag_run_task_retry(self, dag_run_id: ULID, count: int = 1) -> None:
-        """Undo ``count`` earlier 'failed' terminal-outcome records for tasks about to be retried."""
-        await self._reconcile_dag_run_task_retry_script(
-            keys=[self.DAG_RUN_META(dag_run_id=dag_run_id)], args=[count]
-        )
-
-    async def record_dag_run_task_terminal(self, dag_run_id: ULID, outcome: DagRunOutcome) -> None:
-        """Atomically increment the run's completed/failed counters and recompute+persist status."""
-        await self._record_dag_run_terminal_script(
-            keys=[self.DAG_RUN_META(dag_run_id=dag_run_id)], args=[outcome]
-        )
-
-    async def stage_record_dag_run_task_terminal(
-        self, pipe: TransactionHandle, dag_run_id: ULID, outcome: DagRunOutcome
-    ) -> None:
-        """
-        Stage record_dag_run_task_terminal onto pipe (part of AtomicDagRunProtocol).
-
-        Must be awaited: this only queues the EVALSHA command onto pipe, it does not
-        execute it (registered Lua scripts are coroutines under redis-py's async
-        client regardless of the target). The real result is only available in the
-        list returned by the eventual `await pipe.execute()`.
-        """
-        p: Any = pipe
-        await self._record_dag_run_terminal_script(
-            keys=[self.DAG_RUN_META(dag_run_id=dag_run_id)], args=[outcome], client=p
-        )
 
     async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
         """Set status='complete' iff failed_count == 0. No-op if the run's record is missing."""

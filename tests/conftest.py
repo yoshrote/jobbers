@@ -188,7 +188,7 @@ class DummyTaskState:
         """Record direct run membership so record_terminal_task's bookkeeping is assertable."""
         self.registered_dag_run_tasks.append((dag_run_id, task_id, closed))
 
-    async def record_dag_run_task_terminal(self, dag_run_id: ULID, outcome: object) -> None:
+    async def record_dag_run_task_terminal(self, dag_run_id: ULID, task_id: ULID, outcome: object) -> None:
         """No-op: saga-mode tests exercising this only assert on the task-save sequence."""
 
     async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
@@ -203,7 +203,7 @@ class DummyTaskState:
     async def clear_dag_run_cancellation(self, dag_run_id: ULID) -> None:
         self._cancelling.discard(dag_run_id)
 
-    async def reconcile_dag_run_task_retry(self, dag_run_id: ULID, count: int = 1) -> None:
+    async def forget_dag_run_task_outcomes(self, dag_run_id: ULID, task_ids: list[ULID]) -> None:
         """No-op: saga-mode tests exercising this only assert on the task-save/enqueue sequence."""
 
     async def dag_run_fan_in_alive(self, dag_run_id: ULID) -> bool:

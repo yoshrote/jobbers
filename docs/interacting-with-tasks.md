@@ -170,7 +170,7 @@ Individual errors do not abort the rest of the batch.
 
 Tasks with `dead_letter_policy=DeadLetterPolicy.SAVE` are written to the dead letter queue (DLQ) when they permanently fail (all retries exhausted). You can inspect them, resubmit them back onto their original queue, or discard them.
 
-> **DAG tasks:** this endpoint resubmits a task in isolation — for a task that's part of a DAG run, that skips the run's fan-in tracking and aggregate counters, which can leave the run's status inconsistent with what actually happened. Prefer [resuming the run](interacting-with-dags.md#4-resuming-dag-runs) (`POST /dags/{dag_run_id}/resume`), which resubmits every stuck task in the run and keeps that bookkeeping intact. DLQ resubmit here is for standalone tasks that aren't part of a DAG.
+> **DAG tasks:** a task that is part of a DAG run is retried the way [resuming the run](interacting-with-dags.md#4-resuming-dag-runs) retries it: from its stored record (not the DLQ's copy), with its fan-out arm reopened and its failure taken off the run's status. Only the tasks you resubmit are retried; `POST /dags/{dag_run_id}/resume` retries every stuck task in the run. An entry whose task is no longer stuck, or no longer exists, is removed from the DLQ and not resubmitted, and is left out of the response's `tasks`.
 
 ### Browse the DLQ
 

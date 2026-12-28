@@ -1123,9 +1123,9 @@ async def _settle(
     task.completed_at = completed_at
     await state.save_task(task)
     if status in TaskStatus.stuck_statuses():
-        await state.record_dag_run_task_terminal(task.dag_run_id, "failed")
+        await state.record_dag_run_task_terminal(task.dag_run_id, task.id, "failed")
     else:
-        await state.record_dag_run_task_terminal(task.dag_run_id, "completed")
+        await state.record_dag_run_task_terminal(task.dag_run_id, task.id, "completed")
         await state.close_dag_run_task(task.dag_run_id, task.id)
 
 
@@ -1421,7 +1421,7 @@ async def test_record_dag_run_task_terminal_failed_only_yields_failed(task_adapt
     task.dag_run_id = ULID1
     await submit.submit_task(task)
 
-    await state.record_dag_run_task_terminal(ULID1, "failed")
+    await state.record_dag_run_task_terminal(ULID1, task.id, "failed")
 
     detail = await state.get_dag_run(ULID1)
     assert detail is not None
@@ -1436,8 +1436,8 @@ async def test_record_dag_run_task_terminal_failed_then_completed_yields_partial
     task.dag_run_id = ULID1
     await submit.submit_task(task)
 
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.record_dag_run_task_terminal(ULID1, "completed")
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+    await state.record_dag_run_task_terminal(ULID1, ULID3, "completed")
 
     detail = await state.get_dag_run(ULID1)
     assert detail is not None
@@ -1452,7 +1452,7 @@ async def test_mark_dag_run_complete_sets_complete_when_failed_count_zero(task_a
     task.dag_run_id = ULID1
     await submit.submit_task(task)
 
-    await state.record_dag_run_task_terminal(ULID1, "completed")
+    await state.record_dag_run_task_terminal(ULID1, task.id, "completed")
     await state.mark_dag_run_complete(ULID1)
 
     detail = await state.get_dag_run(ULID1)
@@ -1468,7 +1468,7 @@ async def test_mark_dag_run_complete_noop_when_failed_count_nonzero(task_adapter
     task.dag_run_id = ULID1
     await submit.submit_task(task)
 
-    await state.record_dag_run_task_terminal(ULID1, "failed")
+    await state.record_dag_run_task_terminal(ULID1, task.id, "failed")
     await state.mark_dag_run_complete(ULID1)
 
     detail = await state.get_dag_run(ULID1)
@@ -1529,7 +1529,7 @@ async def test_get_dag_run_status_cancelling_while_tasks_still_pending(task_adap
     await submit.submit_task(task_b)
 
     await state.mark_dag_run_cancelling(ULID1)
-    await state.record_dag_run_task_terminal(ULID1, "completed")  # only 1 of 2 tasks settled
+    await state.record_dag_run_task_terminal(ULID1, task_a.id, "completed")  # only 1 of 2 tasks settled
 
     detail = await state.get_dag_run(ULID1)
     assert detail is not None
@@ -1548,8 +1548,8 @@ async def test_get_dag_run_status_cancelled_once_all_tasks_settled(task_adapter)
     await submit.submit_task(task_b)
 
     await state.mark_dag_run_cancelling(ULID1)
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.record_dag_run_task_terminal(ULID1, "failed")
+    await state.record_dag_run_task_terminal(ULID1, task_a.id, "failed")
+    await state.record_dag_run_task_terminal(ULID1, task_b.id, "failed")
 
     detail = await state.get_dag_run(ULID1)
     assert detail is not None
@@ -1567,7 +1567,7 @@ async def test_get_dag_runs_list_shows_cancelling_once_requested(task_adapter):
     await state.mark_dag_run_cancelling(ULID1)
     # Even a fully-settled run shows CANCELLING in the cheap list view -- only
     # get_dag_run distinguishes CANCELLED (see module docstring / design doc).
-    await state.record_dag_run_task_terminal(ULID1, "completed")
+    await state.record_dag_run_task_terminal(ULID1, task.id, "completed")
 
     runs, _ = await state.get_dag_runs(DAGRunPagination())
     assert runs[0].status == DagRunStatus.CANCELLING
@@ -1603,116 +1603,115 @@ async def test_clear_dag_run_cancellation_noop_when_not_cancelling(task_adapter)
     assert await state.is_dag_run_cancelling(ULID1) is False
 
 
-# ── reconcile_dag_run_task_retry ────────────────────────────────────────────────
+# ── per-task outcomes: idempotent records, forget ───────────────────────────────
 
 
-@pytest.mark.asyncio
-async def test_reconcile_dag_run_task_retry_decrements_failed_count(task_adapter):
-    """reconcile_dag_run_task_retry undoes exactly one prior 'failed' record."""
-    state, submit = task_adapter
+async def _run_status(state) -> DagRunStatus:
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    return detail.status
+
+
+async def _outcome_run(submit) -> None:
     task = make_task(submitted_at=FROZEN_TIME)
     task.dag_run_id = ULID1
     await submit.submit_task(task)
 
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.reconcile_dag_run_task_retry(ULID1)
 
-    # One of the two failures was undone: status stays 'failed' (still one left),
-    # but a further reconcile + a completion should now be able to reach 'complete'.
-    await state.reconcile_dag_run_task_retry(ULID1)
+@pytest.mark.asyncio
+async def test_recording_a_tasks_outcome_twice_counts_it_once(task_adapter):
+    """A task's failure recorded twice (its worker and the Cleaner) is still one failure."""
+    state, submit = task_adapter
+    await _outcome_run(submit)
+
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+    await state.forget_dag_run_task_outcomes(ULID1, [ULID2])
     await state.mark_dag_run_complete(ULID1)
 
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.COMPLETE
+    assert await _run_status(state) == DagRunStatus.COMPLETE
 
 
 @pytest.mark.asyncio
-async def test_reconcile_dag_run_task_retry_floors_at_zero(task_adapter):
-    """reconcile_dag_run_task_retry never takes the failed counter below zero."""
+async def test_a_tasks_later_outcome_replaces_its_earlier_one(task_adapter):
+    """A task that failed and then completed (a retry) counts only as completed."""
     state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
+    await _outcome_run(submit)
 
-    # No prior failures recorded -- must be a no-op, not go negative.
-    await state.reconcile_dag_run_task_retry(ULID1)
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "completed")
+    assert await _run_status(state) == DagRunStatus.RUNNING
+
     await state.mark_dag_run_complete(ULID1)
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.COMPLETE
+    assert await _run_status(state) == DagRunStatus.COMPLETE
 
 
 @pytest.mark.asyncio
-async def test_reconcile_dag_run_task_retry_count_decrements_in_one_call(task_adapter):
-    """A single call with count=N undoes N prior 'failed' records, same as N calls with count=1."""
+async def test_forget_drops_only_the_named_tasks_outcomes(task_adapter):
+    """Forgetting one task's failure leaves another's standing."""
     state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
+    await _outcome_run(submit)
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+    await state.record_dag_run_task_terminal(ULID1, ULID3, "failed")
 
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-
-    await state.reconcile_dag_run_task_retry(ULID1, count=2)
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.FAILED  # one failure still outstanding
-
-    await state.reconcile_dag_run_task_retry(ULID1, count=1)
+    await state.forget_dag_run_task_outcomes(ULID1, [ULID2])
     await state.mark_dag_run_complete(ULID1)
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.COMPLETE
+    assert await _run_status(state) == DagRunStatus.FAILED
 
-
-@pytest.mark.asyncio
-async def test_reconcile_dag_run_task_retry_count_floors_at_zero(task_adapter):
-    """A count larger than the outstanding failures floors at zero rather than going negative."""
-    state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
-
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-
-    await state.reconcile_dag_run_task_retry(ULID1, count=5)
+    await state.forget_dag_run_task_outcomes(ULID1, [ULID3])
     await state.mark_dag_run_complete(ULID1)
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.COMPLETE
+    assert await _run_status(state) == DagRunStatus.COMPLETE
 
 
 @pytest.mark.asyncio
-async def test_reconcile_dag_run_task_retry_noop_when_run_missing(task_adapter):
-    """reconcile_dag_run_task_retry on an unknown dag_run_id does not raise."""
+async def test_forget_without_an_outcome_is_a_noop(task_adapter):
+    """Forgetting a task that never had an outcome changes nothing."""
     state, submit = task_adapter
-    await state.reconcile_dag_run_task_retry(ULID())
+    await _outcome_run(submit)
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+
+    await state.forget_dag_run_task_outcomes(ULID1, [ULID3])
+    assert await _run_status(state) == DagRunStatus.FAILED
 
 
 @pytest.mark.asyncio
-async def test_reconcile_dag_run_task_retry_recomputes_partial_failure_back_to_running(task_adapter):
-    """After undoing the only failure, a run with a completion recorded reads as running, not partial_failure."""
+async def test_forget_noop_when_run_missing(task_adapter):
+    """forget_dag_run_task_outcomes on an unknown dag_run_id does not raise."""
+    state, _ = task_adapter
+    await state.forget_dag_run_task_outcomes(ULID(), [ULID2])
+
+
+@pytest.mark.asyncio
+async def test_forget_recomputes_partial_failure_back_to_running(task_adapter):
+    """After forgetting the only failure, a run with a completion recorded reads as running."""
     state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
+    await _outcome_run(submit)
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+    await state.record_dag_run_task_terminal(ULID1, ULID3, "completed")
+    assert await _run_status(state) == DagRunStatus.PARTIAL_FAILURE
+
+    await state.forget_dag_run_task_outcomes(ULID1, [ULID2])
+    assert await _run_status(state) == DagRunStatus.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_requeueing_a_dag_task_forgets_its_outcome(task_adapter):
+    """stage_requeue drops the task's recorded failure in the same transaction."""
+    state, submit = task_adapter
+    task = make_task(ULID2, submitted_at=FROZEN_TIME)
     task.dag_run_id = ULID1
     await submit.submit_task(task)
+    task.set_status(TaskStatus.FAILED)
+    await state.save_task(task)
+    await state.record_dag_run_task_terminal(ULID1, task.id, "failed")
+    assert await _run_status(state) == DagRunStatus.FAILED
 
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.record_dag_run_task_terminal(ULID1, "completed")
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.PARTIAL_FAILURE
+    task.set_status(TaskStatus.SUBMITTED)
+    pipe = state.pipeline(transaction=True)
+    state.stage_requeue(pipe, task)
+    await pipe.execute()
 
-    await state.reconcile_dag_run_task_retry(ULID1)
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.RUNNING
+    assert await _run_status(state) == DagRunStatus.RUNNING
 
 
 # ── fan-in ────────────────────────────────────────────────────────────────────
@@ -2036,7 +2035,7 @@ async def test_stage_record_dag_run_task_terminal_matches_the_unstaged_call(task
     await submit.submit_task(task)
 
     pipe = state.pipeline(transaction=True)
-    await state.stage_record_dag_run_task_terminal(pipe, ULID1, "failed")
+    state.stage_record_dag_run_task_terminal(pipe, ULID1, task.id, "failed")
     await pipe.execute()
 
     detail = await state.get_dag_run(ULID1)
@@ -2062,7 +2061,7 @@ async def test_membership_and_terminal_counters_commit_together(task_adapter):
     pipe = state.pipeline(transaction=True)
     state.stage_save(pipe, placeholder)
     state.stage_register_dag_run_task(pipe, ULID1, placeholder.id, closed=False)
-    await state.stage_record_dag_run_task_terminal(pipe, ULID1, "failed")
+    state.stage_record_dag_run_task_terminal(pipe, ULID1, placeholder.id, "failed")
     await pipe.execute()
 
     assert await state.get_task(placeholder.id) is not None

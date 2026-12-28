@@ -105,9 +105,11 @@ async def _complete(processor: TaskProcessor, task: Task, results: dict | None =
 
 
 async def _fail(processor: TaskProcessor, task: Task) -> None:
-    """Fail *task* permanently the way the worker does."""
-    task.status = TaskStatus.FAILED
+    """Fail *task* permanently the way the worker does: claim it STARTED, then fail_task, then finalize."""
+    task.status = TaskStatus.STARTED
     await processor.state_manager.save_task(task)
+    task.status = TaskStatus.FAILED
+    assert await processor.state_manager.fail_task(task)
     await processor.state_manager.finalize_dag_run_task(task)
 
 

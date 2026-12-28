@@ -438,8 +438,26 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
 
     # DAG run aggregate status — wholly additive to the pending/closed mechanism above;
     # neither of these reads or writes DAG_RUN_PENDING/DAG_RUN_CLOSED state.
-    async def record_dag_run_task_terminal(self, dag_run_id: ULID, outcome: DagRunOutcome) -> None:
-        """Atomically increment the run's completed/failed counters and recompute+persist status."""
+    async def record_dag_run_task_terminal(
+        self, dag_run_id: ULID, task_id: ULID, outcome: DagRunOutcome
+    ) -> None:
+        """
+        Record *task_id*'s outcome in its run, replacing any earlier one, and recompute the run's status.
+
+        Outcomes are kept per task, and the run's failed/completed counts are their
+        totals, so recording the same outcome twice changes nothing. No-op if the run's
+        record is missing.
+        """
+        ...
+
+    async def forget_dag_run_task_outcomes(self, dag_run_id: ULID, task_ids: list[ULID]) -> None:
+        """
+        Drop the recorded outcomes of *task_ids* and recompute the run's status.
+
+        For tasks about to run again. ``stage_requeue`` stages this for a DAG task on the
+        atomic backends; saga paths call it themselves. No-op if none had an outcome or the
+        run's record is missing.
+        """
         ...
 
     async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
@@ -464,21 +482,6 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         Required before resuming a cancelled run: TaskProcessor's is_dag_run_cancelling
         gates in post_process/_handle_retry would otherwise keep suppressing the
         resumed task's own descendants/retries. No-op if the run isn't cancelling.
-        """
-        ...
-
-    # DAG run resume support (see "Resuming DAG runs" in docs/interacting-with-dags.md)
-    async def reconcile_dag_run_task_retry(self, dag_run_id: ULID, count: int = 1) -> None:
-        """
-        Undo ``count`` earlier 'failed' terminal-outcome records for tasks about to be retried.
-
-        record_dag_run_task_terminal's 'failed' counter is otherwise monotonic --
-        without this, a stuck task that's resumed
-        and succeeds would leave the run at partial_failure forever, since the
-        original failure's increment is never undone by a later success. Takes a
-        ``count`` rather than requiring one call per task so resuming N stuck tasks
-        in a run costs one round trip, not N. Floored at 0; no-op if the run's
-        record is missing.
         """
         ...
 
@@ -692,17 +695,15 @@ class AtomicDagRunTerminalProtocol(Protocol):  # pragma: no cover
 
     def pipeline(self, transaction: bool = True) -> TransactionHandle: ...
 
-    async def stage_record_dag_run_task_terminal(
-        self, pipe: TransactionHandle, dag_run_id: ULID, outcome: DagRunOutcome
+    def stage_record_dag_run_task_terminal(
+        self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID, outcome: DagRunOutcome
     ) -> None:
         """
-        Stage the counter-increment + status recompute onto pipe.
+        Stage ``record_dag_run_task_terminal`` onto pipe (no execute).
 
-        Must be awaited even though it only queues a command onto pipe and performs
-        no I/O of its own: registered Lua scripts (redis-py's AsyncScript) are
-        coroutines regardless of whether `client` is the live connection or a
-        pipeline. The actual result is only available in the list returned by
-        `await pipe.execute()`.
+        Synchronous, so a caller can stage it from an ``atomic_save_if_status`` callback
+        and record a task's outcome in the same transaction as the status write that
+        produced it: a write that loses its compare-and-set then records nothing.
         """
         ...
 

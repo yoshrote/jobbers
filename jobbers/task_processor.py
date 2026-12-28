@@ -399,6 +399,9 @@ class TaskProcessor:
     def __init__(self, state_manager: StateManager) -> None:
         self.state_manager = state_manager
         self._current_promise: Awaitable[Any] | None = None
+        # Tasks whose outcome write lost its compare-and-set (the Cleaner marked them
+        # STALLED first). process() then leaves the stored STALLED, and its run, alone.
+        self._outcome_lost: set[ULID] = set()
 
     async def run(self, task: Task) -> None:
         with self.state_manager.cancel_event(task.id, task.dag_run_id):
@@ -478,10 +481,14 @@ class TaskProcessor:
                     _current_task_cv.reset(_token)
 
             await self.state_manager.remove_task_heartbeat(task)
-            if not result_kept:
+            if not result_kept or task.id in self._outcome_lost:
                 # The Cleaner marked the task STALLED while it ran, and that stored status
-                # stands. Its follow-on work would build on a result the run never keeps,
-                # and the stall was already recorded against its run, so stop here.
+                # stands: the worker's own outcome (success, failure, cancel, retry) was
+                # not written. Its follow-on work would build on a result the run never
+                # keeps, and the stall was already recorded against its run, so stop here.
+                self._outcome_lost.discard(task.id)
+                if ex is not None:
+                    raise ex
                 return task
 
         # Metrics recording
@@ -506,9 +513,10 @@ class TaskProcessor:
             try:
                 await self._post_process_retrying(task, dynamic_fanout)
             except Exception as exc:
-                await self._handle_continuation_failure(
+                if not await self._handle_continuation_failure(
                     task, exc, dynamic_fanout, expected=TaskStatus.COMPLETED
-                )
+                ):
+                    return task
 
         # Runs after post_process so any fan-out arms this task
         # spawned are already registered in the DAG run before this task is closed
@@ -758,7 +766,7 @@ class TaskProcessor:
         dynamic_fanout: DynamicFanOut | None,
         *,
         expected: TaskStatus,
-    ) -> None:
+    ) -> bool:
         """
         Mark a task whose function succeeded but whose post-processing raised CONTINUATION_FAILED.
 
@@ -766,7 +774,10 @@ class TaskProcessor:
         any) is stored so a resume or DLQ resubmit redoes only the post-processing. The
         status is stuck, so the task holds its run and its arm open, shows the run as
         failed, and goes to the DLQ per its stored policy. *expected* is the status this
-        write replaces: COMPLETED on a first attempt, STARTED on a redo.
+        write replaces: COMPLETED on a first attempt, STARTED on a redo. Returns whether
+        the write applied; when it did not (the Cleaner marked a redo STALLED first), the
+        caller must leave the task and its run alone, as the stored STALLED was already
+        recorded.
         """
         logger.exception("Post-processing failed for task %s: %s", task.id, exc)
         task.errors.append(f"post_process failed: {exc}")
@@ -775,7 +786,7 @@ class TaskProcessor:
         if dynamic_fanout is not None:
             task.pending_fanout = StoredFanOut.from_fanout(dynamic_fanout)
         task.set_status(TaskStatus.CONTINUATION_FAILED)
-        await self.state_manager.fail_continuation(task, expected=expected)
+        return await self.state_manager.fail_continuation(task, expected=expected)
 
     async def _redo_continuation(self, task: Task) -> Task:
         """
@@ -798,7 +809,11 @@ class TaskProcessor:
             try:
                 await self._post_process_retrying(task, fanout, redo=True)
             except Exception as exc:
-                await self._handle_continuation_failure(task, exc, fanout, expected=TaskStatus.STARTED)
+                if not await self._handle_continuation_failure(
+                    task, exc, fanout, expected=TaskStatus.STARTED
+                ):
+                    logger.warning("Task %s failed its redo after being marked stale; discarding.", task.id)
+                    return task
             else:
                 task.continuation_pending = False
                 task.pending_fanout = None
@@ -1185,28 +1200,35 @@ class TaskProcessor:
         tasks_claim_lost.add(1, {"queue": task.queue, "task": task.name})
         return False
 
+    def _discard_outcome(self, task: Task, what: str) -> None:
+        """Note that *task*'s outcome write lost to the Cleaner's STALLED (see ``process``)."""
+        logger.warning("Task %s %s after being marked stale; discarding this result.", task.id, what)
+        tasks_completed_after_stale.add(1, {"queue": task.queue, "task": task.name})
+        self._outcome_lost.add(task.id)
+
     async def handle_system_cancelled_task(self, task: Task) -> None:
         logger.info("Task %s was cancelled.", task.id)
         task.shutdown()
         if task.status == TaskStatus.SUBMITTED:
             # RESUBMIT policy: put it back in its queue rather than just saving the blob.
-            await self.state_manager.requeue_task(task)
+            applied = await self.state_manager.requeue_if_started(task)
         else:
-            await self.state_manager.save_task(task)
+            applied = await self.state_manager.save_started_task_outcome(task)
+        if not applied:
+            self._discard_outcome(task, "was shut down")
 
     async def handle_user_cancelled_task(self, task: Task) -> None:
         logger.info("Task %s was cancelled by user.", task.id)
         task.set_status(TaskStatus.CANCELLED)
-        applied = await self.state_manager.task_state.save_task_if_status(task, TaskStatus.STARTED)
-        if not applied:
-            logger.warning("Task %s cancelled after being marked stale; discarding this result.", task.id)
-            tasks_completed_after_stale.add(1, {"queue": task.queue, "task": task.name})
+        if not await self.state_manager.save_started_task_outcome(task):
+            self._discard_outcome(task, "was cancelled")
 
     async def handle_unexpected_exception(self, task: Task, exc: Exception) -> None:
         logger.exception("Exception occurred while processing task %s: %s", task.id, exc)
         task.set_status(TaskStatus.FAILED)
         task.errors.append(str(exc))
-        await self.state_manager.fail_task(task)
+        if not await self.state_manager.fail_task(task):
+            self._outcome_lost.add(task.id)  # fail_task logged and counted it
 
     async def _handle_retry(self, task: Task, error_message: str) -> Task:
         task.errors.append(error_message)
@@ -1217,17 +1239,21 @@ class TaskProcessor:
             return task
         if not task.should_retry():
             task.set_status(TaskStatus.FAILED)
-            await self.state_manager.fail_task(task)
+            if not await self.state_manager.fail_task(task):
+                self._outcome_lost.add(task.id)  # fail_task logged and counted it
             return task
 
         tasks_retried.add(1, {"queue": task.queue, "task": task.name, "version": task.version})
         if task.should_schedule():
             run_at = task.task_config.compute_retry_at(task.retry_attempt)  # type: ignore[union-attr]
             task.set_status(TaskStatus.SCHEDULED)
-            return await self.state_manager.schedule_retry_task(task, run_at)
+            applied = await self.state_manager.schedule_retry_task(task, run_at)
         else:
             task.set_status(TaskStatus.UNSUBMITTED)
-            return await self.state_manager.queue_retry_task(task)
+            applied = await self.state_manager.queue_retry_task(task)
+        if not applied:
+            self._discard_outcome(task, "would have retried")
+        return task
 
     async def handle_expected_exception(self, task: Task, exc: Exception) -> Task:
         logger.warning("Task %s failed with error: %s", task.id, exc)

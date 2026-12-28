@@ -175,6 +175,18 @@ dag_run_pending = Table(
 
 Index("idx_dag_run_pending_run", dag_run_pending.c.dag_run_id)
 
+# One row per task with a recorded outcome in its run: "failed" (a stuck status) or
+# "completed". dag_runs.failed_count/completed_count are these rows' counts, rewritten in
+# the same transaction as any change here; recording an outcome twice changes nothing, and
+# a task going back on its queue drops its row (see SQLTaskState._outcomes_in_session).
+dag_run_outcomes = Table(
+    "dag_run_outcomes",
+    metadata,
+    Column("dag_run_id", String(26), nullable=False, primary_key=True),
+    Column("task_id", String(26), nullable=False, primary_key=True),
+    Column("outcome", String, nullable=False),
+)
+
 # ---------------------------------------------------------------------------
 # Arm-instance scopes (TaskStateProtocol's scope operations)
 # ---------------------------------------------------------------------------
@@ -357,6 +369,7 @@ TABLE_GROUPS: dict[str, list[Table]] = {
         fan_in_anchors,
         dag_runs,
         dag_run_pending,
+        dag_run_outcomes,
         dag_fanouts,
         dag_scopes,
         dag_scope_members,

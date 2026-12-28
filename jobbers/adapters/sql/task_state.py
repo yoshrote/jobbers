@@ -20,6 +20,7 @@ from ulid import ULID
 
 from jobbers.migrations.schema import (
     dag_fanouts,
+    dag_run_outcomes,
     dag_run_pending,
     dag_runs,
     dag_scope_members,
@@ -45,7 +46,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
 
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-    from sqlalchemy.sql import Update
 
     from jobbers.models.dag import DagRunOutcome, DAGRunPagination, FanoutInit
     from jobbers.protocols import TransactionHandle
@@ -204,10 +204,18 @@ class SQLTaskState:
         pipe.add_op(_enqueue)
 
     def stage_requeue(self, pipe: TransactionHandle, task: Task) -> None:
-        """Stage a save + re-enqueue in task_queue."""
+        """
+        Stage a save + re-enqueue in task_queue.
+
+        A DAG task's recorded outcome is dropped in the same transaction: a task going
+        back on its queue is running again, whatever path sent it (a resume, a DLQ
+        resubmit, a retry), so the failure it was counted for no longer stands.
+        """
         assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
         self.stage_save(pipe, task)
         self._stage_enqueue(pipe, task)
+        if task.dag_run_id is not None:
+            self.stage_forget_dag_run_task_outcomes(pipe, task.dag_run_id, [task.id])
 
     def stage_submit_task(self, pipe: TransactionHandle, task: Task) -> None:
         """Stage a save + enqueue in task_queue + DAG-run registration."""
@@ -1023,6 +1031,7 @@ class SQLTaskState:
                 for table in (
                     dag_runs,
                     dag_run_pending,
+                    dag_run_outcomes,
                     dag_fanouts,
                     dag_scopes,
                     dag_scope_members,
@@ -1145,98 +1154,110 @@ class SQLTaskState:
 
         pipe.add_op(_close)
 
-    def _dag_run_terminal_update(self, dag_run_id: ULID, outcome: DagRunOutcome) -> Update:
-        """Build the single UPDATE that increments the run's counters and recomputes status."""
-        new_completed = dag_runs.c.completed_count + (1 if outcome == "completed" else 0)
-        new_failed = dag_runs.c.failed_count + (1 if outcome == "failed" else 0)
-        return (
-            update(dag_runs)
-            .where(dag_runs.c.dag_run_id == str(dag_run_id))
-            .values(
-                completed_count=new_completed,
-                failed_count=new_failed,
-                # failed > running. 'complete' is never written here.
-                status=case(
-                    (
-                        new_failed > 0,
-                        case(
-                            (new_completed > 0, DagRunStatus.PARTIAL_FAILURE.value),
-                            else_=DagRunStatus.FAILED.value,
-                        ),
-                    ),
-                    else_=DagRunStatus.RUNNING.value,
-                ),
-            )
-        )
-
-    async def stage_record_dag_run_task_terminal(
-        self, pipe: TransactionHandle, dag_run_id: ULID, outcome: DagRunOutcome
+    async def _outcomes_in_session(
+        self, session: AsyncSession, dag_run_id: ULID, mode: str, task_ids: list[ULID]
     ) -> None:
         """
-        Stage the counter-increment + status recompute onto pipe (AtomicDagRunTerminalProtocol).
+        Record (*mode* ``failed``/``completed``) or forget (``forget``) per-task outcomes.
 
-        Async to match the protocol, which is shaped by redis-py's registered Lua scripts
-        being coroutines; nothing is awaited here.
+        The run's ``failed_count``/``completed_count`` are rewritten from the outcome rows
+        and its status recomputed, but only when a row changed: recording an outcome twice
+        is a no-op. The run's ``dag_runs`` row is locked first, as in ``_close_in_session``,
+        so concurrent writers for one run serialise and each counts the other's rows. A
+        missing run (already swept) is a no-op.
         """
+        dag_run_id_str = str(dag_run_id)
+        lock_stmt = select(dag_runs.c.dag_run_id).where(dag_runs.c.dag_run_id == dag_run_id_str)
+        if self._use_for_update:
+            lock_stmt = lock_stmt.with_for_update()
+        if (await session.execute(lock_stmt)).first() is None:
+            return
+        ids = [str(t) for t in task_ids]
+        existing = {
+            row.task_id: row.outcome
+            for row in (
+                await session.execute(
+                    select(dag_run_outcomes.c.task_id, dag_run_outcomes.c.outcome).where(
+                        dag_run_outcomes.c.dag_run_id == dag_run_id_str,
+                        dag_run_outcomes.c.task_id.in_(ids),
+                    )
+                )
+            ).all()
+        }
+        if mode == "forget":
+            if not existing:
+                return
+            changed = list(existing)
+        else:
+            changed = [t for t in ids if existing.get(t) != mode]
+            if not changed:
+                return
+        await session.execute(
+            delete(dag_run_outcomes).where(
+                dag_run_outcomes.c.dag_run_id == dag_run_id_str,
+                dag_run_outcomes.c.task_id.in_(changed),
+            )
+        )
+        if mode != "forget":
+            await session.execute(
+                insert(dag_run_outcomes),
+                [{"dag_run_id": dag_run_id_str, "task_id": t, "outcome": mode} for t in changed],
+            )
+        rows = await session.execute(
+            select(dag_run_outcomes.c.outcome, func.count())
+            .where(dag_run_outcomes.c.dag_run_id == dag_run_id_str)
+            .group_by(dag_run_outcomes.c.outcome)
+        )
+        counts: dict[str, int] = {outcome: int(n) for outcome, n in rows.all()}
+        failed = int(counts.get("failed", 0))
+        completed = int(counts.get("completed", 0))
+        if failed == 0:
+            status = DagRunStatus.RUNNING
+        else:
+            status = DagRunStatus.PARTIAL_FAILURE if completed else DagRunStatus.FAILED
+        await session.execute(
+            update(dag_runs)
+            .where(dag_runs.c.dag_run_id == dag_run_id_str)
+            .values(failed_count=failed, completed_count=completed, status=status.value)
+        )
+
+    def stage_record_dag_run_task_terminal(
+        self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID, outcome: DagRunOutcome
+    ) -> None:
+        """Stage ``record_dag_run_task_terminal`` onto pipe (AtomicDagRunTerminalProtocol)."""
         assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
-        stmt = self._dag_run_terminal_update(dag_run_id, outcome)
 
         async def _record(s: AsyncSession) -> None:
-            await s.execute(stmt)
+            await self._outcomes_in_session(s, dag_run_id, outcome, [task_id])
 
         pipe.add_op(_record)
 
-    async def record_dag_run_task_terminal(self, dag_run_id: ULID, outcome: DagRunOutcome) -> None:
-        """
-        Atomically increment the run's completed/failed counters and recompute+persist status.
-
-        A single UPDATE does the increment, status recompute, and write together.
-        SET-clause column references (``dag_runs.c.completed_count`` etc.) are
-        evaluated against the row's pre-statement values under standard SQL UPDATE
-        semantics, and Postgres takes an implicit row lock for the statement's
-        duration -- concurrent calls for the same run serialize on that lock and
-        each sees the other's committed increment, the same guarantee the previous
-        explicit ``SELECT ... FOR UPDATE`` provided, without a separate round trip
-        for it. No-op (matches 0 rows) if the run's record is missing.
-
-        Shares its statement with ``stage_record_dag_run_task_terminal`` via
-        ``_dag_run_terminal_update``; the only difference is whether it runs in a session
-        of its own or on a caller's batch.
-        """
+    async def record_dag_run_task_terminal(
+        self, dag_run_id: ULID, task_id: ULID, outcome: DagRunOutcome
+    ) -> None:
+        """Record *task_id*'s outcome in its run, replacing any earlier one, and recompute the run's status."""
         async with self._sf() as session:
             async with session.begin():
-                await session.execute(self._dag_run_terminal_update(dag_run_id, outcome))
+                await self._outcomes_in_session(session, dag_run_id, outcome, [task_id])
 
-    async def reconcile_dag_run_task_retry(self, dag_run_id: ULID, count: int = 1) -> None:
-        """
-        Undo ``count`` earlier 'failed' terminal-outcome records for tasks about to be retried.
+    def stage_forget_dag_run_task_outcomes(
+        self, pipe: TransactionHandle, dag_run_id: ULID, task_ids: list[ULID]
+    ) -> None:
+        """Stage ``forget_dag_run_task_outcomes`` onto pipe (no execute)."""
+        assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
 
-        Mirrors record_dag_run_task_terminal's status recompute but decrements
-        'failed' by ``count`` (floored at 0) instead of incrementing either counter,
-        in a single UPDATE regardless of how many tasks are being resumed. No-op
-        (matches 0 rows) if the run's record is missing.
-        """
-        dag_run_id_str = str(dag_run_id)
-        new_failed = case((dag_runs.c.failed_count > count, dag_runs.c.failed_count - count), else_=0)
+        async def _forget(s: AsyncSession) -> None:
+            await self._outcomes_in_session(s, dag_run_id, "forget", task_ids)
+
+        pipe.add_op(_forget)
+
+    async def forget_dag_run_task_outcomes(self, dag_run_id: ULID, task_ids: list[ULID]) -> None:
+        """Drop the recorded outcomes of tasks about to run again, and recompute the run's status."""
+        if not task_ids:
+            return
         async with self._sf() as session:
             async with session.begin():
-                await session.execute(
-                    update(dag_runs)
-                    .where(dag_runs.c.dag_run_id == dag_run_id_str)
-                    .values(
-                        failed_count=new_failed,
-                        status=case(
-                            (
-                                new_failed > 0,
-                                case(
-                                    (dag_runs.c.completed_count > 0, DagRunStatus.PARTIAL_FAILURE.value),
-                                    else_=DagRunStatus.FAILED.value,
-                                ),
-                            ),
-                            else_=DagRunStatus.RUNNING.value,
-                        ),
-                    )
-                )
+                await self._outcomes_in_session(session, dag_run_id, "forget", task_ids)
 
     async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
         """

@@ -113,6 +113,18 @@ class SharedTaskAdapterMixin(ABC):
     DAG_RUN_SCOPE_TERMINALS = "dag-run:{dag_run_id}:scope-terminals".format
     # Hash "{fanout}" -> int: open instances per fan-out.
     DAG_RUN_FANOUTS = "dag-run:{dag_run_id}:fanouts".format
+    # Per-task run outcomes: Set of task ids whose recorded outcome is failed (a stuck
+    # status) or completed. The run's ``failed``/``completed`` counts are these sets'
+    # sizes, kept in its meta record by ``_OUTCOMES_SCRIPT`` in the same script call.
+    DAG_RUN_FAILED_TASKS = "dag-run:{dag_run_id}:failed-tasks".format
+    DAG_RUN_COMPLETED_TASKS = "dag-run:{dag_run_id}:completed-tasks".format
+
+    # Record or forget per-task run outcomes; the backend's script (Redis hash or JSON
+    # meta) then rewrites the run's counts and status. KEYS: meta, failed set, completed
+    # set. ARGV[1]: 'failed', 'completed' or 'forget'; ARGV[2..]: task ids. A call that
+    # changes no set leaves the meta record alone, so recording an outcome twice is a
+    # no-op. Returns 0 if the run's meta record is missing (swept), 1 otherwise.
+    _OUTCOMES_SCRIPT: str
 
     # Atomically remove task_id from the run's pending set, record it as closed, and
     # return the remaining pending count. Returns {removed=0, remaining=-1} if the ID
@@ -191,6 +203,7 @@ class SharedTaskAdapterMixin(ABC):
         self._fan_in_hash_script = self.data_store.register_script(self._FAN_IN_HASH_SCRIPT)
         self._register_scope_tasks_script = self.data_store.register_script(self._REGISTER_SCOPE_TASKS_SCRIPT)
         self._close_scope_task_script = self.data_store.register_script(self._CLOSE_SCOPE_TASK_SCRIPT)
+        self._outcomes_script = self.data_store.register_script(self._OUTCOMES_SCRIPT)
 
     @property
     def backend_key(self) -> str:
@@ -252,9 +265,52 @@ class SharedTaskAdapterMixin(ABC):
     async def get_dag_run(self, dag_run_id: ULID) -> DAGRunDetail | None:
         """Return details for a DAG run, or None if not registered."""
 
-    @abstractmethod
-    async def record_dag_run_task_terminal(self, dag_run_id: ULID, outcome: DagRunOutcome) -> None:
-        """Atomically increment the run's completed/failed counters and recompute+persist status."""
+    def _outcome_keys(self, dag_run_id: ULID) -> list[str]:
+        return [
+            self.DAG_RUN_META(dag_run_id=dag_run_id),
+            self.DAG_RUN_FAILED_TASKS(dag_run_id=dag_run_id),
+            self.DAG_RUN_COMPLETED_TASKS(dag_run_id=dag_run_id),
+        ]
+
+    async def record_dag_run_task_terminal(
+        self, dag_run_id: ULID, task_id: ULID, outcome: DagRunOutcome
+    ) -> None:
+        """Record *task_id*'s outcome in its run, replacing any earlier one, and recompute the run's status."""
+        await self._outcomes_script(keys=self._outcome_keys(dag_run_id), args=[outcome, str(task_id)])
+
+    def stage_record_dag_run_task_terminal(
+        self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID, outcome: DagRunOutcome
+    ) -> None:
+        """
+        Stage ``record_dag_run_task_terminal`` onto *pipe* (no execute).
+
+        Synchronous, so it can be staged from an ``atomic_save_if_status`` callback: the
+        script goes as a plain EVAL, which queues on a MULTI pipeline without the
+        NOSCRIPT handling a registered script's EVALSHA needs.
+        """
+        p: Any = pipe
+        p.eval(self._OUTCOMES_SCRIPT, 3, *self._outcome_keys(dag_run_id), outcome, str(task_id))
+
+    async def forget_dag_run_task_outcomes(self, dag_run_id: ULID, task_ids: list[ULID]) -> None:
+        """Drop the recorded outcomes of tasks about to run again, and recompute the run's status."""
+        if task_ids:
+            await self._outcomes_script(
+                keys=self._outcome_keys(dag_run_id), args=["forget", *(str(t) for t in task_ids)]
+            )
+
+    def stage_forget_dag_run_task_outcomes(
+        self, pipe: TransactionHandle, dag_run_id: ULID, task_ids: list[ULID]
+    ) -> None:
+        """Stage ``forget_dag_run_task_outcomes`` onto *pipe* (no execute)."""
+        if task_ids:
+            p: Any = pipe
+            p.eval(
+                self._OUTCOMES_SCRIPT,
+                3,
+                *self._outcome_keys(dag_run_id),
+                "forget",
+                *(str(t) for t in task_ids),
+            )
 
     @abstractmethod
     async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
@@ -527,6 +583,8 @@ class SharedTaskAdapterMixin(ABC):
                 self.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id),
                 *self._scope_keys(dag_run_id),
                 self.DAG_RUN_META(dag_run_id=dag_run_id),
+                self.DAG_RUN_FAILED_TASKS(dag_run_id=dag_run_id),
+                self.DAG_RUN_COMPLETED_TASKS(dag_run_id=dag_run_id),
             )
             for task in tasks:
                 pipe.delete(self.TASK_DETAILS(task_id=task.id))
@@ -578,11 +636,19 @@ class SharedTaskAdapterMixin(ABC):
         await pipe.execute()
 
     def stage_requeue(self, pipe: TransactionHandle, task: Task) -> None:
-        """Queue ZADD task-queue + save-task commands onto pipe (no execute)."""
+        """
+        Queue ZADD task-queue + save-task commands onto pipe (no execute).
+
+        A DAG task's recorded outcome is dropped in the same transaction: a task going
+        back on its queue is running again, whatever path sent it (a resume, a DLQ
+        resubmit, a retry), so the failure it was counted for no longer stands.
+        """
         assert task.submitted_at  # noqa: S101
         p: Any = pipe
         p.zadd(self.TASKS_BY_QUEUE(queue=task.queue), {bytes(task.id): task.submitted_at.timestamp()})
         self.stage_save(pipe, task)
+        if task.dag_run_id is not None:
+            self.stage_forget_dag_run_task_outcomes(pipe, task.dag_run_id, [task.id])
 
     def stage_submit_task(self, pipe: TransactionHandle, task: Task) -> None:
         """Queue ZADD + save-task onto pipe for initial submission (no execute)."""

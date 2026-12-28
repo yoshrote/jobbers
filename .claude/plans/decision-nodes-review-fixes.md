@@ -338,15 +338,42 @@ that, the expiry is gone:
 - `FAN_IN_TRACKING_EXPIRED` and `dag_run_fan_in_alive` stay, reachable only with an opt-in TTL.
   An unfilled join in that case is the documented consequence of choosing the bound.
 
-- The Cleaner's stall path now records the `failed` outcome against the run (`clean` ->
-  `record_dag_run_task_terminal`), as `finalize_dag_run_task` would have if the worker had
-  survived. Before, a run whose worker died reported `running` forever, which would now mean it
-  is never swept. It also left resume's per-stuck-task reconcile undoing an increment that was
-  never made.
+- The Cleaner's stall path now records the `failed` outcome against the run, as
+  `finalize_dag_run_task` would have if the worker had survived. Before, a run whose worker died
+  reported `running` forever, which would now mean it is never swept. (Since the per-task outcome
+  change below, it is staged with the `STALLED` write itself, and there is no reconcile left to
+  undo a missing increment.)
 
 Known limit: a run whose task hangs with no `max_heartbeat_interval` stays `running` and is never
 swept. Heartbeats are the documented remedy: a stalled task records a failure, so the run then
 ages out normally.
+
+## Review follow-up: per-task run outcomes (findings 2, 3, 6) -- done
+
+A code review of the branch found six problems, each reproduced in
+[tests/test_review_repros.py](../../tests/test_review_repros.py) on Redis and SQL. Findings 2, 3
+and 6 had one cause: a run's `failed`/`completed` counters were incremented by whoever saw an
+outcome, separately from the status write, and decremented by hand on resume.
+
+- **2.** A worker outcome (failure, cancel, shutdown, retry) that lost to the Cleaner's `STALLED`
+  was still counted, and a retry overwrote `STALLED` and ran the task again.
+- **3.** The same for a continuation redo that lost to `STALLED`.
+- **6.** A DLQ resubmit of a DAG task left its run `partial_failure` after the task succeeded, and
+  a DLQ entry left behind by a resume could run a completed task again.
+
+The fix replaces the counters with per-task outcomes (Redis sets, SQL `dag_run_outcomes`) from
+which the counts and status are rewritten on every write; records a stuck outcome in the same
+transaction as the compare-and-set status write (`StateManager._save_if_status`); makes retries
+compare-and-set on `STARTED`; forgets a task's outcome when it is requeued; and gives resume and
+DLQ resubmit one retry path (`_retry_stuck_dag_tasks`). `reconcile_dag_run_task_retry` is gone.
+See "DAG run outcomes" in CLAUDE.md.
+
+Still open, their reproductions still `xfail(strict=True)`:
+
+- **1.** Re-running a `jobbers__rerun_router` placeholder (simple or per-item) is not safe to
+  repeat, and resume leaves a resumed task's DLQ entry behind.
+- **4.** Redis's `clean_dag_runs` never deletes an unreleased collector's record.
+- **5.** `run_migrations` never adds a new column to an existing SQL table.
 
 ## Decisions
 

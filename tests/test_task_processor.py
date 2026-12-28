@@ -338,9 +338,9 @@ async def test_task_processor_stalled():
     # the task should have been updated via side effects
     assert task.status == TaskStatus.STALLED
     assert task.completed_at is not None, "Cancelled tasks should have a completed_at timestamp"
-    # claimed when starting; saved again when handling cancellation
+    # claimed when starting; saved again, compare-and-set on STARTED, when handling cancellation
     state_manager.claim_task.assert_awaited_once_with(task)
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -373,9 +373,9 @@ async def test_task_processor_stalled_with_stop_policy():
     # Task should be marked as stalled due to STOP policy
     assert task.status == TaskStatus.STALLED
     assert task.completed_at is not None
-    # claimed when starting; saved again when handling cancellation
+    # claimed when starting; saved again, compare-and-set on STARTED, when handling cancellation
     state_manager.claim_task.assert_awaited_once_with(task)
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -409,9 +409,9 @@ async def test_task_processor_cancelled_with_resubmit_policy():
     assert task.status == TaskStatus.SUBMITTED
     assert task.completed_at is None  # Should not be completed when resubmitted
     assert task.retry_attempt == 0  # resubmit-on-shutdown is not a retry
-    # save_task called once when starting; requeue_task called when handling cancellation
+    # claimed when starting; requeued, compare-and-set on STARTED, when handling cancellation
     state_manager.claim_task.assert_awaited_once_with(task)
-    state_manager.requeue_task.assert_called_once_with(task)
+    state_manager.requeue_if_started.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -444,9 +444,9 @@ async def test_task_processor_cancelled_with_continue_policy():
     # With CONTINUE policy, shutdown() is a NOOP so task remains in STARTED state
     assert task.status == TaskStatus.STARTED  # Should remain as started (set before cancellation happened)
     assert task.completed_at is None  # Should not be completed for CONTINUE policy
-    # claimed when starting; saved again when handling cancellation
+    # claimed when starting; saved again, compare-and-set on STARTED, when handling cancellation
     state_manager.claim_task.assert_awaited_once_with(task)
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -587,13 +587,13 @@ def _make_state_manager():
     # gates don't short-circuit tests that aren't exercising that feature.
     state_manager.is_dag_run_cancelling = AsyncMock(return_value=False)
 
-    async def _schedule_retry_task(task: Task, run_at: dt.datetime) -> Task:
-        return task
+    async def _schedule_retry_task(task: Task, run_at: dt.datetime) -> bool:
+        return True
 
-    async def _queue_retry_task(task: Task) -> Task:
+    async def _queue_retry_task(task: Task) -> bool:
         """Mimic StateManager.queue_retry_task: set SUBMITTED and requeue."""
         task.set_status(TaskStatus.SUBMITTED)
-        return task
+        return True
 
     state_manager.schedule_retry_task.side_effect = _schedule_retry_task
     state_manager.queue_retry_task.side_effect = _queue_retry_task
@@ -962,10 +962,10 @@ async def test_task_processor_run_exits_early_on_cancel_signal():
         await processor.run(task)
 
     assert task.status == TaskStatus.CANCELLED
-    # Claimed once when started (claim_task), and saved via the CAS-guarded
-    # save_task_if_status when the user cancellation was handled.
+    # Claimed once when started (claim_task), and saved compare-and-set on STARTED
+    # when the user cancellation was handled.
     state_manager.claim_task.assert_awaited_once_with(task)
-    assert state_manager.task_state.save_task_if_status.await_count >= 1
+    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -1893,7 +1893,7 @@ async def test_handle_success_with_cron_id_uses_complete_cron_task():
 
 
 @pytest.mark.asyncio
-async def test_handle_user_cancelled_task_calls_save_task_if_status():
+async def test_handle_user_cancelled_task_saves_compare_and_set_on_started():
     """handle_user_cancelled_task CAS-guards the save against the task's prior STARTED status."""
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
@@ -1907,13 +1907,13 @@ async def test_handle_user_cancelled_task_calls_save_task_if_status():
 
     await processor.handle_user_cancelled_task(task)
 
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
     assert task.status == TaskStatus.CANCELLED
 
 
 @pytest.mark.asyncio
 async def test_handle_user_cancelled_task_drops_write_and_counts_when_task_marked_stale():
-    """When save_task_if_status's CAS fails (task marked STALLED meanwhile), the cancellation is dropped and counted."""
+    """When the compare-and-set fails (task marked STALLED meanwhile), the cancellation is dropped and counted."""
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
         name="test_task",
@@ -1922,14 +1922,15 @@ async def test_handle_user_cancelled_task_drops_write_and_counts_when_task_marke
         queue="default",
     )
     state_manager = _make_state_manager()
-    state_manager.task_state.save_task_if_status.return_value = False
+    state_manager.save_started_task_outcome.return_value = False
     processor = TaskProcessor(state_manager)
 
     with patch("jobbers.task_processor.tasks_completed_after_stale") as mock_counter:
         await processor.handle_user_cancelled_task(task)
 
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
     mock_counter.add.assert_called_once_with(1, {"queue": task.queue, "task": task.name})
+    assert task.id in processor._outcome_lost  # the worker skips its follow-on cleanup
 
 
 @pytest.mark.asyncio

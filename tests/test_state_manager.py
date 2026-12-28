@@ -789,22 +789,37 @@ async def test_finalize_dag_run_task_completes_run_only_after_last_task(state_ma
 
 @pytest.mark.asyncio
 async def test_finalize_dag_run_task_stuck_status_records_but_never_closes(state_manager_real_ta):
-    """A FAILED task's outcome is recorded, but it never closes out of the pending set."""
+    """
+    A FAILED task's outcome is recorded by its write, and it never closes out of the pending set.
+
+    finalize_dag_run_task records nothing for a stuck task: fail_task already did, in the
+    same transaction as the FAILED write, and only because that write applied.
+    """
+    sm = state_manager_real_ta
     dag_run_id = ULID()
     task = Task(
         id=ULID1,
         name="my_task",
         version=1,
-        status=TaskStatus.FAILED,
+        status=TaskStatus.SUBMITTED,
         queue="default",
         dag_run_id=dag_run_id,
         submitted_at=FROZEN_TIME,
     )
-    await state_manager_real_ta.task_submit.submit_task(task=task)
+    await sm.task_submit.submit_task(task=task)
+    task.set_status(TaskStatus.STARTED)
+    await sm.task_state.save_task(task)
 
-    await state_manager_real_ta.finalize_dag_run_task(task)
+    task.set_status(TaskStatus.FAILED)
+    await sm.finalize_dag_run_task(task)
+    run = await sm.get_dag_run(dag_run_id)
+    assert run is not None
+    assert run.status.value == "running", "finalize alone records no stuck outcome"
 
-    run = await state_manager_real_ta.get_dag_run(dag_run_id)
+    assert await sm.fail_task(task)
+    await sm.finalize_dag_run_task(task)
+
+    run = await sm.get_dag_run(dag_run_id)
     assert run is not None
     assert run.status.value == "failed"
     # Never closed out of DAG_RUN_PENDING: close_dag_run_task still finds it pending.
@@ -1747,12 +1762,13 @@ async def test_schedule_new_task_does_not_increment_retry_attempt(state_manager)
 @pytest.mark.asyncio
 async def test_schedule_retry_task_adds_to_scheduler(redis, state_manager):
     """schedule_retry_task saves the task and adds it to the scheduled queue."""
-    task = Task(id=ULID1, name="t", version=1, queue="default", status=TaskStatus.SCHEDULED)
+    task = Task(id=ULID1, name="t", version=1, queue="default", status=TaskStatus.STARTED)
+    # The stub stores the object it is given; store a copy so the status change below is not a stored change.
+    await state_manager.task_state.save_task(task.model_copy())
+    task.status = TaskStatus.SCHEDULED
     run_at = FROZEN_TIME + dt.timedelta(minutes=5)
 
-    result = await state_manager.schedule_retry_task(task, run_at)
-
-    assert result is task
+    assert await state_manager.schedule_retry_task(task, run_at)
     due = await state_manager.task_scheduler.next_due(["default"])
     assert due is not None
     assert due.id == ULID1
@@ -1811,12 +1827,12 @@ async def test_get_active_tasks_returns_heartbeating_tasks(state_manager_real_ta
 @pytest.mark.asyncio
 async def test_queue_retry_task_requeues_immediately(redis, state_manager):
     """queue_retry_task sets status to SUBMITTED and enqueues the task."""
-    task = Task(id=ULID1, name="t", version=1, queue="default", status=TaskStatus.FAILED)
+    task = Task(id=ULID1, name="t", version=1, queue="default", status=TaskStatus.STARTED)
+    # The stub stores the object it is given; store a copy so the status change below is not a stored change.
+    await state_manager.task_state.save_task(task.model_copy())
 
-    result = await state_manager.queue_retry_task(task)
-
-    assert result is task
-    assert result.status == TaskStatus.SUBMITTED
+    assert await state_manager.queue_retry_task(task)
+    assert task.status == TaskStatus.SUBMITTED
     members = await redis.zrange("task-queues:default", 0, -1)
     assert bytes(ULID1) in members
 
@@ -1835,8 +1851,10 @@ async def test_queue_retry_task_bypasses_rate_limit(redis, state_manager_real_ta
     rate_key = state_manager_real_ta.task_state.QUEUE_RATE_LIMITER(queue="default")
     await redis.zadd(rate_key, {ULID2.bytes: FROZEN_TIME.timestamp()})
 
-    task = Task(id=ULID1, name="t", version=1, queue="default", status=TaskStatus.FAILED)
-    result = await state_manager_real_ta.queue_retry_task(task)
+    task = Task(id=ULID1, name="t", version=1, queue="default", status=TaskStatus.STARTED)
+    await state_manager_real_ta.task_state.save_task(task)
+    assert await state_manager_real_ta.queue_retry_task(task)
+    result = task
 
     assert result.status == TaskStatus.SUBMITTED
     members = await redis.zrange("task-queues:default", 0, -1)
@@ -1859,11 +1877,11 @@ async def test_schedule_retry_task_bypasses_rate_limit(redis, state_manager_real
     rate_key = state_manager_real_ta.task_state.QUEUE_RATE_LIMITER(queue="default")
     await redis.zadd(rate_key, {ULID2.bytes: FROZEN_TIME.timestamp()})
 
-    task = Task(id=ULID1, name="t", version=1, queue="default", status=TaskStatus.SCHEDULED)
+    task = Task(id=ULID1, name="t", version=1, queue="default", status=TaskStatus.STARTED)
+    await state_manager_real_ta.task_state.save_task(task)
+    task.status = TaskStatus.SCHEDULED
     run_at = FROZEN_TIME + dt.timedelta(minutes=5)
-    result = await state_manager_real_ta.schedule_retry_task(task, run_at)
-
-    assert result is task
+    assert await state_manager_real_ta.schedule_retry_task(task, run_at)
     due = await state_manager_real_ta.task_scheduler.next_due(["default"])
     assert due is not None
     assert due.id == ULID1
@@ -3241,8 +3259,10 @@ async def test_clear_scheduled_and_dlq_cancels_scheduled_and_empties_dlq(reset_s
     retry = Task(id=ULID(), name="my_task", queue="default", dag_run_id=dag_run_id, dag_run_name="run")
     retry.set_status(TaskStatus.SUBMITTED)
     await sm.task_submit.submit_task(retry)
+    retry.set_status(TaskStatus.STARTED)  # running, then fails with a delayed retry
+    await sm.task_state.save_task(retry)
     retry.set_status(TaskStatus.SCHEDULED)
-    await sm.schedule_retry_task(retry, later)
+    assert await sm.schedule_retry_task(retry, later)
 
     failed = Task(id=ULID(), name="my_task", queue="default")
     failed.set_status(TaskStatus.FAILED)

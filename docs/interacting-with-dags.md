@@ -226,7 +226,7 @@ A stuck task holds back everything that waits on it. A fan-in or a fan-out's col
 
 When one or more tasks in a run end up `FAILED`, `STALLED`, `CANCELLED`, `DROPPED` or `CONTINUATION_FAILED`, `POST /dags/{dag_run_id}/resume` resubmits each of those tasks from its stored parameters — same `dag_callbacks` and `parent_ids`, fresh attempt. Once a resumed task completes, the normal `post_process` → `generate_callbacks()` path continues the DAG exactly as it would have on a first attempt; no separate graph-replay logic is involved.
 
-> **This is why DAG tasks lean less on the DLQ than standalone tasks do.** [DLQ resubmit](interacting-with-tasks.md#4-resubmitting-from-the-dead-letter-queue) puts a single task back on its queue — for a DAG task, that skips reintegration with the run's fan-in tracking and DAG-run counters. Resume operates at the run level and keeps that bookkeeping intact, so for DAG tasks it's the primary recovery path even if `dead_letter_policy=SAVE` also saved a copy to the DLQ.
+> **DLQ resubmit takes the same path for a DAG task.** [Resubmitting a DAG task from the DLQ](interacting-with-tasks.md#4-resubmitting-from-the-dead-letter-queue) retries it exactly as resume would: from its stored record, with its arm reopened and its failure taken off the run. The difference is scope: resume retries every stuck task in the run, DLQ resubmit only the entries you pick. A DLQ entry whose task is no longer stuck (resumed since, say) is removed rather than resubmitted, so a stale entry can't run a task a second time.
 
 A **continuation failure** is resumed without re-running the task. `CONTINUATION_FAILED` means the task's function succeeded but its post-processing did not finish: a store error while submitting its successors, reporting to a join, dispatching a fan-out or submitting a collector. The results are kept, and the task carries `continuation_pending` (plus `pending_fanout`, a copy of any fan-out the function returned, which otherwise exists only in the worker's memory). Resuming requeues it like any stuck task; the worker sees the marker, skips the function, and redoes only the post-processing from the stored results. The task's code isn't needed for that, so a task type removed since is still recoverable.
 
@@ -288,6 +288,8 @@ POST /dags/{dag_run_id}/resume
 }
 ```
 
+A run's status and its `failed`/`completed` counts come from each task's latest outcome, not from running totals: a resumed task stops counting as failed as soon as it is back in its queue, and counts as completed once it finishes. A run is never double-counted by a retry, a race with the Cleaner, or a task resumed more than once.
+
 `resume_dag_run` re-derives the same resumability checks itself rather than trusting an earlier `resume-check` call, since the two are separate round trips and state could change in between — so a `409 Conflict` with the current `reason` is still possible even right after a `resume-check` reported `resumable: true`. `404` means the run does not exist.
 
 If the run is still flagged `cancelling` from an earlier `POST /dags/{dag_run_id}/cancel`, resume clears that flag before resubmitting anything. Otherwise the resumed tasks would complete into a run that `TaskProcessor` still treats as cancelling, and their descendants/retries would be silently suppressed by the same gate that stops a cancelled run from spawning more work.
@@ -306,7 +308,7 @@ The setting that actually bounds your resume window is the Cleaner's `--complete
 
 ### Think twice before `dead_letter_policy=SAVE` on DAG-only task types
 
-`resume_dag_run` resubmits stuck tasks straight from their own stored blob — it never touches the DLQ. (`remove_from_dlq` is only called from the DLQ resubmit path, `resubmit_dead_tasks`.) So a task with `dead_letter_policy=SAVE` that later gets fixed via DAG resume leaves a stale entry behind in the DLQ: it still reads as a permanent failure even though the task has since been retried — and may have succeeded — through the run-level resume endpoint. For task types used only inside DAGs, the default `dead_letter_policy=NONE` plus resume as the recovery path avoids that inconsistency. Reserve `SAVE` for task types that are also submitted standalone outside of a DAG, where [DLQ resubmit](interacting-with-tasks.md#4-resubmitting-from-the-dead-letter-queue) is the intended recovery flow.
+`resume_dag_run` resubmits stuck tasks straight from their own stored blob — it never touches the DLQ. So a task with `dead_letter_policy=SAVE` that later gets fixed via DAG resume leaves a stale entry behind in the DLQ: it still reads as a permanent failure even though the task has since been retried — and may have succeeded — through the run-level resume endpoint. Resubmitting that entry is harmless (it is removed, not run, because the task is no longer stuck), but the entry is noise until then. For task types used only inside DAGs, the default `dead_letter_policy=NONE` plus resume as the recovery path avoids that inconsistency. Reserve `SAVE` for task types that are also submitted standalone outside of a DAG, where [DLQ resubmit](interacting-with-tasks.md#4-resubmitting-from-the-dead-letter-queue) is the intended recovery flow.
 
 ### Heartbeats matter more inside a DAG
 

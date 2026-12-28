@@ -1,8 +1,8 @@
 # Router Failure Placeholder — Design Proposal
 
 Status: **implemented** (steps 1-11 of §8). Step 12 (`clean_terminal_tasks` DAG-run
-awareness) is deliberately not done -- it is a pre-existing bug independent of this feature
-and §7.3 has not been decided.
+awareness) was done separately: `clean_terminal_tasks` skips DAG tasks, and `clean_dag_runs`
+deletes them with their run once its last task finished before the cutoff.
 
 **Fan-in hand-off superseded by [arm-instance-scopes.md](arm-instance-scopes.md).** Everything
 below about the placeholder or degraded node *inheriting the parent's fan-in obligation*

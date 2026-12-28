@@ -26,7 +26,8 @@ everything in §4.1 (root routers), §4.2 (edge weights) and §6.
 
 Nothing to build now. §4.2 (edge weights) is **deferred** (2026-12-28): W2, W5 and the
 points listed in §4.2 stay open until it is picked up. §4.1 (root routers) was
-**rejected**; see §4.1. Everything else in this plan is built:
+**rejected**; see §4.1. The `RouterBranch`/`RouteTo`-deletion part of step 6 was
+**dropped**; see the build order. Everything else in this plan is built:
 
 - §6.5 and §5.1: the worker's queues are an ordered list by `priority`, highest first,
   ties rotating one place per fetch; Redis (key order) and SQL (list position before
@@ -596,9 +597,12 @@ destination).
    `/task-routing` routes, the three adapters, the table, one `Task` field,
    `lane_resolutions`. See §8.1 for what goes with it.
 5. `priority` on the destination (§5.1), now that §2.2 is fixed.
-6. The flat-lanes parser work — edge labels, agreement validation, `RouterBranch`,
-   `RouteTo` deletion — unchanged by the pivot except that an edge label now names
-   a queue.
+6. The flat-lanes parser work: edge labels and agreement validation **done**.
+   `RouterBranch` and `RouteTo` deletion **dropped (2026-12-28)**: an unlabeled edge
+   already means the `default` queue, not an `else` branch, and distinct-label
+   selection would stop a router choosing between two tasks on one queue.
+   `RouteTo(task, queue=, version=)` and a bare task name already cover every case.
+   `RouterBranch` survives only as a note under the deferred §4.2 (W5).
 7. ~~§4.1 root routers~~ — rejected; patterns A and B documented instead.
 8. §4.2 edge weights (**deferred**): `RouterBranch.parameters`, the colon lexing, the built-in
    `weighted` router, and submit-time schema validation (W3). Also after step 6.
