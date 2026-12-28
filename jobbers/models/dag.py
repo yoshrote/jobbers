@@ -33,27 +33,6 @@ root.then(branch_a, branch_b)
 DAGNode.merge(branch_a, branch_b, into=collector)
 ```
 
-**Error callbacks:**
-
-Pass `on_error` to `then()` or `merge()` to submit a task when a node fails
-permanently (status `FAILED`, after its retries). `CANCELLED`, `STALLED`,
-`DROPPED` and `CONTINUATION_FAILED` do not fire it. The error
-task receives `parent_ids=[failing_task.id]` so it can look up the failure
-details via `await get_current_task().parent_results()`.
-
-```python
-# Fire a notification task if "process_data" fails:
-err = DAGNode("notify_failure", parameters={"channel": "ops"})
-a.then(b, on_error=err)
-
-# Fire a shared error handler if any fan-in predecessor fails:
-err = DAGNode("handle_pipeline_error")
-DAGNode.merge(branch_a, branch_b, into=collector, on_error=err)
-```
-
-Error callbacks only fire on *permanent* failure — tasks that are being retried
-do not trigger them. The error node itself is a plain `DAGNode` and can have its
-own `then()` chain if further steps are needed on failure.
 """
 
 from __future__ import annotations
@@ -111,15 +90,8 @@ class DAGTaskSpec(BaseModel):
         new_callbacks: list[DAGCallback] = []
         for cb in self.dag_callbacks:
             if isinstance(cb, SimpleCallback):
-                new_err = cb.error_callback._remap(id_map) if cb.error_callback else None
-                new_callbacks.append(
-                    SimpleCallback(
-                        task=cb.task._remap(id_map),
-                        error_callback=new_err,
-                    )
-                )
+                new_callbacks.append(SimpleCallback(task=cb.task._remap(id_map)))
             elif isinstance(cb, FanInCallback):
-                new_err = cb.error_callback._remap(id_map) if cb.error_callback else None
                 new_child = cb.task._remap(id_map)
                 new_collector_id = id_map.setdefault(cb.task.id, new_child.id)
                 new_fan_in_key = f"dag:fan-in:{new_collector_id}"
@@ -127,31 +99,18 @@ class DAGTaskSpec(BaseModel):
                     FanInCallback(
                         task=new_child,
                         fan_in_key=new_fan_in_key,
-                        error_callback=new_err,
                     )
                 )
-            elif isinstance(cb, ErrorCallback):
-                new_callbacks.append(ErrorCallback(error_callback=cb.error_callback._remap(id_map)))
             elif isinstance(cb, RouterCallback):
-                new_err = cb.error_callback._remap(id_map) if cb.error_callback else None
-                new_degraded = cb.degraded_callback._remap(id_map) if cb.degraded_callback else None
-                new_callbacks.append(
-                    RouterCallback(
-                        router=cb.router._remap(id_map),
-                        error_callback=new_err,
-                        degraded_callback=new_degraded,
-                    )
-                )
+                new_callbacks.append(RouterCallback(router=cb.router._remap(id_map)))
             else:
                 # DynamicFanOutCallback: remap the arm source and collector specs
-                new_err = cb.error_callback._remap(id_map) if cb.error_callback else None
                 new_callbacks.append(
                     DynamicFanOutCallback(
                         arm_root=cb.arm_root._remap(id_map) if cb.arm_root is not None else None,
                         arm_router=cb.arm_router._remap(id_map) if cb.arm_router is not None else None,
                         collector=cb.collector._remap(id_map),
                         fan_in_ttl=cb.fan_in_ttl,
-                        error_callback=new_err,
                     )
                 )
         return DAGTaskSpec(
@@ -169,7 +128,6 @@ class SimpleCallback(BaseModel):
 
     type: Literal["simple"] = "simple"
     task: DAGTaskSpec
-    error_callback: DAGTaskSpec | None = None  # Submit when the parent task fails permanently
 
 
 class FanInCallback(BaseModel):
@@ -184,23 +142,6 @@ class FanInCallback(BaseModel):
     type: Literal["fan_in"] = "fan_in"
     task: DAGTaskSpec
     fan_in_key: str  # Redis SSET key tracking remaining predecessors
-    error_callback: DAGTaskSpec | None = None  # Submit when this predecessor fails permanently
-
-
-class ErrorCallback(BaseModel):
-    """
-    Submit ``error_callback`` when the parent task fails permanently; nothing on success.
-
-    Every other callback carries an optional ``error_callback`` alongside its success
-    path, so a node's ``-.->`` edge normally rides on one of them. A node with no
-    success path -- a leaf, an arm's last step, a collector with nothing after it -- has
-    nothing to carry one, and this callback is how its error handler is recorded.
-    ``generate_error_callbacks`` treats it like any other (deduplicating by spec id), and
-    ``generate_callbacks`` ignores it.
-    """
-
-    type: Literal["error"] = "error"
-    error_callback: DAGTaskSpec
 
 
 # The dispatcher result key a declarative fan-out reads its items from. Fixed: a
@@ -236,7 +177,6 @@ class DynamicFanOutCallback(BaseModel):
     arm_router: RouterSpec | None = None
     collector: DAGTaskSpec
     fan_in_ttl: int | None = None
-    error_callback: DAGTaskSpec | None = None
 
     @model_validator(mode="after")
     def _check_arm_source(self) -> Self:
@@ -284,19 +224,12 @@ class RouterCallback(BaseModel):
 
     Produced by the mermaid parser for a ``parent --> R`` edge into a rhombus
     node. The router runs synchronously during callback handling; see
-    ``TaskProcessor._handle_router``.
+    ``TaskProcessor._handle_router``. A routing that fails (the router raises, or matches
+    no or several candidates) halts: a FAILED placeholder stands in for the router.
     """
 
     type: Literal["router"] = "router"
     router: RouterSpec
-    # Submit when the *parent* task fails permanently -- the same meaning this field has on
-    # every other callback, from a `parent -.-> E` edge. The routing never ran in that case.
-    error_callback: DAGTaskSpec | None = None
-    # Submit when the *routing* fails (the router raises, or matches no/ambiguous candidate),
-    # from an `R -.-> D` edge off the rhombus itself. The parent completed fine; this is the
-    # degraded path that absorbs a router failure. Keeping it distinct from `error_callback`
-    # is what lets one diagram declare both: `A --> R; A -.-> E; R -.-> D`.
-    degraded_callback: DAGTaskSpec | None = None
 
 
 class RouterPlaceholderParams(BaseModel):
@@ -307,21 +240,27 @@ class RouterPlaceholderParams(BaseModel):
     and a storage round trip: ``TaskProcessor`` writes them when a routing fails, and the
     ``jobbers__rerun_router`` system task reads them back, possibly in a later process on
     a different deploy. As loose dict keys, renaming one was a ``KeyError`` at best and a
-    silently wrong resume at worst -- a missing ``mode`` reads as ``SIMPLE`` and would
-    re-run one selection where the whole fan-out needed re-driving.
+    silently wrong resume at worst. ``mode`` is required: a missing one would otherwise
+    have to be guessed, and guessing ``SIMPLE`` would re-run one selection where the whole
+    fan-out needed re-driving.
 
     Typing the nested specs also means the round trip is validated at the boundary
     instead of being re-parsed by hand at the read site.
 
     ``fanout_callback`` is set only in ``PER_ITEM`` mode, where re-running means rebuilding
     the entire fan-out rather than repeating one selection.
+
+    ``parent_is_terminal_on_decline`` says whether a resumed routing that declines reports
+    the parent as its arm's terminal, as an inline decline would have (see
+    ``build_router_placeholder``). Required for the same reason as ``mode``.
     """
 
     router_spec: RouterSpec
     parent_id: ULID
     reason: RouterFailureReason
     retryable: bool
-    mode: RouterMode = RouterMode.SIMPLE
+    mode: RouterMode
+    parent_is_terminal_on_decline: bool
     fanout_callback: DynamicFanOutCallback | None = None
 
     @field_serializer("parent_id", when_used="json")
@@ -337,7 +276,7 @@ class RouterPlaceholderParams(BaseModel):
 
 # Pydantic discriminated union – serialises/deserialises by the ``type`` field.
 DAGCallback = Annotated[
-    SimpleCallback | FanInCallback | DynamicFanOutCallback | RouterCallback | ErrorCallback,
+    SimpleCallback | FanInCallback | DynamicFanOutCallback | RouterCallback,
     Field(discriminator="type"),
 ]
 
@@ -361,10 +300,6 @@ def collect_fan_in_keys(spec: DAGTaskSpec) -> dict[str, set[ULID]]:
             return
         visited.add(s.id)
         for cb in s.dag_callbacks:
-            if isinstance(cb, ErrorCallback):
-                # No success path to walk; error subtrees are not pre-populated here, the
-                # same as an error_callback carried on any other callback.
-                continue
             if isinstance(cb, RouterCallback):
                 # Only one candidate is ever submitted, and which one is unknown
                 # until the router runs, so candidate subtrees' fan-in sets are
@@ -382,6 +317,40 @@ def collect_fan_in_keys(spec: DAGTaskSpec) -> dict[str, set[ULID]]:
             if isinstance(cb, FanInCallback):
                 result.setdefault(cb.fan_in_key, set()).add(s.id)
             _walk(cb.task)
+
+    _walk(spec)
+    return result
+
+
+def collect_queues(spec: DAGTaskSpec) -> set[str]:
+    """
+    Return every queue a DAG rooted at *spec* can submit to.
+
+    Unlike ``collect_fan_in_keys`` this walks everything, router candidates and fan-out
+    arms included: any of them may run, so each queue they name has to exist.
+    """
+    result: set[str] = set()
+    visited: set[ULID] = set()
+
+    def _walk(s: DAGTaskSpec) -> None:
+        if s.id in visited:
+            return
+        visited.add(s.id)
+        result.add(s.queue)
+        for cb in s.dag_callbacks:
+            match cb:
+                case SimpleCallback() | FanInCallback():
+                    _walk(cb.task)
+                case RouterCallback():
+                    for candidate in cb.router.candidates:
+                        _walk(candidate)
+                case DynamicFanOutCallback():
+                    if cb.arm_root is not None:
+                        _walk(cb.arm_root)
+                    if cb.arm_router is not None:
+                        for candidate in cb.arm_router.candidates:
+                            _walk(candidate)
+                    _walk(cb.collector)
 
     _walk(spec)
     return result
@@ -417,14 +386,12 @@ class DAGNode:
         self._queue = queue
         self._version = version
         self._parameters: dict[str, Any] = parameters or {}
-        # (successor_node, fan_in_key or None, error_node or None)
-        self._successors: list[tuple[DAGNode, str | None, DAGNode | None]] = []
+        # (successor_node, fan_in_key or None)
+        self._successors: list[tuple[DAGNode, str | None]] = []
         # DynamicFanOutCallback entries declared via the mermaid parser (==> / --o edges).
         self._fanout_callbacks: list[DynamicFanOutCallback] = []
         # RouterCallback entries declared via the mermaid parser (--> into a rhombus node).
         self._router_callbacks: list[RouterCallback] = []
-        # Error handler with no success path to ride on (see on_error / ErrorCallback).
-        self._error_node: DAGNode | None = None
 
     @property
     def id(self) -> ULID:
@@ -440,15 +407,9 @@ class DAGNode:
     # Graph construction helpers
     # ------------------------------------------------------------------
 
-    def then(
-        self,
-        *nodes: DAGNode,
-        on_error: DAGNode | None = None,
-    ) -> DAGNode:
+    def then(self, *nodes: DAGNode) -> DAGNode:
         """
         Chain: each of *nodes* runs immediately after *this* node completes.
-
-        Pass `on_error` to also submit an error task when *this* node fails permanently.
 
         Each successor is a chain-position task with exactly one parent (this
         node); annotate its function's parameters with ``FromParent(key)`` to
@@ -461,7 +422,7 @@ class DAGNode:
         ```
         """
         for node in nodes:
-            self._successors.append((node, None, on_error))
+            self._successors.append((node, None))
         return self
 
     @classmethod
@@ -469,12 +430,9 @@ class DAGNode:
         cls,
         *predecessors: DAGNode,
         into: DAGNode,
-        on_error: DAGNode | None = None,
     ) -> DAGNode:
         """
         Fan-in: `into` runs only after *all* `predecessors` have completed.
-
-        Pass `on_error` to submit an error task when any predecessor fails permanently.
 
         `into` always receives 2+ parents (one per predecessor), so any of its
         function's parameters annotated ``FromParent(key)`` must use
@@ -494,7 +452,7 @@ class DAGNode:
         validate_fan_in_cardinality(predecessors, into)
         fan_in_key = f"dag:fan-in:{into._id}"
         for pred in predecessors:
-            pred._successors.append((into, fan_in_key, on_error))
+            pred._successors.append((into, fan_in_key))
         return into
 
     # ------------------------------------------------------------------
@@ -512,18 +470,6 @@ class DAGNode:
             dag_callbacks=self._callbacks_recursive(),
         )
 
-    def on_error(self, node: DAGNode) -> DAGNode:
-        """
-        Submit *node* when this node fails permanently, whatever successors it has.
-
-        ``then()`` / ``merge()`` take ``on_error`` too, attached to that successor; this is
-        for a node that has none -- a leaf -- or when the handler should not be tied to one.
-        A handler attached both ways runs once: error callbacks are deduplicated by id.
-        Returns *self*.
-        """
-        self._error_node = node
-        return self
-
     def add_fanout_callback(self, cb: DynamicFanOutCallback) -> None:
         """Attach a declarative ``DynamicFanOutCallback`` to this node (used by the mermaid parser)."""
         self._fanout_callbacks.append(cb)
@@ -535,28 +481,14 @@ class DAGNode:
     def _callbacks_recursive(self) -> list[DAGCallback]:
         """Return the list of `DAGCallback` objects for this node's successors."""
         callbacks: list[DAGCallback] = []
-        for successor, fan_in_key, error_node in self._successors:
+        for successor, fan_in_key in self._successors:
             spec = successor.to_spec()
-            error_spec = error_node.to_spec() if error_node is not None else None
             if fan_in_key is None:
-                callbacks.append(
-                    SimpleCallback(
-                        task=spec,
-                        error_callback=error_spec,
-                    )
-                )
+                callbacks.append(SimpleCallback(task=spec))
             else:
-                callbacks.append(
-                    FanInCallback(
-                        task=spec,
-                        fan_in_key=fan_in_key,
-                        error_callback=error_spec,
-                    )
-                )
+                callbacks.append(FanInCallback(task=spec, fan_in_key=fan_in_key))
         callbacks.extend(self._fanout_callbacks)
         callbacks.extend(self._router_callbacks)
-        if self._error_node is not None:
-            callbacks.append(ErrorCallback(error_callback=self._error_node.to_spec()))
         return callbacks
 
     def to_task(
@@ -594,7 +526,7 @@ class DAGNode:
             if id(node) in visited:
                 return
             visited.add(id(node))
-            for successor, fan_in_key, _error_node in node._successors:
+            for successor, fan_in_key in node._successors:
                 if fan_in_key is not None:
                     result.setdefault(fan_in_key, set()).add(node._id)
                 _walk(successor)
@@ -866,12 +798,6 @@ class DagRunStatus(StrEnum):
 
     RUNNING = "running"
     COMPLETE = "complete"
-    # Every task succeeded, but somewhere a router failed and a declared '-.->' degraded
-    # path was taken instead of the branch it would have chosen. Deliberately *not*
-    # partial_failure: no task failed, and folding fallbacks into the failure counters
-    # would stop "this run has a failed task" meaning that. Precedence is
-    # failed > degraded > complete > running, so a real failure still wins.
-    DEGRADED = "degraded"
     PARTIAL_FAILURE = "partial_failure"
     FAILED = "failed"
     # Cancellation was requested (StateManager.request_dag_cancellation) but at least
@@ -915,12 +841,7 @@ def dag_run_in_progress(pending_statuses: Iterable[TaskStatus | None]) -> bool:
 # Outcome recorded against a run's aggregate counters when one of its tasks reaches a
 # terminal status -- "completed" for TaskStatus.COMPLETED, "failed" for any status in
 # TaskStatus.stuck_statuses() (FAILED/STALLED/CANCELLED/DROPPED/CONTINUATION_FAILED).
-#
-# "degraded" is not derived from a task status: it is passed explicitly by
-# StateManager.record_terminal_task for a router placeholder whose '-.->' fallback was
-# taken. The task itself is COMPLETED (the only terminal status outside
-# stuck_statuses()), so nothing about its status could convey this.
-DagRunOutcome = Literal["completed", "failed", "degraded"]
+DagRunOutcome = Literal["completed", "failed"]
 
 
 class DAGRunSummary(BaseModel):

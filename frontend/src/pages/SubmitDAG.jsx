@@ -10,13 +10,11 @@ const PLACEHOLDER = `flowchart TD
     B["always_fail_task"]
     C["scheduled_fail_task"]
     D["echo_task(value=done)"]
-    err["echo_task(value=error)"]
 
     A --> B
     A --> C
     B --> D
-    C --> D
-    B -.-> err`
+    C --> D`
 
 export default function SubmitDAG() {
   const [name, setName]           = useState('')

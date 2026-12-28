@@ -1,7 +1,7 @@
 import asyncio
 import datetime as dt
 import logging
-from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, get_args, get_origin, get_type_hints
 
 from opentelemetry import metrics
 from ulid import ULID
@@ -14,7 +14,6 @@ from jobbers.models.dag import (
     DAGTaskSpec,
     DynamicFanOut,
     DynamicFanOutCallback,
-    ErrorCallback,
     FanInCallback,
     FanoutInit,
     FanoutInstance,
@@ -26,7 +25,6 @@ from jobbers.models.dag import (
     StoredFanOut,
     TaskResult,
     collect_fan_in_keys,
-    validate_fan_in_cardinality,
 )
 from jobbers.models.router import ROUTER_TARGET_NONE, RouterFailureReason, RouterMode, RouteTo
 from jobbers.models.task import Task
@@ -47,11 +45,6 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
-
-
-class _FanInPred(NamedTuple):
-    node: DAGNode
-    err_node: DAGNode | None
 
 
 def _stored_to_fanout(stored: StoredFanOut | None) -> DynamicFanOut | None:
@@ -91,44 +84,25 @@ def _spec_to_dag_node(root: DAGTaskSpec) -> DAGNode:
         for cb in s.dag_callbacks:
             if isinstance(cb, (SimpleCallback, FanInCallback)):
                 _collect(cb.task)
-                if cb.error_callback:
-                    _collect(cb.error_callback)
-            elif isinstance(cb, ErrorCallback):
-                _collect(cb.error_callback)
 
     _collect(root)
 
     # Second pass: wire edges, collecting fan-in predecessor groups.
-    fan_in_preds: dict[ULID, list[_FanInPred]] = {}
+    fan_in_preds: dict[ULID, list[DAGNode]] = {}
     for spec_id, spec in all_specs.items():
         node = all_nodes[spec_id]
         for cb in spec.dag_callbacks:
             if isinstance(cb, SimpleCallback):
-                successor = all_nodes[cb.task.id]
-                err_node = all_nodes.get(cb.error_callback.id) if cb.error_callback else None
-                node.then(successor, on_error=err_node)
+                node.then(all_nodes[cb.task.id])
             elif isinstance(cb, FanInCallback):
-                err_node = all_nodes.get(cb.error_callback.id) if cb.error_callback else None
-                fan_in_preds.setdefault(cb.task.id, []).append(_FanInPred(node, err_node))
+                fan_in_preds.setdefault(cb.task.id, []).append(node)
             elif isinstance(cb, DynamicFanOutCallback):
                 node.add_fanout_callback(cb)
             elif isinstance(cb, RouterCallback):
                 node.add_router_callback(cb)
-            elif isinstance(cb, ErrorCallback):
-                node.on_error(all_nodes[cb.error_callback.id])
 
     for collector_id, preds in fan_in_preds.items():
-        collector_node = all_nodes[collector_id]
-        # DAGNode.merge() is called once per predecessor below (to allow each
-        # predecessor its own on_error node), so it never sees the full group and
-        # can't run its own cardinality check — validate the full group here instead.
-        validate_fan_in_cardinality(tuple(pred.node for pred in preds), collector_node)
-        for pred in preds:
-            DAGNode.merge(
-                pred.node,
-                into=collector_node,
-                on_error=pred.err_node,
-            )
+        DAGNode.merge(*preds, into=all_nodes[collector_id])
 
     return all_nodes[root.id]
 
@@ -190,12 +164,10 @@ execution_time = meter.create_histogram("task_execution_time", unit="ms")
 end_to_end_latency = meter.create_histogram("task_end_to_end_latency", unit="ms")
 post_process_failures = meter.create_counter("post_process_failures", unit="1")
 router_decisions = meter.create_counter("router_decisions", unit="1")
-# Router failures get their own counters rather than sharing post_process_failures: a
-# fallback is not a post-process failure (the run continued), and a halt is specifically
-# a *router* failure, worth separating from the generic bucket that also holds store
-# errors and fan-in misconfiguration. halted = router_failures - router_fallbacks.
+# Router failures get their own counter rather than sharing post_process_failures: a
+# router failure is specifically a *routing* failure, worth separating from the generic
+# bucket that also holds store errors and fan-in misconfiguration.
 router_failures = meter.create_counter("router_failures", unit="1")
-router_fallbacks = meter.create_counter("router_fallbacks", unit="1")
 tasks_completed_after_stale = meter.create_counter("tasks_completed_after_stale", unit="1")
 tasks_claim_lost = meter.create_counter("tasks_claim_lost", unit="1")
 continuation_retries = meter.create_counter("continuation_retries", unit="1")
@@ -326,7 +298,7 @@ def build_router_placeholder(
     router: RouterSpec,
     exc: "RouterError",
     *,
-    fell_back: bool,
+    parent_is_terminal_on_decline: bool,
     fanout_callback: "DynamicFanOutCallback | None" = None,
 ) -> Task:
     """
@@ -338,10 +310,16 @@ def build_router_placeholder(
     duplicate, and means the placeholder needs no diagram node of its own -- it *is* the
     router node.
 
-    Status: ``FAILED`` when halting, which puts the run in ``stuck_statuses()`` and so
-    makes it resumable; ``COMPLETED`` when a degraded path was taken, because
-    ``terminal_statuses() - stuck_statuses() == {COMPLETED}`` -- every other terminal
-    status would claim the run needs operator intervention when it does not.
+    Status: always ``FAILED``. A router failure halts, which puts the run in
+    ``stuck_statuses()`` and so makes it resumable: an operator fixes the router (or
+    the data) and resumes, and only the routing is retried.
+
+    *parent_is_terminal_on_decline* records whether, had the router declined inline, the
+    parent would have ended its arm path: true only when the parent spawned nothing else in
+    its scope and feeds no join. A resumed routing that declines then reports the parent as
+    the arm's terminal only in that case, so the collector sees what an inline decline
+    would have given it. It has to be recorded here, because the storage cannot tell the
+    cases apart: registering the placeholder marks the parent as a registrant either way.
 
     *fanout_callback* is set for a per-item router (``==>``), whose re-run has to rebuild
     the whole fan-out and not just one selection, so the placeholder carries the callback
@@ -357,6 +335,7 @@ def build_router_placeholder(
         reason=exc.reason,
         retryable=exc.retryable,
         mode=RouterMode.PER_ITEM if fanout_callback is not None else RouterMode.SIMPLE,
+        parent_is_terminal_on_decline=parent_is_terminal_on_decline,
         fanout_callback=fanout_callback,
     )
     placeholder = Task(
@@ -373,7 +352,7 @@ def build_router_placeholder(
     placeholder.attach_config(get_task_config(RERUN_ROUTER_TASK, 0))
     placeholder.errors.append(str(exc))
     placeholder.submitted_at = dt.datetime.now(dt.UTC)
-    placeholder.set_status(TaskStatus.COMPLETED if fell_back else TaskStatus.FAILED)
+    placeholder.set_status(TaskStatus.FAILED)
     return placeholder
 
 
@@ -459,83 +438,44 @@ class TaskProcessor:
                 task._adapter = self.state_manager.task_state
                 _token = _current_task_cv.set(task)
 
+                # Everything from resolving parameters to awaiting the function is inside
+                # this try, so a failure before the function runs (a FromParent shape
+                # error, a dependency raising, a TypeError from the call) fails the task
+                # like any other exception, instead of escaping with it left STARTED.
                 try:
-                    hints = get_type_hints(task.task_config.function, include_extras=True)
-                except Exception:
-                    hints = {}
-
-                kwargs = dict(task.parameters)
-
-                from_parent_specs: dict[str, FromParent] = {}
-                for param_name, hint in hints.items():
-                    if param_name == "return" or get_origin(hint) is not Annotated:
-                        continue
-                    for meta in get_args(hint)[1:]:
-                        if isinstance(meta, FromParent):
-                            from_parent_specs[param_name] = meta
-                            break
-
-                parent_results_map: dict[ULID, dict[Any, Any]] = {}
-                if task.parent_ids and from_parent_specs:
-                    parent_results_map = await task.parent_results()
-
-                for param_name, spec in from_parent_specs.items():
-                    value = _resolve_from_parent(task, param_name, spec, parent_results_map)
-                    if value is not _OMIT:
-                        kwargs[param_name] = value
-
-                resolver = DependencyResolver(task.task_config.dependency_graph)
-                async with resolver:
-                    # Resolve DI deps and map them to their kwarg names
-                    dep_cache = await resolver.resolve_all()
-                    for param_name, hint in hints.items():
-                        if param_name == "return":
-                            continue
-                        if get_origin(hint) is Annotated:
-                            for meta in get_args(hint)[1:]:
-                                if isinstance(meta, _Depends) and meta.dependency in dep_cache:
-                                    kwargs[param_name] = dep_cache[meta.dependency]
-
-                    self._current_promise = task.task_config.function(**kwargs)
-                    if task.task_config.on_shutdown == TaskShutdownPolicy.CONTINUE:
-                        self._current_promise = asyncio.shield(self._current_promise)
-
-                    # Run the task and handle exceptions
-                    try:
-                        async with asyncio.timeout(task.task_config.timeout):
-                            raw_result: dict[Any, Any] | TaskResult | None = await self._current_promise
-                        if isinstance(raw_result, TaskResult):
-                            task.results = raw_result.results
-                            dynamic_fanout = raw_result.fanout
-                            if raw_result.parent_ids:
-                                task.parent_ids = raw_result.parent_ids
-                        else:
-                            if task.parent_ids:
-                                task.parent_ids = list(set(task.parent_ids))  # deduplicate parent IDs
-                            task.results = raw_result or {}
-                    except TimeoutError:
-                        task = await self.handle_timeout_exception(task)
-                    except asyncio.CancelledError as exc:
-                        if task.status == TaskStatus.CANCELLED:
-                            pass  # user cancellation already handled; keep CANCELLED status
-                        elif self.state_manager.cancel_reason(task.id) == CancelReason.STALE:
-                            pass  # cleaner already marked this task STALLED; nothing to persist
-                        else:
-                            ex = exc
-                            await self.handle_system_cancelled_task(task)
-                    except Exception as exc:
-                        if (
-                            task.task_config
-                            and task.task_config.expected_exceptions
-                            and isinstance(exc, task.task_config.expected_exceptions)
-                        ):
-                            task = await self.handle_expected_exception(task, exc)
-                        else:
-                            await self.handle_unexpected_exception(task, exc)
+                    raw_result = await self._call_task_function(task)
+                    if isinstance(raw_result, TaskResult):
+                        task.results = raw_result.results
+                        dynamic_fanout = raw_result.fanout
+                        if raw_result.parent_ids:
+                            task.parent_ids = raw_result.parent_ids
                     else:
-                        result_kept = await self.handle_success(task)
-                    finally:
-                        _current_task_cv.reset(_token)
+                        if task.parent_ids:
+                            task.parent_ids = list(set(task.parent_ids))  # deduplicate parent IDs
+                        task.results = raw_result or {}
+                except TimeoutError:
+                    task = await self.handle_timeout_exception(task)
+                except asyncio.CancelledError as exc:
+                    if task.status == TaskStatus.CANCELLED:
+                        pass  # user cancellation already handled; keep CANCELLED status
+                    elif self.state_manager.cancel_reason(task.id) == CancelReason.STALE:
+                        pass  # cleaner already marked this task STALLED; nothing to persist
+                    else:
+                        ex = exc
+                        await self.handle_system_cancelled_task(task)
+                except Exception as exc:
+                    if (
+                        task.task_config
+                        and task.task_config.expected_exceptions
+                        and isinstance(exc, task.task_config.expected_exceptions)
+                    ):
+                        task = await self.handle_expected_exception(task, exc)
+                    else:
+                        await self.handle_unexpected_exception(task, exc)
+                else:
+                    result_kept = await self.handle_success(task)
+                finally:
+                    _current_task_cv.reset(_token)
 
             await self.state_manager.remove_task_heartbeat(task)
             if not result_kept:
@@ -569,18 +509,8 @@ class TaskProcessor:
                 await self._handle_continuation_failure(
                     task, exc, dynamic_fanout, expected=TaskStatus.COMPLETED
                 )
-        else:
-            # Only FAILED triggers error callbacks. CANCELLED means the user
-            # deliberately stopped the task; STALLED and DROPPED are system-level
-            # outcomes where the task function never ran to completion — firing an
-            # error callback would be surprising and is intentionally not supported.
-            if task.status == TaskStatus.FAILED:
-                try:
-                    await self.post_process_error(task)
-                except Exception as exc:
-                    await self._handle_post_process_failure(task, exc)
 
-        # Runs after post_process/post_process_error so any fan-out arms this task
+        # Runs after post_process so any fan-out arms this task
         # spawned are already registered in the DAG run before this task is closed
         # out of it — otherwise a dispatcher could look like the last active task
         # and trigger cleanup before its own arms exist.
@@ -630,6 +560,59 @@ class TaskProcessor:
         if task.status in task.task_config.cleanup_on:
             await self.state_manager.delete_task(task)
 
+    async def _call_task_function(self, task: Task) -> dict[Any, Any] | TaskResult | None:
+        """
+        Resolve the task's parameters and dependencies, call its function, and await it.
+
+        The timeout covers only the function. ``self._current_promise`` is the awaited
+        call, shielded under the CONTINUE shutdown policy.
+        """
+        assert task.task_config is not None  # noqa: S101
+        try:
+            hints = get_type_hints(task.task_config.function, include_extras=True)
+        except Exception:
+            hints = {}
+
+        kwargs = dict(task.parameters)
+
+        from_parent_specs: dict[str, FromParent] = {}
+        for param_name, hint in hints.items():
+            if param_name == "return" or get_origin(hint) is not Annotated:
+                continue
+            for meta in get_args(hint)[1:]:
+                if isinstance(meta, FromParent):
+                    from_parent_specs[param_name] = meta
+                    break
+
+        parent_results_map: dict[ULID, dict[Any, Any]] = {}
+        if task.parent_ids and from_parent_specs:
+            parent_results_map = await task.parent_results()
+
+        for param_name, spec in from_parent_specs.items():
+            value = _resolve_from_parent(task, param_name, spec, parent_results_map)
+            if value is not _OMIT:
+                kwargs[param_name] = value
+
+        resolver = DependencyResolver(task.task_config.dependency_graph)
+        async with resolver:
+            # Resolve DI deps and map them to their kwarg names
+            dep_cache = await resolver.resolve_all()
+            for param_name, hint in hints.items():
+                if param_name == "return":
+                    continue
+                if get_origin(hint) is Annotated:
+                    for meta in get_args(hint)[1:]:
+                        if isinstance(meta, _Depends) and meta.dependency in dep_cache:
+                            kwargs[param_name] = dep_cache[meta.dependency]
+
+            self._current_promise = task.task_config.function(**kwargs)
+            if task.task_config.on_shutdown == TaskShutdownPolicy.CONTINUE:
+                self._current_promise = asyncio.shield(self._current_promise)
+
+            async with asyncio.timeout(task.task_config.timeout):
+                result: dict[Any, Any] | TaskResult | None = await self._current_promise
+                return result
+
     def mark_task_as_started(self, task: Task) -> None:
         task.set_status(TaskStatus.STARTED)
         logger.info("Task %s started (attempt %d).", task.id, task.retry_attempt + 1)
@@ -665,11 +648,10 @@ class TaskProcessor:
             await self._handle_dynamic_fanout(task, dynamic_fanout, redo=redo)
 
         # Router callbacks: run the router and submit whichever candidate it picks, or a
-        # placeholder / degraded node if it fails. Each is just more work in this task's
+        # placeholder if it fails. Each is just more work in this task's
         # scope; none of them takes over anything from this task.
-        for cb in task.dag_callbacks:
-            if isinstance(cb, RouterCallback):
-                await self._handle_router(task, cb, redo=redo)
+        routers = [cb for cb in task.dag_callbacks if isinstance(cb, RouterCallback)]
+        await self._run_routers(task, routers, dynamic_fanout, redo=redo)
 
         if task.has_callbacks():
             callbacks = await task.generate_callbacks(self.state_manager.task_state, redo=redo)
@@ -682,32 +664,6 @@ class TaskProcessor:
         # tasks and be marked complete and swept with the collector still to come.
         await self._close_in_scope(task, redo=redo)
 
-    async def post_process_error(self, task: Task) -> None:
-        """
-        Submit error callback tasks for a permanently-failed task.
-
-        Inside a fan-out arm the error callbacks are registered in the failed task's scope,
-        tagged with the failure that fired them, and with no registrant: the failed task
-        never closes (it is stuck), so the arm stays open until the run is resumed. An
-        error handler reacts to the failure; it does not resolve it.
-        """
-        error_callbacks = task.generate_error_callbacks()
-        if not error_callbacks:
-            return
-        # Joins on an error path are initialised when the path fires, as a router's chosen
-        # branch initialises its own when it is chosen: an error path may never run, and
-        # it may run again after a resume, re-initialising (resetting) the same sets.
-        if task.dag_run_id is not None:
-            error_specs = [cb.error_callback for cb in task.dag_callbacks if cb.error_callback is not None]
-            fan_ins: dict[str, set[ULID]] = {}
-            for spec in {s.id: s for s in error_specs}.values():
-                for key, ids in collect_fan_in_keys(spec).items():
-                    fan_ins.setdefault(key, set()).update(ids)
-            await asyncio.gather(
-                *(self.state_manager.init_fan_in(task.dag_run_id, key, ids) for key, ids in fan_ins.items())
-            )
-        await self.state_manager.submit_in_scope(error_callbacks, registrant=None, fired_by=task.id)
-
     async def _close_in_scope(self, task: Task, *, redo: bool = False) -> None:
         """
         Close a completed task in its fan-out arm scope, and submit the collector it finishes.
@@ -717,8 +673,11 @@ class TaskProcessor:
         registration) or it feeds an explicit join, whose collector continues its path.
 
         A ``jobbers__rerun_router`` task whose router declined reports the router's parent
-        as the terminal instead of itself: the parent's results are what reached the end
-        of that path, exactly as when the router declines inline.
+        as the terminal instead of itself, when the parent would have been the terminal had
+        the router declined inline (``parent_is_terminal_on_decline``), and nothing
+        otherwise. Either way the collector gets what an inline decline would have given
+        it. (A rerun that routed registered its choice, so it is marked and never a
+        terminal.)
         """
         if task.scope_id is None or task.dag_run_id is None:
             return
@@ -727,7 +686,8 @@ class TaskProcessor:
         if not feeds_join:
             terminal_id = task.id
             if task.name == RERUN_ROUTER_TASK:
-                terminal_id = RouterPlaceholderParams.model_validate(task.parameters).parent_id
+                params = RouterPlaceholderParams.model_validate(task.parameters)
+                terminal_id = params.parent_id if params.parent_is_terminal_on_decline else None
         result = await self.state_manager.close_scope_task(
             task.dag_run_id, task.scope_id, task.id, terminal_id=terminal_id
         )
@@ -852,20 +812,6 @@ class TaskProcessor:
         await self._maybe_cleanup(task)
         return task
 
-    async def _handle_post_process_failure(self, task: Task, exc: Exception) -> None:
-        """
-        Record a failure from post_process_error without disturbing the FAILED status.
-
-        The task's terminal status is already correctly persisted, so this must not
-        change it. Without this handler, an exception here (a transient store error)
-        would propagate out of process() uncaught. A failure in a *completed* task's
-        post-processing is handled by ``_handle_continuation_failure`` instead.
-        """
-        logger.exception("Post-processing failed for task %s (status=%s): %s", task.id, task.status, exc)
-        task.errors.append(f"post_process failed: {exc}")
-        post_process_failures.add(1, {"queue": task.queue, "task": task.name, "status": task.status})
-        await self.state_manager.save_task(task)
-
     def _select_candidate(
         self,
         router: RouterSpec,
@@ -877,12 +823,54 @@ class TaskProcessor:
         return select_candidate(router, results, parent, mode)
 
     async def _handle_router(self, parent: Task, cb: RouterCallback, *, redo: bool = False) -> None:
+        """Run one router of *parent* on its own (see ``_run_routers``)."""
+        await self._run_routers(parent, [cb], None, redo=redo)
+
+    async def _run_routers(
+        self,
+        parent: Task,
+        routers: list[RouterCallback],
+        dynamic_fanout: DynamicFanOut | None,
+        *,
+        redo: bool = False,
+    ) -> None:
+        """
+        Run *parent*'s routers, submit what they pick, and halt the ones that fail.
+
+        The placeholders are written after every router has run, because each one records
+        whether the parent would have ended its arm path had that router declined, which
+        depends on whether anything else the parent has -- a chain successor, a fan-out, or
+        another router's choice -- registered work in its scope.
+        """
+        halted: list[tuple[RouterCallback, RouterError]] = []
+        any_choice = False
+        for cb in routers:
+            outcome = await self._route(parent, cb, redo=redo)
+            if isinstance(outcome, RouterError):
+                halted.append((cb, outcome))
+            else:
+                any_choice = any_choice or outcome
+        spawns_elsewhere = (
+            any_choice
+            or dynamic_fanout is not None
+            or any(
+                isinstance(cb, (SimpleCallback, FanInCallback, DynamicFanOutCallback))
+                for cb in parent.dag_callbacks
+            )
+        )
+        for cb, exc in halted:
+            await self._handle_router_failure(
+                parent, cb, exc, parent_is_terminal_on_decline=not spawns_elsewhere
+            )
+
+    async def _route(self, parent: Task, cb: RouterCallback, *, redo: bool = False) -> bool | RouterError:
         """
         Run a router declared in a ``RouterCallback`` and submit the task it picks.
 
-        A ``RouterError`` is contained here rather than allowed to escape
-        ``post_process``: the parent's own unrelated callbacks are none of this router's
-        business, and letting the exception through would silently drop them.
+        Returns whether it submitted (or, on a redo, re-found) a choice, or the
+        ``RouterError`` it failed with. The error is contained rather than allowed to
+        escape ``post_process``: the parent's own unrelated callbacks are none of this
+        router's business, and letting the exception through would silently drop them.
 
         On a *redo*, a placeholder already written under the router's id means the
         routing failed the first time: that is the placeholder's to retry, not this
@@ -890,26 +878,26 @@ class TaskProcessor:
         it picks the same candidate, and an already-submitted choice is left alone.
         """
         if redo and await self.state_manager.task_state.get_task(cb.router.id) is not None:
-            return
+            return False
         try:
             chosen = select_candidate(cb.router, parent.results, parent, mode=RouterMode.SIMPLE)
         except RouterError as exc:
-            await self._handle_router_failure(parent, cb, exc, redo=redo)
-            return
+            return exc
         if chosen is None:
-            return
+            return False
         try:
             await submit_router_choice(
                 self.state_manager, parent, cb.router, chosen, registrant=parent.id, only_new=redo
             )
         except RouterError as exc:
-            await self._handle_router_failure(parent, cb, exc, redo=redo)
+            return exc
+        return True
 
     async def _handle_router_failure(
-        self, parent: Task, cb: RouterCallback, exc: RouterError, *, redo: bool = False
+        self, parent: Task, cb: RouterCallback, exc: RouterError, *, parent_is_terminal_on_decline: bool
     ) -> None:
         """
-        Turn a router failure into a placeholder task, and optionally a degraded path.
+        Turn a router failure into a halt: a ``FAILED`` placeholder task.
 
         Without this a router failure is the only failure in jobbers with no task record:
         nothing in the UI, nothing in the DLQ, and no way to retry the routing short of
@@ -917,37 +905,19 @@ class TaskProcessor:
         router's own pre-assigned id it *is* the router node as far as the diagram and the
         DAG-run index are concerned.
 
-        Two shapes, chosen by whether the diagram declared an ``R -.->`` edge off the
-        rhombus (``degraded_callback`` -- *not* the parent's own ``error_callback``, which
-        belongs to a parent that failed and so never routed at all):
+        The run becomes resumable via ``POST /dags/{id}/resume``. Inside a fan-out arm the
+        placeholder is pending in the arm's scope, so the arm stays open until the resume.
+        A router that wants a fallback returns its fallback candidate itself.
 
-        - no ``R -.->`` (**halt**) -- the placeholder is ``FAILED`` and the run becomes
-          resumable via ``POST /dags/{id}/resume``. Inside a fan-out arm it is pending in
-          the arm's scope, so the arm stays open until the resume.
-        - ``R -.->`` present (**fall back**) -- the degraded node is submitted in the
-          parent's scope; the placeholder is written ``COMPLETED`` as an inert record, and
-          the run reports ``degraded``.
-
-        Neither touches the parent's join obligations: those belong to the parent and are
+        It does not touch the parent's join obligations: those belong to the parent and are
         discharged when it completes, whatever the router does.
         """
         router_failures.add(1, {"router": cb.router.router, "reason": exc.reason, "mode": RouterMode.SIMPLE})
         logger.warning("Router '%s' on task %s failed (%s): %s", cb.router.router, parent.id, exc.reason, exc)
-        fell_back = cb.degraded_callback is not None
-        placeholder = build_router_placeholder(parent, cb.router, exc, fell_back=fell_back)
-
-        if not fell_back:
-            await self._record_halt_placeholder(parent, placeholder)
-            return
-
-        router_fallbacks.add(1, {"router": cb.router.router})
-        assert cb.degraded_callback is not None  # noqa: S101 — fell_back is exactly this check
-        fallback = parent._build_callback_task(cb.degraded_callback, [parent.id])
-        # Submit the degraded path *before* closing the placeholder: closing it can drive
-        # the run's pending count to zero, and a zero there marks the run complete and
-        # sweeps it. The fallback must already be pending when that check happens.
-        await self.state_manager.submit_in_scope([fallback], registrant=parent.id, only_new=redo)
-        await self.state_manager.record_terminal_task(placeholder, outcome="degraded")
+        placeholder = build_router_placeholder(
+            parent, cb.router, exc, parent_is_terminal_on_decline=parent_is_terminal_on_decline
+        )
+        await self._record_halt_placeholder(parent, placeholder)
 
     async def _record_halt_placeholder(self, parent: Task, placeholder: Task) -> None:
         """
@@ -1055,11 +1025,6 @@ class TaskProcessor:
         """
         Abandon a per-item fan-out whose router failed, leaving a placeholder behind.
 
-        Always halts; there is no degraded shape here. A ``-.->`` off a per-item rhombus
-        is rejected at parse time (``_validate_router_edges``) because a degraded node
-        would have to stand in for *some* items and not others, with no collector sizable
-        for the mix.
-
         Reached before anything has been submitted -- no arm, no collector, no scope
         recorded -- so the only state this leaves is the placeholder itself. That is what
         lets a resume re-drive the callback from the top with freshly minted ids instead
@@ -1082,8 +1047,10 @@ class TaskProcessor:
             exc.reason,
             exc,
         )
+        # Never the terminal: re-driven, the fan-out registers its collector in the parent's
+        # scope with this placeholder as the registrant, as it would have marked the parent.
         placeholder = build_router_placeholder(
-            parent, cb.arm_router, exc, fell_back=False, fanout_callback=cb
+            parent, cb.arm_router, exc, parent_is_terminal_on_decline=False, fanout_callback=cb
         )
         await self._record_halt_placeholder(parent, placeholder)
 
@@ -1171,7 +1138,7 @@ class TaskProcessor:
         arm_queues = list({at.queue for at in arm_tasks})
         configs = await asyncio.gather(*(self.state_manager.get_queue_config(q) for q in arm_queues))
         for queue, config in zip(arm_queues, configs):
-            if config and config.rate_numerator and config.rate_denominator and config.rate_period:
+            if config and config.is_rate_limited():
                 logger.warning(
                     "Queue '%s' has rate limiting configured but DAG arm task submission "
                     "bypasses rate limits. Assign arm tasks to queues without rate limiting.",
@@ -1194,7 +1161,6 @@ class TaskProcessor:
             ),
             arms=arm_tasks,
             ttl=ttl,
-            new_run=parent.dag_run_id is None,
         )
 
     async def handle_dropped_task(self, task: Task) -> bool:

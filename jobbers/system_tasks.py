@@ -148,9 +148,7 @@ def register_system_tasks() -> None:
         # mid-rolling-deploy) is recorded as `retryable` on the placeholder for an operator
         # to act on, rather than burned through here.
         max_retries=0,
-        # SAVE so a halted routing is visible in the DLQ alongside the DAG run view. The
-        # degraded (COMPLETED) placeholder never reaches the DLQ regardless — a completed
-        # task in a dead-letter queue would invert what the DLQ means.
+        # SAVE so a halted routing is visible in the DLQ alongside the DAG run view.
         dead_letter_policy=DeadLetterPolicy.SAVE,
         max_concurrent=None,
         _system=True,

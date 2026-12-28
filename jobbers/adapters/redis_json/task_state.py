@@ -25,7 +25,6 @@ from jobbers.adapters.redis_json._helpers import (
     _pack,
     _set_schema_version,
 )
-from jobbers.constants import DAG_RUN_TRACKING_VERSION
 from jobbers.models.dag import DAGRunDetail, DagRunStatus, DAGRunSummary
 from jobbers.models.task import PaginationOrder, Task, TaskPagination
 
@@ -43,20 +42,13 @@ if TYPE_CHECKING:
 _RECORD_DAG_RUN_TERMINAL_SCRIPT = """
     if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
     local field = '$.failed'
-    if ARGV[1] == 'completed' then field = '$.completed'
-    elseif ARGV[1] == 'degraded' then field = '$.degraded' end
-    if cjson.decode(redis.call('JSON.GET', KEYS[1], '$.degraded'))[1] == nil then
-        redis.call('JSON.SET', KEYS[1], '$.degraded', '0')
-    end
+    if ARGV[1] == 'completed' then field = '$.completed' end
     redis.call('JSON.NUMINCRBY', KEYS[1], field, 1)
     local completed = cjson.decode(redis.call('JSON.GET', KEYS[1], '$.completed'))[1]
     local failed = cjson.decode(redis.call('JSON.GET', KEYS[1], '$.failed'))[1]
-    local degraded = cjson.decode(redis.call('JSON.GET', KEYS[1], '$.degraded'))[1] or 0
     local status = 'running'
     if failed > 0 then
         if completed > 0 then status = 'partial_failure' else status = 'failed' end
-    elseif degraded > 0 then
-        status = 'degraded'
     end
     redis.call('JSON.SET', KEYS[1], '$.status', cjson.encode(status))
     return 1
@@ -67,13 +59,8 @@ _RECORD_DAG_RUN_TERMINAL_SCRIPT = """
 _MARK_DAG_RUN_COMPLETE_SCRIPT = """
     if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
     local failed = cjson.decode(redis.call('JSON.GET', KEYS[1], '$.failed'))[1]
-    local degraded = cjson.decode(redis.call('JSON.GET', KEYS[1], '$.degraded'))[1] or 0
     if failed == 0 then
-        if degraded > 0 then
-            redis.call('JSON.SET', KEYS[1], '$.status', cjson.encode('degraded'))
-        else
-            redis.call('JSON.SET', KEYS[1], '$.status', cjson.encode('complete'))
-        end
+        redis.call('JSON.SET', KEYS[1], '$.status', cjson.encode('complete'))
     end
     return 1
 """
@@ -90,12 +77,9 @@ _RECONCILE_DAG_RUN_TASK_RETRY_SCRIPT = """
     failed = math.max(0, failed - count)
     redis.call('JSON.SET', KEYS[1], '$.failed', cjson.encode(failed))
     local completed = cjson.decode(redis.call('JSON.GET', KEYS[1], '$.completed'))[1]
-    local degraded = cjson.decode(redis.call('JSON.GET', KEYS[1], '$.degraded'))[1] or 0
     local status = 'running'
     if failed > 0 then
         if completed > 0 then status = 'partial_failure' else status = 'failed' end
-    elseif degraded > 0 then
-        status = 'degraded'
     end
     redis.call('JSON.SET', KEYS[1], '$.status', cjson.encode(status))
     return 1
@@ -234,8 +218,6 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
                 "status": DagRunStatus.RUNNING.value,
                 "completed": 0,
                 "failed": 0,
-                "degraded": 0,
-                "tracking_version": DAG_RUN_TRACKING_VERSION,
             },
             nx=True,
         )
@@ -301,14 +283,7 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
             # CANCELLING until then. Cancelled tasks never leave DAG_RUN_PENDING (see
             # finalize_dag_run_task), so "pending count reaches 0" can't be used as the
             # settled signal -- completed+failed reaching the full task count can.
-            # 'degraded' counts here too: a degraded placeholder records neither
-            # completed nor failed, so leaving it out would keep a cancelled run that
-            # contains one reporting CANCELLING forever.
-            settled = (
-                int((meta or {}).get("completed", 0))
-                + int((meta or {}).get("failed", 0))
-                + int((meta or {}).get("degraded", 0))
-            )
+            settled = int((meta or {}).get("completed", 0)) + int((meta or {}).get("failed", 0))
             status = DagRunStatus.CANCELLED if settled >= len(task_ids) else DagRunStatus.CANCELLING
         return DAGRunDetail(
             dag_run_id=dag_run_id,
@@ -317,13 +292,6 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
             submitted_at=submitted_at,
             task_ids=task_ids,
         )
-
-    async def get_dag_run_tracking_version(self, dag_run_id: ULID) -> int | None:
-        """Return the run's ``tracking_version`` meta field, or None if absent."""
-        meta = await self.data_store.json().get(self.DAG_RUN_META(dag_run_id=dag_run_id))
-        if not isinstance(meta, dict) or meta.get("tracking_version") is None:
-            return None
-        return int(meta["tracking_version"])
 
     async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
         """Idempotently record that cancellation was requested for this run (JSON.SET NX)."""

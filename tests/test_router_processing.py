@@ -28,7 +28,7 @@ from jobbers.models.task import Task, TaskStatus
 from jobbers.registry import register_router, register_task, reset_registry
 from jobbers.system_tasks import rerun_router
 from jobbers.task_processor import RouterError, TaskProcessor, _spec_to_dag_node
-from jobbers.utils.mermaid_dag import MermaidParseError, parse_mermaid_dag
+from jobbers.utils.mermaid_dag import parse_mermaid_dag
 
 SIMPLE_ROUTER = """
 flowchart TD
@@ -539,38 +539,6 @@ flowchart TD
     X --> Z
 """
 
-FALLBACK_ROUTER = """
-flowchart TD
-    A["measure_payload"]
-    R{"route_by_size"}
-    B["fast_path"]
-    C["slow_path"]
-    E["degraded_path"]
-
-    A --> R
-    R --> B
-    R --> C
-    R -.-> E
-"""
-
-FALLBACK_WITH_FAN_IN = """
-flowchart TD
-    A["measure_payload"]
-    R{"route_by_size"}
-    B["fast_path"]
-    C["slow_path"]
-    E["degraded_path"]
-    X["sibling"]
-    Z["collect"]
-
-    A --> R
-    R --> B
-    R --> C
-    R -.-> E
-    A --> Z
-    X --> Z
-"""
-
 
 def _boom_router(name: str = "route_by_size") -> None:
     @register_router(name=name, version=0)
@@ -579,19 +547,18 @@ def _boom_router(name: str = "route_by_size") -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["routes", "declines", "halts", "falls_back"])
+@pytest.mark.parametrize("outcome", ["routes", "declines", "halts"])
 async def test_a_routers_outcome_never_changes_what_its_parents_join_waits_on(state_manager_real_ta, outcome):
     """
     `A --> R; A --> Z; X --> Z`: Z waits on A and X, whatever R does.
 
     A discharges its own join obligation when it completes, like any task. The router's
-    choice, placeholder or degraded node is separate work in A's scope and takes nothing
-    over. Before scopes, a failing router moved A's obligation onto the placeholder or the
-    degraded node, so what Z waited on depended on whether the router failed (code review
-    finding 6).
+    choice or placeholder is separate work in A's scope and takes nothing over. Before
+    scopes, a failing router moved A's obligation onto the placeholder, so what Z waited
+    on depended on whether the router failed (code review finding 6).
     """
-    _register_tasks("measure_payload", "fast_path", "slow_path", "degraded_path", "sibling", "collect")
-    if outcome in ("halts", "falls_back"):
+    _register_tasks("measure_payload", "fast_path", "slow_path", "sibling", "collect")
+    if outcome == "halts":
         _boom_router()
     else:
 
@@ -599,7 +566,7 @@ async def test_a_routers_outcome_never_changes_what_its_parents_join_waits_on(st
         def route_by_size(results, **_kwargs):
             return "fast_path" if outcome == "routes" else None
 
-    task = _root_task(FALLBACK_WITH_FAN_IN if outcome == "falls_back" else FAN_IN_AROUND_ROUTER, results={})
+    task = _root_task(FAN_IN_AROUND_ROUTER, results={})
     fan_in_cb = next(c for c in task.dag_callbacks if isinstance(c, FanInCallback))
     sibling = ULID()
     await state_manager_real_ta.init_fan_in(task.dag_run_id, fan_in_cb.fan_in_key, {task.id, sibling})
@@ -611,32 +578,6 @@ async def test_a_routers_outcome_never_changes_what_its_parents_join_waits_on(st
         "A already closed it"
     )
     assert await ta.fan_in_complete(task.dag_run_id, fan_in_cb.fan_in_key, sibling) == 0
-
-
-@pytest.mark.asyncio
-async def test_fallback_submits_the_degraded_path_and_completes_the_placeholder(
-    state_manager_real_ta,
-):
-    """A declared dotted edge means continue degraded rather than halt."""
-    _register_tasks("measure_payload", "fast_path", "slow_path", "degraded_path")
-    _boom_router()
-
-    task = _root_task(FALLBACK_ROUTER, results={})
-    cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-    assert cb.degraded_callback is not None
-
-    await TaskProcessor(state_manager_real_ta).post_process(task)
-
-    fallback = await state_manager_real_ta.task_state.get_task(cb.degraded_callback.id)
-    assert fallback is not None, "the degraded path must be submitted"
-    assert fallback.name == "degraded_path"
-
-    placeholder = await state_manager_real_ta.task_state.get_task(cb.router.id)
-    assert placeholder is not None
-    # COMPLETED, not FAILED: every non-COMPLETED terminal status is in stuck_statuses()
-    # and would claim the run needs operator intervention when it does not.
-    assert placeholder.status == TaskStatus.COMPLETED
-    assert any("boom" in e for e in placeholder.errors)
 
 
 @pytest.mark.asyncio
@@ -821,8 +762,6 @@ async def test_per_item_router_failure_leaves_a_resumable_placeholder(state_mana
     placeholder = await state_manager_real_ta.task_state.get_task(cb.arm_router.id)
     assert placeholder is not None, "the failure must leave a task record"
     assert placeholder.name == RERUN_ROUTER_TASK
-    # Always FAILED: a per-item router has no degraded shape, so there is nothing that
-    # could make this COMPLETED the way a simple-mode fallback does.
     assert placeholder.status == TaskStatus.FAILED
     assert placeholder.parameters["mode"] == RouterMode.PER_ITEM
     assert "items_key" not in placeholder.parameters["fanout_callback"]
@@ -906,164 +845,6 @@ async def test_per_item_router_failure_does_not_escape_post_process(state_manage
 
     task = _root_task(PER_ITEM, results={"items": [{"region": "bad"}]})
     await TaskProcessor(state_manager_real_ta).post_process(task)  # must not raise
-
-
-# ── parent error edge vs router degraded edge ─────────────────────────────────
-
-PARENT_ERROR_AND_ROUTER = """
-flowchart TD
-    A["measure_payload"]
-    R{"route_by_size"}
-    B["fast_path"]
-    C["slow_path"]
-    E["notify_parent_failed"]
-    D["degraded_path"]
-
-    A --> R
-    R --> B
-    R --> C
-    A -.-> E
-    R -.-> D
-"""
-
-PARENT_ERROR_ONLY = """
-flowchart TD
-    A["measure_payload"]
-    R{"route_by_size"}
-    B["fast_path"]
-    C["slow_path"]
-    E["notify_parent_failed"]
-
-    A --> R
-    R --> B
-    R --> C
-    A -.-> E
-"""
-
-
-def test_parent_and_router_error_edges_are_kept_apart() -> None:
-    """One diagram can declare both; they are different obligations."""
-    _register_tasks("measure_payload", "fast_path", "slow_path", "notify_parent_failed", "degraded_path")
-    root = parse_mermaid_dag(PARENT_ERROR_AND_ROUTER)[0]
-    cb = next(c for c in root.to_spec().dag_callbacks if isinstance(c, RouterCallback))
-
-    assert cb.error_callback is not None
-    assert cb.error_callback.name == "notify_parent_failed"
-    assert cb.degraded_callback is not None
-    assert cb.degraded_callback.name == "degraded_path"
-
-
-@pytest.mark.asyncio
-async def test_parent_failure_runs_the_parents_error_node_not_the_degraded_one(state_manager_real_ta):
-    """
-    `A -.-> E` fires when A fails, even though A's only success edge goes to a router.
-
-    Previously the router callback consumed the `error_callback` slot for its own degraded
-    path, so A's edge was dropped at parse time and E was unreachable -- while the router's
-    node was submitted on a *parent* failure, without the fan-in delegation or degraded
-    accounting the real fallback path performs.
-    """
-    _register_tasks("measure_payload", "fast_path", "slow_path", "notify_parent_failed", "degraded_path")
-    _boom_router()
-
-    task = _root_task(PARENT_ERROR_AND_ROUTER, results={})
-    task.set_status(TaskStatus.FAILED)
-    cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-
-    await TaskProcessor(state_manager_real_ta).post_process_error(task)
-
-    assert cb.error_callback is not None
-    submitted = await state_manager_real_ta.task_state.get_task(cb.error_callback.id)
-    assert submitted is not None, "the parent's own error node must run"
-    assert submitted.name == "notify_parent_failed"
-    assert submitted.parent_ids == [task.id]
-
-    assert cb.degraded_callback is not None
-    assert await state_manager_real_ta.task_state.get_task(cb.degraded_callback.id) is None, (
-        "the routing never ran, so its degraded path must not be submitted"
-    )
-    # No placeholder either: nothing routed, so there is no router node to stand in for.
-    assert await state_manager_real_ta.task_state.get_task(cb.router.id) is None
-
-
-@pytest.mark.asyncio
-async def test_router_failure_does_not_run_the_parents_error_node(state_manager_real_ta):
-    """The mirror case: the parent completed, so its error node stays unsubmitted."""
-    _register_tasks("measure_payload", "fast_path", "slow_path", "notify_parent_failed")
-    _boom_router()
-
-    task = _root_task(PARENT_ERROR_ONLY, results={})
-    cb = next(c for c in task.dag_callbacks if isinstance(c, RouterCallback))
-    await TaskProcessor(state_manager_real_ta).post_process(task)
-
-    assert cb.error_callback is not None
-    assert await state_manager_real_ta.task_state.get_task(cb.error_callback.id) is None
-    # With no `R -.->` the routing halts, so the placeholder is FAILED and resumable.
-    placeholder = await state_manager_real_ta.task_state.get_task(cb.router.id)
-    assert placeholder is not None
-    assert placeholder.status == TaskStatus.FAILED
-
-
-@pytest.mark.asyncio
-async def test_one_error_edge_shared_by_several_callbacks_submits_one_task(state_manager_real_ta):
-    """
-    A single `-.->` is attached to every callback the node has; it must still fire once.
-
-    The error spec's ULID is pre-assigned, so submitting it per callback would enqueue one
-    task id twice and run the handler twice.
-    """
-    _register_tasks(
-        "measure_payload", "fast_path", "slow_path", "notify_parent_failed", "step_one", "step_two"
-    )
-    _boom_router()
-
-    # Two plain successors *and* a router: the one `-.->` is attached to all three
-    # callbacks, so the pre-dedupe code produced the error task once per callback.
-    diagram = """
-    flowchart TD
-        A["measure_payload"]
-        R{"route_by_size"}
-        B["fast_path"]
-        C["slow_path"]
-        S1["step_one"]
-        S2["step_two"]
-        E["notify_parent_failed"]
-
-        A --> R
-        R --> B
-        R --> C
-        A --> S1
-        A --> S2
-        A -.-> E
-    """
-    task = _root_task(diagram, results={})
-    task.set_status(TaskStatus.FAILED)
-
-    assert len([c for c in task.dag_callbacks if c.error_callback is not None]) == 3, (
-        "all three callbacks carry the same error spec"
-    )
-    errors = task.generate_error_callbacks()
-    assert len(errors) == 1, "one declared edge, one task"
-    assert errors[0].name == "notify_parent_failed"
-
-
-def test_per_item_router_may_not_declare_a_degraded_edge() -> None:
-    """A `==>` fan-out is all-or-nothing, so a per-item degraded node has no meaning."""
-    diagram = """
-    flowchart TD
-        A["fetch_records"]
-        R{"route_by_region"}
-        US["process_record"]
-        C["aggregate"]
-        D["degraded_path"]
-
-        A ==> R
-        R -->|us| US
-        US --o C
-        R -.-> D
-    """
-    with pytest.raises(MermaidParseError, match="all-or-nothing"):
-        parse_mermaid_dag(diagram)
 
 
 # ── two routers on one parent ─────────────────────────────────────────────────

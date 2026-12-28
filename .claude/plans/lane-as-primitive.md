@@ -24,13 +24,27 @@ everything in §4.1 (root routers), §4.2 (edge weights) and §6.
 
 ## What remains
 
-§6.1 (DAG label validation via `collect_lanes` + `submit_dag`), §6.2 (no-role
-warning), §6.3 (delete guards), §6.5 (queue selection is unordered, still live), §5.1
-(`priority`), §4.1 and §4.2. §6.4 (`paused`) is done, §6.6 is decided (`queue`), and
-§6.8's D-L3 is replaced by a multi-root rejection, done. §3's default destination is half-done:
-there is no identity default any more, but nothing seeds a `default` queue, there is
-no `DEFAULT_LANE` startup check, and `TaskGenerator.DEFAULT_QUEUES = {"default"}`
-still short-circuits the backend.
+Only §4.1 (root routers) and §4.2 (edge weights), both still undecided (RR1–RR7 carry
+recommendations, not decisions). Everything else in this plan is built:
+
+- §6.5 and §5.1: the worker's queues are an ordered list by `priority`, highest first,
+  ties rotating one place per fetch; Redis (key order) and SQL (list position before
+  `submitted_at`) both pop in that order.
+- §6.1: `collect_queues` + `StateManager.check_dag_queues`, called from `submit_dag`,
+  `POST`/`PUT /cron-dags`, and cron dispatch (which skips and reschedules a run whose
+  queue was deleted since the entry was saved). `POST /cron-dags` does not go through
+  `submit_dag`, contrary to what this plan assumed, hence the separate calls.
+- §6.2: saving a queue no role holds returns a `warning`; the §6.1 error mentions roles.
+- §6.3: `DELETE /queues/{name}` 409s on queued, running (heartbeat) or scheduled work,
+  `?force=true` to override; the Cleaner's `--report-stranded-scheduled` lists deleted
+  queues still holding scheduled tasks (`TaskSchedulerProtocol.scheduled_queues`).
+- D-L4: `QueueConfig.is_rate_limited()`, all-or-none rate fields, each at least 1.
+- §3, decided as option A: the name stays fixed at `default` (no `DEFAULT_LANE`
+  setting). The Manager and Worker create the `default` queue and role at startup when
+  missing, never overwriting them (`StateManager.ensure_default_queue`), and
+  `TaskGenerator.DEFAULT_QUEUES` is gone, so role `default` is read from storage.
+- §6.4 (`paused`) is done, §6.6 is decided (`queue`), and §6.8's D-L3 is replaced by a
+  multi-root rejection, done.
 
 **The pivot, in one line: a lane does not map to a queue — a lane *is* a queue.**
 Drop the indirection and the great majority of the open problem register goes with
@@ -113,7 +127,7 @@ A live bug on `main`, independent of everything else here, and a prerequisite fo
 
 ---
 
-## 3. The default destination
+## 3. The default destination (**done** as option A: fixed name, seeded at startup)
 
 The flat-lanes plan's decision 7 — an undefined lane resolves to the queue of the
 same name — was the *identity default*. Under the pivot it is not a default, it is
@@ -300,7 +314,7 @@ That last paragraph is the strongest argument for the pivot: **it is almost
 entirely a deletion.** No rekeying, no dashboard break, no migration beyond
 dropping a table.
 
-### 5.1 Priority becomes unambiguous
+### 5.1 Priority becomes unambiguous (**done**, strict, documented in queue-operations.md §4.6)
 
 Once §2.2 is fixed, `priority` orders the worker's bzpopmin key list, descending,
 ties round-robin. With one bucket per destination there is no
@@ -330,7 +344,7 @@ naming its own roles couples what the diagram says to how the fleet is deployed.
 
 Ordered by how much it matters.
 
-### 6.1 DAG label validation — now the top item
+### 6.1 DAG label validation (**done**)
 
 Flat-lanes §8.2's `collect_lanes(spec) -> set[str]` walk plus a check inside
 `StateManager.submit_dag` (not the route handler, so programmatic callers and
@@ -339,7 +353,7 @@ every edge label is now a physical resource, so there are more names that must
 exist, and the consequence of a missing one is unchanged — a task enqueued where
 nothing polls.
 
-### 6.2 Exists, but no role polls it (**R4**)
+### 6.2 Exists, but no role polls it (**R4**) (**done**: a warning, not a refusal)
 
 The only remaining structural black hole. Queue existence is not role membership,
 and the Scheduler promotes due tasks only for its own role's queues
@@ -348,7 +362,7 @@ retry-delayed and scheduled tasks for an unpolled destination are never dispatch
 at all. Needs a warning at save time (`get_roles_for_queue` already exists) and a
 mention in the §6.1 error.
 
-### 6.3 Deleting a destination strands queued **and scheduled** work (**R5**)
+### 6.3 Deleting a destination strands queued **and scheduled** work (**R5**) (**done**)
 
 Now the top operational risk, and worse than under the old plan: there is no
 repoint-then-drain sequence, so deleting is the only way to retire a destination.
@@ -386,7 +400,11 @@ from it until it is unpaused. `QueueConfig.paused`, checked in
 `SubmissionRateLimiter.concurrency_limits`. Rejecting submissions would have broken
 fan-outs and retries already under way.
 
-### 6.5 Queue selection is unordered (§2.2)
+### 6.5 Queue selection is unordered (§2.2) (**done**)
+
+Fixed with §5.1: `SubmissionRateLimiter.concurrency_limits` returns an ordered list,
+and `TaskSubmitProtocol.get_next_task` honours it on every backend. SQL used to pop
+the oldest task across all of a worker's queues; it now follows the list like Redis.
 
 Within a queue, tasks are taken oldest first. Across a worker's queues there is no
 order: they are held in a `set`. Independent, small, and a prerequisite for `priority`

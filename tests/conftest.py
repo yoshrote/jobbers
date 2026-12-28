@@ -26,7 +26,7 @@ from jobbers.adapters.sql import (
     SQLTaskState,
     SQLTaskSubmit,
 )
-from jobbers.constants import DAG_RUN_TRACKING_VERSION
+from jobbers.constants import DEFAULT_QUEUE
 from jobbers.migrations.runner import run_migrations
 from jobbers.models.cron_dag import CronDAGEntry
 from jobbers.models.dag import DAGRunDetail, DagRunStatus, ScopeCloseResult
@@ -215,9 +215,6 @@ class DummyTaskState:
     # Arm-instance scopes: recorded, not modelled. Scope semantics (counts, terminals,
     # cascade) are covered against the real adapters in test_task_state_common.py; an
     # orchestration test only needs to see that the calls were made.
-    async def get_dag_run_tracking_version(self, dag_run_id: ULID) -> int | None:
-        return DAG_RUN_TRACKING_VERSION
-
     async def init_fanout(self, dag_run_id: ULID, fanout: object, ttl: int | None = None) -> None:
         self.scope_calls.append(("init_fanout", dag_run_id, fanout))
 
@@ -228,9 +225,8 @@ class DummyTaskState:
         task_ids: list[ULID],
         *,
         registrant: ULID | None,
-        fired_by: ULID | None = None,
     ) -> None:
-        self.scope_calls.append(("register", scope_id, list(task_ids), registrant, fired_by))
+        self.scope_calls.append(("register", scope_id, list(task_ids), registrant))
 
     async def close_scope_task(
         self, dag_run_id: ULID, scope_id: ULID, task_id: ULID, *, terminal_id: ULID | None
@@ -517,6 +513,9 @@ class DummyTaskScheduler:
             and (task_version is None or t.version == task_version)
         ]
         return results[:limit]
+
+    async def scheduled_queues(self) -> set[str]:
+        return {t.queue for t, _ in self._entries.values()}
 
 
 class DummyCronDAGScheduler:
@@ -808,8 +807,15 @@ class DummyRoutingBackend:
 
 @pytest.fixture
 def dummy_routing_backend() -> DummyRoutingBackend:
-    """Fixture providing a fresh DummyRoutingBackend for each test."""
-    return DummyRoutingBackend()
+    """
+    Fixture providing a fresh DummyRoutingBackend for each test.
+
+    It holds the ``default`` queue, as every deployment on a writable backend does once
+    a Manager or Worker has started (``StateManager.ensure_default_queue``).
+    """
+    backend = DummyRoutingBackend()
+    backend._queues[DEFAULT_QUEUE] = QueueConfig(name=DEFAULT_QUEUE)
+    return backend
 
 
 @pytest_asyncio.fixture

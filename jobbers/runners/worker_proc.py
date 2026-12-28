@@ -56,6 +56,7 @@ async def main() -> None:
     role = os.environ.get("WORKER_ROLE", "default")
     worker_ttl = int(os.environ.get("WORKER_TTL", 50))  # if 0, will run indefinitely
     state_manager = await db.init_state_manager()
+    await state_manager.ensure_default_queue()
     task_generator = TaskGenerator(state_manager, role, max_tasks=worker_ttl)
     await task_generator.queues()  # warm up the refresh tag once
 

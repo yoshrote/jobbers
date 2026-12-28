@@ -9,7 +9,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from jobbers.adapters._shared import _SharedRedisTaskSubmitBase
-from jobbers.constants import DAG_RUN_TRACKING_VERSION
 
 if TYPE_CHECKING:
     from redis.asyncio.client import Pipeline, Redis
@@ -32,7 +31,7 @@ _JSON_SUBMIT_SCRIPT = """
     if ARGV[5] ~= '' then
         redis.call('ZADD', KEYS[4], 'NX', ARGV[1], ARGV[5])
         redis.call('SADD', KEYS[5], ARGV[2])
-        redis.call('JSON.SET', KEYS[6], '$', cjson.encode({name=ARGV[6], status='running', completed=0, failed=0, tracking_version=__TRACKING_VERSION__}), 'NX')
+        redis.call('JSON.SET', KEYS[6], '$', cjson.encode({name=ARGV[6], status='running', completed=0, failed=0}), 'NX')
     end
     return 1
 """
@@ -67,17 +66,10 @@ _JSON_SUBMIT_RATE_LIMITED_SCRIPT = """
     if enqueued == 1 and ARGV[7] ~= '' then
         redis.call('ZADD', KEYS[5], 'NX', ARGV[3], ARGV[7])
         redis.call('SADD', KEYS[6], ARGV[4])
-        redis.call('JSON.SET', KEYS[7], '$', cjson.encode({name=ARGV[8], status='running', completed=0, failed=0, tracking_version=__TRACKING_VERSION__}), 'NX')
+        redis.call('JSON.SET', KEYS[7], '$', cjson.encode({name=ARGV[8], status='running', completed=0, failed=0}), 'NX')
     end
     return enqueued
 """
-
-# A new run's metadata records the tracking version it was created under, so the Lua
-# scripts take it from the one Python constant rather than repeating the number.
-_JSON_SUBMIT_SCRIPT = _JSON_SUBMIT_SCRIPT.replace("__TRACKING_VERSION__", str(DAG_RUN_TRACKING_VERSION))
-_JSON_SUBMIT_RATE_LIMITED_SCRIPT = _JSON_SUBMIT_RATE_LIMITED_SCRIPT.replace(
-    "__TRACKING_VERSION__", str(DAG_RUN_TRACKING_VERSION)
-)
 
 
 class RedisJSONTaskSubmit(_SharedRedisTaskSubmitBase):
@@ -143,7 +135,6 @@ class RedisJSONTaskSubmit(_SharedRedisTaskSubmitBase):
                 "status": "running",
                 "completed": 0,
                 "failed": 0,
-                "tracking_version": DAG_RUN_TRACKING_VERSION,
             },
             nx=True,
         )

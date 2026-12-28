@@ -20,7 +20,6 @@ from jobbers.models.dag import (
     DAGRunPagination,
     DAGTaskSpec,
     DynamicFanOutCallback,
-    ErrorCallback,
     FanInCardinalityError,
     RouterCallback,
     RouterSpec,
@@ -34,6 +33,7 @@ from jobbers.state_manager import (
     StateManager,
     TaskException,
     TaskRateLimitedError,
+    UnknownQueueError,
 )
 from jobbers.utils.mermaid_dag import MermaidParseError, dag_spec_to_mermaid, parse_mermaid_dag
 from jobbers.validation import ValidationError, validate_task
@@ -41,7 +41,8 @@ from jobbers.validation import ValidationError, validate_task
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    await db.init_state_manager()
+    sm = await db.init_state_manager()
+    await sm.ensure_default_queue()
     yield
     await db.close_client()
     await db.close_sqlite_conn()
@@ -247,12 +248,26 @@ async def get_all_queues() -> dict[str, Any]:
 
 @app.post("/queues", status_code=201)
 async def create_queue(queue_config: QueueConfig) -> dict[str, Any]:
-    """Create a new queue with its configuration. Returns 409 if the queue already exists."""
+    """
+    Create a new queue with its configuration. Returns 409 if the queue already exists.
+
+    The response carries a ``warning`` when no role holds the queue yet: until one does,
+    nothing polls it.
+    """
     sm = db.get_state_manager()
     created = await sm.create_queue_config(queue_config)
     if not created:
         raise HTTPException(status_code=409, detail=f"Queue '{queue_config.name}' already exists.")
-    return {"message": "Queue created successfully", "queue": queue_config.model_dump(mode="json")}
+    return _with_unpolled_warning(
+        {"message": "Queue created successfully", "queue": queue_config.model_dump(mode="json")},
+        await sm.unpolled_queue_warning(queue_config.name),
+    )
+
+
+def _with_unpolled_warning(body: dict[str, Any], warning: str | None) -> dict[str, Any]:
+    if warning is not None:
+        body["warning"] = warning
+    return body
 
 
 @app.get("/queues/{queue_name}/config")
@@ -278,22 +293,43 @@ async def update_queue(
 
     The path name is the one that is saved, but the body's ``name`` is still validated
     against QUEUE_NAME_PATTERN by ``QueueConfig`` -- an unparseable name in the body is a
-    422 even though the value is then discarded.
+    422 even though the value is then discarded. The response carries a ``warning`` when
+    no role holds the queue.
     """
     # Assigning to .name bypasses QueueConfig's field validator (pydantic does not
     # validate on assignment), so the path parameter carries the pattern itself.
     queue_config.name = queue_name
-    await db.get_state_manager().save_queue_config(queue_config)
-    return {"message": "Queue updated successfully", "queue": queue_config.model_dump(mode="json")}
+    sm = db.get_state_manager()
+    await sm.save_queue_config(queue_config)
+    return _with_unpolled_warning(
+        {"message": "Queue updated successfully", "queue": queue_config.model_dump(mode="json")},
+        await sm.unpolled_queue_warning(queue_name),
+    )
 
 
 @app.delete("/queues/{queue_name}", status_code=200)
-async def delete_queue(queue_name: str) -> dict[str, Any]:
-    """Delete a queue and remove it from all roles. Returns 404 if the queue does not exist."""
+async def delete_queue(queue_name: str, force: bool = False) -> dict[str, Any]:
+    """
+    Delete a queue and remove it from all roles. Returns 404 if the queue does not exist.
+
+    Returns 409 while the queue still has queued, running or scheduled tasks, which the
+    delete would strand; ``?force=true`` deletes anyway. Dead-lettered tasks are not
+    checked. The check and the delete are separate steps, so work arriving in between
+    is not caught: stop submitting to the queue first.
+    """
     sm = db.get_state_manager()
     all_queues = await sm.get_all_queues()
     if queue_name not in all_queues:
         raise HTTPException(status_code=404, detail=f"Queue '{queue_name}' not found.")
+    if not force and (remaining := await sm.queue_work_remaining(queue_name)):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Queue '{queue_name}' still has {', '.join(remaining)} tasks, which deleting it "
+                "would strand. Drain it first (pause it, let workers finish, wait out its retries), "
+                "or pass ?force=true."
+            ),
+        )
     await sm.delete_queue(queue_name)
     return {"message": f"Queue '{queue_name}' deleted successfully."}
 
@@ -452,24 +488,16 @@ def _validate_spec_against_registry(spec: DAGTaskSpec) -> None:
         seen.add(str(current.id))
         _require_registered_task(current.name, current.version)
         for cb in current.dag_callbacks:
-            # No `continue` in any branch: the shared error_callback check below applies
-            # to every callback kind. A nested router that skipped it could carry an
-            # unregistered degraded task past /submit-dag with a 201 and have it DROPPED
-            # at runtime, while a top-level router's was checked.
             if isinstance(cb, RouterCallback):
                 _validate_router_against_registry(cb.router)
-                if cb.degraded_callback is not None:
-                    worklist.append(cb.degraded_callback)
             elif isinstance(cb, DynamicFanOutCallback):
                 if cb.arm_router is not None:
                     _validate_router_against_registry(cb.arm_router)
                 elif cb.arm_root is not None:
                     worklist.append(cb.arm_root)
                 worklist.append(cb.collector)
-            elif not isinstance(cb, ErrorCallback):
+            else:
                 worklist.append(cb.task)
-            if cb.error_callback is not None:
-                worklist.append(cb.error_callback)
 
 
 def _validate_router_against_registry(router: RouterSpec) -> None:
@@ -495,10 +523,8 @@ def _validate_dag_against_registry(roots: list[Any]) -> None:
             continue
         visited.add(id(node))
         _require_registered_task(node._name, node._version)
-        for successor, _, error_node in node._successors:
+        for successor, _ in node._successors:
             worklist.append(successor)
-            if error_node is not None:
-                worklist.append(error_node)
         # Declarative fan-outs and routers hang off the builder as serialised
         # specs rather than DAGNode successors, so walk them separately.
         for fanout_cb in node._fanout_callbacks:
@@ -507,14 +533,8 @@ def _validate_dag_against_registry(roots: list[Any]) -> None:
             elif fanout_cb.arm_root is not None:
                 _validate_spec_against_registry(fanout_cb.arm_root)
             _validate_spec_against_registry(fanout_cb.collector)
-            if fanout_cb.error_callback is not None:
-                _validate_spec_against_registry(fanout_cb.error_callback)
         for router_cb in node._router_callbacks:
             _validate_router_against_registry(router_cb.router)
-            if router_cb.error_callback is not None:
-                _validate_spec_against_registry(router_cb.error_callback)
-            if router_cb.degraded_callback is not None:
-                _validate_spec_against_registry(router_cb.degraded_callback)
 
 
 async def _require_role(role_name: str, sm: StateManager) -> None:
@@ -615,7 +635,8 @@ async def submit_dag(request: SubmitDAGRequest) -> dict[str, Any]:
     sets, and enqueues all root tasks.  Returns the IDs of the submitted root
     tasks.
 
-    Returns 400 for a DAG with several roots when any root's queue is rate-limited
+    Returns 400 for a DAG naming a queue that does not exist, and for a DAG with
+    several roots when any root's queue is rate-limited
     (the limit could admit some roots and reject the rest), and 429 when a single
     root is rejected by its queue's rate limit; nothing is submitted in either case.
     """
@@ -634,7 +655,7 @@ async def submit_dag(request: SubmitDAGRequest) -> dict[str, Any]:
     sm = db.get_state_manager()
     try:
         dag_run_id, submitted = await sm.submit_dag(*roots, name=name, dag_run_id=dag_run_id)
-    except RateLimitedMultiRootDAGError as exc:
+    except (RateLimitedMultiRootDAGError, UnknownQueueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except TaskRateLimitedError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
@@ -672,7 +693,7 @@ def _cron_dag_to_dict(entry: CronDAGEntry, next_run_at: dt.datetime | None) -> d
 
 @app.post("/cron-dags", status_code=201)
 async def create_cron_dag(request: CronDAGRequest) -> dict[str, Any]:
-    """Create a new cron-scheduled DAG entry."""
+    """Create a new cron-scheduled DAG entry. Returns 400 if the diagram names a queue that does not exist."""
     if not croniter.is_valid(request.cron_expr):
         raise HTTPException(status_code=400, detail=f"Invalid cron expression: {request.cron_expr!r}")
     try:
@@ -684,6 +705,11 @@ async def create_cron_dag(request: CronDAGRequest) -> dict[str, Any]:
     _validate_dag_against_registry(roots)
 
     dag_spec = roots[0].to_spec()
+    sm = db.get_state_manager()
+    try:
+        await sm.check_dag_queues([dag_spec])
+    except UnknownQueueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     entry = CronDAGEntry(
         name=request.name,
         cron_expr=request.cron_expr,
@@ -691,7 +717,6 @@ async def create_cron_dag(request: CronDAGRequest) -> dict[str, Any]:
         enabled=request.enabled,
         concurrency_policy=request.concurrency_policy,
     )
-    sm = db.get_state_manager()
     await sm.add_cron_dag(entry)
     next_run_at = await sm.cron_dag_scheduler.get_next_run_at(entry.id)
     return _cron_dag_to_dict(entry, next_run_at)
@@ -744,6 +769,10 @@ async def update_cron_dag(cron_id: str, request: CronDAGRequest) -> dict[str, An
     _validate_dag_against_registry(roots)
 
     dag_spec = roots[0].to_spec()
+    try:
+        await sm.check_dag_queues([dag_spec])
+    except UnknownQueueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     updated = CronDAGEntry(
         id=existing.id,
         name=request.name,

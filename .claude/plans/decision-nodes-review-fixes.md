@@ -35,15 +35,27 @@ All reproduced with throwaway tests on both `state_manager_real_ta` (Redis) and
 | --- | --- | --- |
 | F1a/F1c | A join fed by a router's degraded node is sized without it, and a fallback rejoining a candidate is rejected. | **Gone**: degraded nodes are removed. |
 | F1b | A join that never fills isn't detected. At the top level the run reports `complete` and `J` never runs; in an arm the collector is released with `parent_ids == []`. | With error paths and degraded nodes gone, the parser's existing "mixed predecessors" error stops a dead end being drawn. The other runtime cause, a fan-in set expiring before it fills, is gone too: tracking no longer has a TTL by default (phase 5). **Resolved, phase 5.** |
-| F2 | A router declining after a halt and resume reports a different arm terminal than declining inline (`[classify, side]` vs `[side]`). | **Fix, phase 4.** |
+| F2 | A router declining after a halt and resume reports a different arm terminal than declining inline (`[classify, side]` vs `[side]`). | **Fixed, phase 4.** |
 | F3 | Scope tables missing from `TABLE_GROUPS`. | **Fixed**, with a regression test. |
 | F4 | A stored hyphenated queue name raises `ValidationError` on every read. | **No action**: existing deployments are out of scope. |
 | F5 | An error callback routed back to the collector doesn't recover the run. | **Gone**: by the new direction, recovery lives in the task author's code. |
 | D1 | The spec's halt/fall-back table says the placeholder inherits the parent's fan-in. | **Gone**: the table is rewritten in phase 3. |
-| G1 | A failure *before* the task function runs (bad parameters, `FromParent` shape error, a dependency raising, `TypeError` from the call) escapes `process()`. The task is left `STARTED` with no retry and no DLQ entry; the Cleaner eventually marks it `STALLED`. | **Fix, phase 1.** |
+| G1 | A failure *before* the task function runs (bad parameters, `FromParent` shape error, a dependency raising, `TypeError` from the call) escapes `process()`. The task is left `STARTED` with no retry and no DLQ entry; the Cleaner eventually marks it `STALLED`. | **Fixed, phase 1.** |
 | G2 | A failure *after* success (`post_process` raising: callback wiring, store error) leaves the task `COMPLETED` with its successors never submitted. It's only logged and counted. The run can then finish as `complete` with work missing (inferred from `_finish_dag_run_if_terminal`, not yet reproduced). | **Fixed, phase 1b**: `CONTINUATION_FAILED`, redone on resume. |
 
-## Phase 0: drop compatibility machinery
+## Phase 0: drop compatibility machinery -- done
+
+**Done:** the DAG run tracking version (constant, column, Redis/RedisJSON metadata field, Lua
+placeholder, `get_dag_run_tracking_version`, `require_scope_tracking` and its cache,
+`new_run`, `UnsupportedDagRunTrackingError`, their tests, CLAUDE.md).
+
+**Found, then decided:** removing `_LEGACY_FANOUT_RE` did not make `-->>` "fail as an unknown
+edge": the parser had no unknown-edge error, so `A -->> B` (and `---`, `->`, `==o`, `-.-`,
+`A & B --> C`) parsed with the edge silently dropped and both ends as roots. **Decided: reject
+unknown arrows.** `_reject_unknown_edges` fails any line whose text between recognised edges is
+not a bare node id, and any edge-less line containing something arrow-like; `-->>` gets a hint
+naming `==>`. `_LEGACY_FANOUT_RE` survives only to choose that hint.
+
 
 No system is running this code, so nothing has to read data written by an older version. This
 removes code before the other phases touch it.
@@ -66,7 +78,14 @@ removes code before the other phases touch it.
 Already settled the same way: F3 (tables are created fresh, no `ALTER`) and F4 (no hyphenated
 queues exist to migrate).
 
-## Phase 1: failures before the task function runs (G1)
+## Phase 1: failures before the task function runs (G1) -- done
+
+**Done:** `TaskProcessor._call_task_function` holds parameter resolution, dependency setup and
+the call, and `process` awaits it inside the try that handles function exceptions; the timeout
+still covers only the function. Tests: `tests/test_pre_function_failures.py` (wrong parameters,
+a raising dependency, a `FromParent` key the parent did not produce; Redis and SQL). A singular
+`FromParent` on a join can't reach the worker: the parser rejects it at submit.
+
 
 Independent of everything else; do first.
 
@@ -174,7 +193,12 @@ it saves an operator resume for a blip. It's not a substitute for the status.
   arms and one collector.
 - The same with a router parent (routing is re-run on stored results, same choice).
 
-## Phase 2: support authors handling their own failures
+## Phase 2: support authors handling their own failures -- done
+
+`Task.is_final_attempt()` (`not should_retry()`), reached as `get_current_task().is_final_attempt()`;
+"Handling failures" in `docs/task-design-guide.md`; real-backend test in
+`tests/test_handled_failures.py`.
+
 
 - `Task.is_final_attempt()` (or a property): true when `should_retry()` would be false, so a task
   can re-raise retryable errors on earlier attempts and catch them only on the last one, keeping
@@ -189,7 +213,14 @@ it saves an operator resume for a blip. It's not a substitute for the status.
   results (and logs or metrics) if it needs to be visible.
 - **Decided: no `TaskResult.outcome` field.** Authors report a handled failure in their results.
 
-## Phase 3: remove error callbacks and the router fallback
+## Phase 3: remove error callbacks and the router fallback -- done
+
+Built as listed below. Two details the list did not say:
+
+- A placeholder that completes (a resume that routed) now leaves the rhombus router-purple in both
+  the backend generator and `dagViews.js`, rather than the old amber `degraded`.
+- `-.->` gets its own hint in the unknown-edge error ("There are no error edges...").
+
 
 Inventory from a grep of `error_callback|ErrorCallback|on_error|post_process_error|generate_error_callbacks|fired_by|reopen_scope_task`
 (roughly 200 hits across 14 files, plus tests).
@@ -255,7 +286,15 @@ Inventory from a grep of `error_callback|ErrorCallback|on_error|post_process_err
   `DEGRADED` paragraph and `router_fallbacks` from the metrics table; add the failure-handling
   direction above.
 
-## Phase 4: rerun-router terminal (F2)
+## Phase 4: rerun-router terminal (F2) -- done
+
+Built as below. To compute the flag, `TaskProcessor._run_routers` runs all of a parent's routers
+first and writes their placeholders after, so a placeholder can see whether another router chose.
+One case stays approximate: two routers on one parent that both halt, where one later resumes and
+chooses while the other resumes and declines. The decliner reports the parent as a terminal; an
+inline run would not have. Which way the other router goes is unknowable when the flag is written.
+Test: `test_a_resumed_router_that_declines_ends_the_arm_as_an_inline_decline_would`.
+
 
 Smaller after phase 3, since only the halt shape exists.
 

@@ -103,14 +103,6 @@ def test_parse_router_unquoted_label() -> None:
     assert cb.router.parameters == {}
 
 
-def test_parse_router_error_edge_becomes_router_degraded_callback() -> None:
-    cb = _router_cb(SIMPLE_ROUTER + '    R -.-> err["notify_bad_route"]\n')
-    assert cb.degraded_callback is not None
-    assert cb.degraded_callback.name == "notify_bad_route"
-    # The rhombus's own edge is the degraded path, not the parent's error handler.
-    assert cb.error_callback is None
-
-
 def test_parse_router_candidates_may_share_a_task_name_across_queues() -> None:
     cb = _router_cb("""
     flowchart TD
@@ -287,11 +279,6 @@ def test_router_fanout_arms_may_be_multi_step_chains() -> None:
     ("diagram", "match"),
     [
         pytest.param(
-            'flowchart TD\n A["t"] -.-> R{"route"}\n R --> B["b"]\n',
-            "must target a task node",
-            id="error-edge-into-router",
-        ),
-        pytest.param(
             'flowchart TD\n A["t"] --> R{"route"}\n R ==> B["b"]\n B --o C["c"]\n',
             "cannot be a dispatcher",
             id="router-as-dispatcher",
@@ -357,37 +344,9 @@ def test_router_fanout_arms_may_be_multi_step_chains() -> None:
             id="candidate-with-unconditional-parent",
         ),
         pytest.param(
-            'flowchart TD\n A["a"] --> R{"route"}\n R --> B["b"]\n A -.-> B\n',
-            "besides router",
-            id="candidate-as-error-target",
-        ),
-        pytest.param(
             'flowchart TD\n A["a"] --> R1{"r1"}\n A2["a2"] --> R2{"r2"}\n R1 --> B["b"]\n R2 --> B\n',
             "besides router",
             id="candidate-shared-by-two-routers",
-        ),
-        pytest.param(
-            'flowchart TD\n A["a"] --> R1{"r1"}\n A --> R2{"r2"}\n R1 --> B["b"]\n R2 --> C["c"]\n'
-            ' R1 -.-> D["d"]\n R2 -.-> D\n',
-            "give each router its own degraded node",
-            id="degraded-node-shared-by-two-routers",
-        ),
-        pytest.param(
-            'flowchart TD\n A["a"] --> R1{"r1"}\n A2["a2"] --> R2{"r2"}\n R1 --> B["b"]\n R2 --> D["d"]\n'
-            " R1 -.-> D\n",
-            # Either rule may fire first depending on router order; both name the clash.
-            "besides router|give each router its own degraded node",
-            id="degraded-node-is-another-routers-candidate",
-        ),
-        pytest.param(
-            'flowchart TD\n A["a"] --> R{"route"}\n R --> B["b"]\n R -.-> D["d"]\n X["x"] -.-> D\n',
-            "give each router its own degraded node",
-            id="degraded-node-shared-with-a-task-error-edge",
-        ),
-        pytest.param(
-            'flowchart TD\n A["a"] --> R{"route"}\n R --> B["b"]\n R -.-> D["d"]\n X["x"] --> D\n',
-            "give each router its own degraded node",
-            id="degraded-node-with-an-unconditional-parent",
         ),
     ],
 )
@@ -434,14 +393,6 @@ def test_round_trip_simple_router_preserves_candidates() -> None:
     ]
 
 
-def test_round_trip_router_degraded_callback() -> None:
-    spec = parse_mermaid_dag(SIMPLE_ROUTER + '    R -.-> err["notify_bad_route"]\n')[0].to_spec()
-    reparsed = parse_mermaid_dag(dag_spec_to_mermaid(spec))[0].to_spec()
-    cb = next(c for c in reparsed.dag_callbacks if isinstance(c, RouterCallback))
-    assert cb.degraded_callback is not None
-    assert cb.degraded_callback.name == "notify_bad_route"
-
-
 def test_round_trip_converging_router_stays_non_fan_in() -> None:
     spec = parse_mermaid_dag(CONVERGING)[0].to_spec()
     reparsed = parse_mermaid_dag(dag_spec_to_mermaid(spec))[0].to_spec()
@@ -483,7 +434,6 @@ def test_router_node_stays_purple_when_no_placeholder_exists() -> None:
     diagram = dag_spec_to_mermaid(spec, task_statuses={str(spec.id): TaskStatus.COMPLETED})
     assert f"{cb.router.id}" in diagram
     assert ":::router" in diagram
-    assert "classDef degraded" in diagram
 
 
 def test_halted_router_node_renders_as_failed() -> None:
@@ -496,16 +446,6 @@ def test_halted_router_node_renders_as_failed() -> None:
     assert router_line.endswith(":::failed")
     # Same lowercase status.value form that _spec_label uses on task nodes.
     assert f"{{{TaskStatus.FAILED.value}}}" in router_line
-
-
-def test_degraded_router_node_renders_amber_not_green() -> None:
-    """A COMPLETED placeholder means the fallback was taken, so it must not read as success."""
-    spec = parse_mermaid_dag(SIMPLE_ROUTER)[0].to_spec()
-    cb = next(c for c in spec.dag_callbacks if isinstance(c, RouterCallback))
-    diagram = dag_spec_to_mermaid(spec, task_statuses={str(cb.router.id): TaskStatus.COMPLETED})
-    router_line = next(ln for ln in diagram.splitlines() if str(cb.router.id) in ln and "{" in ln)
-    assert router_line.endswith(":::degraded")
-    assert ":::completed" not in router_line
 
 
 def test_router_node_with_a_status_still_round_trips() -> None:
@@ -594,44 +534,9 @@ def test_round_trip_nested_router() -> None:
     assert inner.router.router == "route_by_region"
 
 
-def test_parent_error_edge_coexists_with_a_router_error_edge() -> None:
-    """`A --> R; A -.-> E; R -.-> D` declares two different handlers, and keeps both."""
-    diagram = """
-    flowchart TD
-        A["measure_payload"]
-        R{"route_by_size"}
-        B["fast_path"]
-        C["slow_path"]
-        E["notify_failed"]
-        D["degraded_path"]
-
-        A --> R
-        R --> B
-        R --> C
-        A -.-> E
-        R -.-> D
-    """
-    cb = _router_cb(diagram)
-    assert cb.error_callback is not None
-    assert cb.error_callback.name == "notify_failed"
-    assert cb.degraded_callback is not None
-    assert cb.degraded_callback.name == "degraded_path"
-
-    # Both edges come back from the emitter, hanging off the right source node.
-    spec = parse_mermaid_dag(diagram)[0].to_spec()
-    rendered = dag_spec_to_mermaid(spec)
-    again = next(
-        c for c in parse_mermaid_dag(rendered)[0].to_spec().dag_callbacks if isinstance(c, RouterCallback)
-    )
-    assert again.error_callback is not None
-    assert again.error_callback.name == "notify_failed"
-    assert again.degraded_callback is not None
-    assert again.degraded_callback.name == "degraded_path"
-
-
 # ── routers combined with fan-outs ────────────────────────────────────────────
-# A fan-out callback snapshots its arm, collector and error node; a router callback
-# snapshots its candidates, parent error node and degraded node. Every one of those
+# A fan-out callback snapshots its arm and collector; a router callback snapshots its
+# candidates. Every one of those
 # positions can itself carry a router or a fan-out, which must be wired before the
 # snapshot is taken regardless of the order the diagram declares its edges in.
 
@@ -668,20 +573,6 @@ def test_a_router_on_a_fanout_collector_survives(reverse: bool) -> None:
     assert [c.name for c in router.router.candidates] == ["publish"]
 
 
-def test_a_router_on_a_fanout_error_node_survives() -> None:
-    fanout = _fanout_cb("""
-    flowchart TD
-        A["fetch_records"] ==> X["process_record"]
-        X --o C["aggregate"]
-        A -.-> E["triage"]
-        E --> R{"route_by_cause"}
-        R --> P["page_oncall"]
-    """)
-    assert fanout.error_callback is not None
-    router = _only(fanout.error_callback.dag_callbacks, RouterCallback)
-    assert router.router.router == "route_by_cause"
-
-
 def test_a_fanout_and_a_router_inside_a_router_candidate_survive() -> None:
     cb = _router_cb("""
     flowchart TD
@@ -697,20 +588,6 @@ def test_a_fanout_and_a_router_inside_a_router_candidate_survive() -> None:
     fanout = _only(batch.dag_callbacks, DynamicFanOutCallback)
     inner = _only(fanout.collector.dag_callbacks, RouterCallback)
     assert inner.router.router == "route_by_total"
-
-
-def test_a_fanout_on_a_degraded_node_survives() -> None:
-    cb = _router_cb("""
-    flowchart TD
-        A["classify"] --> R{"route_by_size"}
-        R --> B["fast_path"]
-        R -.-> D["split_and_retry"]
-        D ==> X["process_record"]
-        X --o C["aggregate"]
-    """)
-    assert cb.degraded_callback is not None
-    fanout = _only(cb.degraded_callback.dag_callbacks, DynamicFanOutCallback)
-    assert fanout.collector.name == "aggregate"
 
 
 def test_a_router_in_a_nested_fanouts_collector_survives() -> None:
@@ -763,11 +640,10 @@ def test_a_simple_router_inside_a_fanout_arm_is_part_of_the_arm(diagram: str) ->
 
 
 def test_a_router_inside_an_arm_round_trips_through_the_generator() -> None:
-    """The expanded arm walk renders the rhombus, its candidates and its degraded path."""
+    """The expanded arm walk renders the rhombus and its candidates."""
     diagram = (
         'flowchart TD\n D["dispatch"] ==> X["classify"]\n X --> R{"route_by_size"}\n'
         ' R --> F["fast"]\n R --> S["slow"]\n F --o C["collect"]\n S --o C\n'
-        ' R -.-> G["degrade"]\n G --o C\n'
     )
     spec = parse_mermaid_dag(diagram)[0].to_spec()
     rendered = dag_spec_to_mermaid(spec)
@@ -777,5 +653,3 @@ def test_a_router_inside_an_arm_round_trips_through_the_generator() -> None:
     fanout = _only(again.dag_callbacks, DynamicFanOutCallback)
     router = _only(fanout.arm_root.dag_callbacks, RouterCallback)
     assert sorted(c.name for c in router.router.candidates) == ["fast", "slow"]
-    assert router.degraded_callback is not None
-    assert router.degraded_callback.name == "degrade"

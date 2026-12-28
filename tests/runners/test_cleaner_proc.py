@@ -24,6 +24,7 @@ def _make_args(**kwargs: object) -> argparse.Namespace:
         "sweep_in_progress_dag_runs": False,
         "cancel_queued_tasks": False,
         "clear_scheduled_and_dlq": False,
+        "report_stranded_scheduled": False,
     }
     defaults.update(kwargs)
     return argparse.Namespace(**defaults)
@@ -51,6 +52,7 @@ async def test_cleaner_calls_state_manager_clean():
         sweep_in_progress_dag_runs=False,
         cancel_queued_tasks=False,
         clear_scheduled_and_dlq=False,
+        report_stranded_scheduled=False,
     )
 
 
@@ -226,3 +228,17 @@ def test_run_calls_shutdown_otel_even_on_failure():
         run()
 
     mock_shutdown.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cleaner_passes_report_stranded_scheduled():
+    state_manager = MagicMock()
+    state_manager.clean = AsyncMock()
+
+    args = _make_args(report_stranded_scheduled=True)
+
+    with patch("jobbers.db.init_state_manager", return_value=state_manager):
+        await cleaner(args)
+
+    _, kwargs = state_manager.clean.call_args
+    assert kwargs["report_stranded_scheduled"] is True

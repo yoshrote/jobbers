@@ -37,7 +37,7 @@ Queues are edge labels
 
 A task's queue is not part of its node label. It is the pipe label on the edge into
 it -- ``A -->|heavy| B`` runs ``B`` on ``heavy`` -- on any arrow (``-->``, ``==>``,
-``-.->``, ``--o``). An unlabelled edge means the ``default`` queue. A node with
+``--o``). An unlabelled edge means the ``default`` queue. A node with
 several incoming edges (a join, a collector) takes its labelled edges' queue, and they
 must agree. A root has no incoming edge, so it is labelled from a **start marker**, a
 circle node that is not a task::
@@ -74,11 +74,10 @@ Edge semantics
 | ``-->``  | **Success callback.** Automatically promoted to ``FanInCallback``     |
 |          | when the destination node has **≥ 2** incoming ``-->`` edges.        |
 +----------+-----------------------------------------------------------------------+
-| ``-.->`` | **Error callback.** The source node fires this task when it fails    |
-|          | permanently (``FAILED``, after its retries); no other status does.   |
-|          | Maps to the ``on_error`` argument of ``.then()`` / ``.merge()``.     |
-|          | Each source node may have **at most one** ``-.->`` target.           |
-+----------+-----------------------------------------------------------------------+
+
+There are no error edges. A task that fails permanently halts its path and holds the run
+resumable; a task that wants a fallback catches its own error and returns a result that
+says what happened (see ``docs/task-design-guide.md``). ``-.->`` is a parse error.
 
 Fan-in detection
 ================
@@ -121,17 +120,15 @@ Example
         C["process_chunk_b"]
         D["merge_results"]
         E["notify_slack(channel=ops)"]
-        err["notify_failure"]
 
         A --> B
         A --> C
         B --> D
         C --> D
         D --> E
-        A -.-> err
 
 ``B`` and ``C`` fan in to ``D`` (detected automatically from the two incoming
-``-->`` edges).  ``A`` runs on the ``heavy`` queue and fires ``err`` on permanent failure.
+``-->`` edges).  ``A`` runs on the ``heavy`` queue.
 """
 
 from __future__ import annotations
@@ -147,7 +144,6 @@ from jobbers.models.dag import (
     DAGNode,
     DAGTaskSpec,
     DynamicFanOutCallback,
-    ErrorCallback,
     FanInCallback,
     RouterCallback,
     RouterSpec,
@@ -234,7 +230,14 @@ _NODE_RE = re.compile(r'(\w+)\[(?:"([^"]*)"|\'([^\']*)\'|([^\[\]"\']+))\](?:::[\
 # the bare form deliberately excludes braces so it can't swallow one.
 _ROUTER_NODE_RE = re.compile("(\\w+)\\{(?:\"([^\"]*)\"|\\'([^\\']*)\\'|([^{}\"\\']+))\\}(?:::[\\w]+)?")
 
-# The retired fan-out spellings, '-->>' and '--"key">>'. Neither is valid mermaid.
+# The edges Jobbers understands. Anything else that looks like an arrow is a parse error.
+_EDGE_OPS = ("-->", "==>", "--o")
+_EDGE_SPLIT_RE = re.compile(r"\s*(==>|--o|-->)(?:\|([^|]*)\|)?\s*")
+
+# Text that reads as an arrow, on a line with no recognised edge: '---', '->', '-.-', '==o', ...
+_ARROWISH_RE = re.compile(r"--|==|->|<-|-\.|~~~")
+
+# The retired fan-out spellings, which now fail as unknown arrows with a pointer to '==>'.
 _LEGACY_FANOUT_RE = re.compile(r'-->>|--"[^"]*">>')
 
 # Strip :::classname suffixes that remain after node-label removal.
@@ -275,11 +278,7 @@ _CLASS_DEFS = (
     "    classDef failed    fill:#FFB3B3,stroke:#CC0000,color:#000\n"
     "    classDef cancelled fill:#E0E0E0,stroke:#666,color:#000\n"
     "    classDef stalled   fill:#FFD580,stroke:#CC8800,color:#000\n"
-    "    classDef router    fill:#E6D7FF,stroke:#7A4FBF,color:#000\n"
-    # Its own class rather than reusing `stalled`, so the colour for a decision-node
-    # outcome can move without touching task statuses. Shape already distinguishes a
-    # degraded rhombus from a stalled rectangle, so sharing the amber is safe for now.
-    "    classDef degraded  fill:#FFD580,stroke:#CC8800,color:#000"
+    "    classDef router    fill:#E6D7FF,stroke:#7A4FBF,color:#000"
 )
 
 # How a router node is coloured, given the status of the placeholder task that shares its
@@ -289,9 +288,6 @@ _CLASS_DEFS = (
 _ROUTER_STATUS_CLASS: dict[TaskStatus, str] = {
     # A halted routing. The run is stuck and resumable.
     TaskStatus.FAILED: "failed",
-    # A placeholder only ever reaches COMPLETED by falling back to its '-.->' path --
-    # neither a success nor a failure, so neither green nor red.
-    TaskStatus.COMPLETED: "degraded",
     # Re-running after a resume.
     TaskStatus.SUBMITTED: "running",
     TaskStatus.STARTED: "running",
@@ -433,10 +429,40 @@ def _serialize_params(params: dict[str, Any]) -> str:
 # ── Mermaid lexer ──────────────────────────────────────────────────────────────
 
 
+def _reject_unknown_edges(line: str, segments: list[str], *, has_edge: bool) -> None:
+    """
+    Raise unless *line* is node ids joined only by the edges Jobbers understands.
+
+    *segments* are the line's text between recognised edges, with node definitions already
+    reduced to their ids, so each must be a bare id. A line with no recognised edge is
+    left alone unless it contains something arrow-like: mermaid statements such as
+    ``class A done`` or ``direction TB`` carry no edge.
+    """
+    if has_edge:
+        if all(re.fullmatch(r"\w+", seg.strip()) for seg in segments):
+            return
+    elif not _ARROWISH_RE.search(line):
+        return
+    hint = ""
+    if "-.->" in line:
+        hint = (
+            " There are no error edges: a failed task halts its path and the run is resumed."
+            " A task that wants a fallback catches its own error and returns a result saying so."
+        )
+    elif _LEGACY_FANOUT_RE.search(line):
+        hint = (
+            " A fan-out is written '==>' (mermaid's thick arrow), not '-->>' or '--\"key\">>'; "
+            'it always reads results["items"].'
+        )
+    raise MermaidParseError(
+        f"Unrecognised edge in {line.strip()!r}. Jobbers understands {', '.join(_EDGE_OPS)}, "
+        f"optionally with a |queue| label, between node ids.{hint}"
+    )
+
+
 def _extract_edges_from_line(
     line: str,
     success_edges: list[Edge],
-    error_edges: list[Edge],
     fanout_edges: list[FanOutEdge],
     fanin_edges: list[FanInEdge],
 ) -> None:
@@ -449,33 +475,23 @@ def _extract_edges_from_line(
     Supported operators:
 
     - ``-->``         success callback (or fan-in when dest has ≥ 2 sources)
-    - ``-.->``        error callback
     - ``==>``         dynamic fan-out (dispatcher → arm root)
     - ``--o``         fan-in boundary (arm terminal → collector)
 
-    Fan-out used to be written ``-->>``, or ``--"key">>`` to read another results key. Mermaid
-    rejects both, so a diagram using them could not be rendered. They are now a parse
-    error naming the replacement, rather than lexing as a ``-->`` with a stray ``>``.
+    Any other arrow is a parse error (``_reject_unknown_edges``), so a typo can't drop an
+    edge and turn its ends into separate roots.
     """
-    if _LEGACY_FANOUT_RE.search(line):
-        raise MermaidParseError(
-            f"Fan-out edges are written '==>' (mermaid's thick arrow), not '-->>' or "
-            f'\'--"key">>\': {line.strip()!r}. A fan-out always reads results["items"].'
-        )
     # An arrow may carry a mermaid pipe label, ``A -->|heavy| B``: the queue its target
     # runs on. It is the only edge-label form.
-    tokens = re.split(r"\s*(==>|--o|-\.->|-->)(?:\|([^|]*)\|)?\s*", line)
+    tokens = _EDGE_SPLIT_RE.split(line)
     # re.split with two groups produces: [pre, op, label, post, op, label, post, ...] --
     # stride 3; label is None when the arrow has none.
+    _reject_unknown_edges(line, tokens[0::3], has_edge=len(tokens) > 1)
     i = 1
     while i < len(tokens) - 1:
         op, label = tokens[i], tokens[i + 1]
-        src_m = re.search(r"\b(\w+)\s*$", tokens[i - 1])
-        dst_m = re.match(r"\s*(\w+)", tokens[i + 2])
+        src, dst = tokens[i - 1].strip(), tokens[i + 2].strip()
         i += 3
-        if not src_m or not dst_m:
-            continue
-        src, dst = src_m.group(1), dst_m.group(1)
         queue = None
         if label is not None:
             queue = label.strip()
@@ -486,8 +502,6 @@ def _extract_edges_from_line(
                 )
         if op == "-->":
             success_edges.append(Edge(src, dst, queue))
-        elif op == "-.->":
-            error_edges.append(Edge(src, dst, queue))
         elif op == "==>":
             fanout_edges.append(FanOutEdge(src, dst, queue))
         elif op == "--o":
@@ -500,7 +514,6 @@ class LexedDiagram(NamedTuple):
     node_labels: dict[str, str]  # task node id → raw label
     router_labels: dict[str, str]  # router node id → raw label
     success_edges: list[Edge]  # -->
-    error_edges: list[Edge]  # -.->
     fanout_edges: list[FanOutEdge]  # ==>
     fanin_edges: list[FanInEdge]  # --o
     start_ids: set[str]  # start markers, S((start))
@@ -517,7 +530,6 @@ def _lex_mermaid(text: str) -> LexedDiagram:
     node_labels: dict[str, str] = {}
     router_labels: dict[str, str] = {}
     success_edges: list[Edge] = []
-    error_edges: list[Edge] = []
     fanout_edges: list[FanOutEdge] = []
     fanin_edges: list[FanInEdge] = []
     start_ids: set[str] = set()
@@ -541,11 +553,9 @@ def _lex_mermaid(text: str) -> LexedDiagram:
         # Strip router definitions and class suffixes, then extract edges.
         cleaned = _ROUTER_NODE_RE.sub(lambda m: m.group(1), cleaned)
         cleaned = _CLASS_SUFFIX_RE.sub("", cleaned)
-        _extract_edges_from_line(cleaned, success_edges, error_edges, fanout_edges, fanin_edges)
+        _extract_edges_from_line(cleaned, success_edges, fanout_edges, fanin_edges)
 
-    return LexedDiagram(
-        node_labels, router_labels, success_edges, error_edges, fanout_edges, fanin_edges, start_ids
-    )
+    return LexedDiagram(node_labels, router_labels, success_edges, fanout_edges, fanin_edges, start_ids)
 
 
 def _take_start_edges(lexed: LexedDiagram) -> dict[str, str]:
@@ -560,11 +570,11 @@ def _take_start_edges(lexed: LexedDiagram) -> dict[str, str]:
     if not lexed.start_ids:
         return {}
     starts = lexed.start_ids
-    for kind, edges in (("-.->", lexed.error_edges), ("==>", lexed.fanout_edges), ("--o", lexed.fanin_edges)):
-        for e in edges:
-            if e.src in starts or e.dst in starts:
+    for kind, edges in (("==>", lexed.fanout_edges), ("--o", lexed.fanin_edges)):
+        for marked in edges:
+            if marked.src in starts or marked.dst in starts:
                 raise MermaidParseError(
-                    f"Start marker '{e.src if e.src in starts else e.dst}' is on a '{kind}' edge. "
+                    f"Start marker '{marked.src if marked.src in starts else marked.dst}' is on a '{kind}' edge. "
                     "A start marker only labels roots: 'S((start)) -->|queue| A'."
                 )
     root_queues: dict[str, str] = {}
@@ -592,7 +602,6 @@ def _take_start_edges(lexed: LexedDiagram) -> dict[str, str]:
     lexed.success_edges[:] = kept
     every_edge: list[Edge | FanOutEdge | FanInEdge] = [
         *lexed.success_edges,
-        *lexed.error_edges,
         *lexed.fanout_edges,
         *lexed.fanin_edges,
     ]
@@ -619,7 +628,6 @@ def _resolve_queues(
     labelled: dict[str, dict[str, str]] = {}  # dst -> queue -> one edge naming it
     for arrow, edges in (
         ("-->", lexed.success_edges),
-        ("-.->", lexed.error_edges),
         ("==>", lexed.fanout_edges),
         ("--o", lexed.fanin_edges),
     ):
@@ -650,14 +658,13 @@ def _resolve_queues(
 def _validate_router_edges(
     router_ids: set[str],
     success_edges: list[Edge],
-    error_edges: list[Edge],
     fanout_edges: list[FanOutEdge],
     fanin_edges: list[FanInEdge],
 ) -> None:
     """
     Reject edge shapes a router node cannot take part in.
 
-    A router is not a task: it cannot be an error target, a fan-out arm terminal,
+    A router is not a task: it cannot be a fan-out arm terminal,
     a dispatcher, or another router's candidate. It also cannot be a DAG root --
     something has to produce the results it routes on -- and it takes exactly one
     incoming edge, which is what fixes whether it routes in simple or per-item mode.
@@ -669,11 +676,6 @@ def _validate_router_edges(
     if not router_ids:
         return
 
-    for edge in error_edges:
-        if edge.dst in router_ids:
-            raise MermaidParseError(
-                f"Error edge '-.->' points at router '{edge.dst}'. Error callbacks must target a task node."
-            )
     for fo in fanout_edges:
         if fo.src in router_ids:
             raise MermaidParseError(
@@ -694,7 +696,6 @@ def _validate_router_edges(
     # regardless of kind.
     all_edges: list[tuple[str, str, str]] = (
         [(e.src, e.dst, "-->") for e in success_edges]
-        + [(e.src, e.dst, "-.->") for e in error_edges]
         + [(fo.src, fo.dst, "==>") for fo in fanout_edges]
         + [(fi.src, fi.dst, "--o") for fi in fanin_edges]
     )
@@ -727,36 +728,6 @@ def _validate_router_edges(
                 "exactly one is allowed. A router routes one task's results -- give each "
                 "parent its own router node."
             )
-        # A degraded path is only meaningful for a router that decides once. A per-item
-        # router ('==>') decides per item and the fan-out is all-or-nothing: the first
-        # item it cannot route abandons the whole fan-out for a placeholder, so there is
-        # no coherent per-item degraded node -- it would have to run for some arms and
-        # not others, with no collector sized for the mix. Rejected rather than silently
-        # ignored, which is what folding it into the dispatcher's error edge amounted to.
-        incoming_arrow = next(arrow for src, dst, arrow in all_edges if dst == rid)
-        if incoming_arrow == "==>" and rid in {e.src for e in error_edges}:
-            raise MermaidParseError(
-                f"Per-item router '{rid}' has a '-.->' degraded edge. A '==>' fan-out is "
-                "all-or-nothing: a routing failure abandons the whole fan-out. Put the "
-                "'-.->' on the dispatcher instead to handle the dispatcher's own failure."
-            )
-        # A degraded node is owned by its router the same way a candidate is: its ULID is
-        # pre-assigned and it is submitted only when that router falls back. A second
-        # router (or any task) pointing at it would submit the same id again, and making
-        # that safe would need an implicit fan-in nobody declared. Two routers that both
-        # want a fallback get one degraded node each.
-        for did in sorted(e.dst for e in error_edges if e.src == rid):
-            others = sorted(
-                f"'{src}' ({arrow})"
-                for src, dst, arrow in all_edges
-                if dst == did and not (src == rid and arrow == "-.->")
-            )
-            if others:
-                raise MermaidParseError(
-                    f"Degraded node '{did}' of router '{rid}' also has incoming edge(s) from "
-                    f"{', '.join(others)}. A degraded node is submitted only when its router "
-                    "falls back; give each router its own degraded node."
-                )
         # Likewise a candidate is submitted only by its router, under an id the router
         # pre-assigns. Any other path into it would submit that same id a second time.
         for cid in candidates:
@@ -836,15 +807,14 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
 
     :param text: Raw mermaid ``flowchart TD`` text.
     :returns: Root ``DAGNode`` instances — nodes with no incoming ``-->`` edges.
-    :raises MermaidParseError: If the text contains invalid node labels, multiple
-        error callbacks on the same source, or no reachable root nodes.
+    :raises MermaidParseError: If the text contains invalid node labels, an edge it does
+        not understand, or no reachable root nodes.
     """
     lexed = _lex_mermaid(text)
     root_queues = _take_start_edges(lexed)
     node_labels = lexed.node_labels
     router_labels = lexed.router_labels
     success_edges = lexed.success_edges
-    error_edges = lexed.error_edges
     fanout_edges = lexed.fanout_edges
     fanin_edges = lexed.fanin_edges
 
@@ -853,7 +823,7 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
         raise MermaidParseError("No nodes found in the mermaid text.")
 
     router_ids = set(router_labels)
-    _validate_router_edges(router_ids, success_edges, error_edges, fanout_edges, fanin_edges)
+    _validate_router_edges(router_ids, success_edges, fanout_edges, fanin_edges)
 
     # Validate fanout/fanin pairings up-front.
     # Each dispatcher may have at most one ==> edge; each --o target identifies one collector.
@@ -889,7 +859,6 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
             all_ids[nid] = None
     for edge in (
         list(success_edges)
-        + list(error_edges)
         + [Edge(fo.src, fo.dst) for fo in fanout_edges]
         + [Edge(fi.src, fi.dst) for fi in fanin_edges]
     ):
@@ -923,18 +892,8 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
 
     queues = _resolve_queues(lexed, parsed, root_queues)
 
-    # TODO: validate queue names against the database.
-    # Every queue this DAG references is known at this point; collect them with a set
-    # comprehension and resolve in a single query rather than per-node:
-    #
-    #   known = set(queues.values())
-    #   unknown = known - await state_manager.get_known_queues(known)
-    #   if unknown:
-    #       raise MermaidParseError(f"Unknown queues: {', '.join(sorted(unknown))}")
-    #
-    # parse_mermaid_dag is synchronous and holds no StateManager, so this belongs in
-    # StateManager.submit_dag instead -- which also covers programmatic callers and
-    # POST /cron-dags, both of which bypass the route handler.
+    # Whether these queues exist is checked by StateManager.check_dag_queues at submit:
+    # this function is synchronous and holds no StateManager.
 
     # Build DAGNode objects with pre-assigned ULIDs.
     dag_nodes: dict[str, DAGNode] = {
@@ -951,15 +910,6 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
             router_candidates[edge.src].append(edge.dst)
     for rid, cand_ids in router_candidates.items():
         _check_candidate_uniqueness(rid, [dag_nodes[c] for c in cand_ids])
-
-    # Build error-callback map: source → error target (at most one per source).
-    error_map: dict[str, str] = {}
-    for edge in error_edges:
-        if edge.src in error_map and error_map[edge.src] != edge.dst:
-            raise MermaidParseError(
-                f"Node '{edge.src}' has multiple '-.->'' error edges; at most one is allowed."
-            )
-        error_map[edge.src] = edge.dst
 
     # Each router's parent, and each parent's routers in declaration order. A '-->' into a
     # rhombus is simple mode (a router takes exactly one incoming edge, see
@@ -983,7 +933,7 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
     # cross its boundary are checked against scopes below rather than shape by shape.
     #
     # An arm is found by walking from its entry -- the '==>' target, or a per-item
-    # router's candidates -- through '-->' and '-.->' edges. A nested dispatcher inside
+    # router's candidates -- through '-->' edges. A nested dispatcher inside
     # the arm is one compound node: its own arm is a separate (inner) scope, and the walk
     # resumes at its collector, which belongs to this arm. '--o' edges are the exits.
     arms: dict[str, _Arm] = {}
@@ -1009,17 +959,13 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
                 if nid in members:
                     continue
                 members[nid] = None
-                if nid in error_map:
-                    frontier.append(error_map[nid])
                 frontier.extend(chain_successors[nid])
-                # A router inside the arm is part of the arm: its candidates (and its
-                # degraded node) run in the same arm instance. At runtime the chosen
+                # A router inside the arm is part of the arm: its candidates run in the
+                # same arm instance. At runtime the chosen
                 # candidate is registered in the instance's scope before the router's
                 # parent closes, so the collector waits for the routed branch too.
                 for rid in router_children.get(nid, []):
                     frontier.extend(router_candidates[rid])
-                    if rid in error_map:
-                        frontier.append(error_map[rid])
                 # A nested fan-out is one compound step of this arm: its own arm is a
                 # separate scope, and its collector belongs to this one, so the walk
                 # resumes there. Its collector is pending in this arm's instance until it
@@ -1067,14 +1013,13 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
     # The only ways into an arm are its '==>' and out of it its '--o'. Any other edge
     # across the boundary has no meaning -- an arm is cloned per item, so an edge between
     # it and a node outside would join one node to N copies -- and was silently dropped.
-    for src, dst, arrow in [(e.src, e.dst, "-->") for e in success_edges] + [
-        (e.src, e.dst, "-.->") for e in error_edges
-    ]:
+    for e in success_edges:
+        src, dst = e.src, e.dst
         if src in router_ids or dst in router_ids:
             continue
         if scope.get(src) != scope.get(dst):
             raise MermaidParseError(
-                f"Edge '{src} {arrow} {dst}' crosses a fan-out arm boundary ('{src}' is in "
+                f"Edge '{src} --> {dst}' crosses a fan-out arm boundary ('{src}' is in "
                 f"{_where(src)}, '{dst}' in {_where(dst)}). An arm is entered only by "
                 "'==>' and left only by '--o'."
             )
@@ -1085,18 +1030,10 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
             )
 
     # ── Fan-in classification ─────────────────────────────────────────────────
-    # Tag every node on a *conditional* path -- one that runs only in some outcomes -- with
-    # the (decision, branch) it belongs to:
-    #
-    # - a router's candidate: (router, candidate). Two nodes tagged with different
-    #   candidates of the same router are mutually exclusive -- only one of them ever runs
-    #   -- which is what lets converging branches skip fan-in promotion below.
-    # - an error path: (f"-.->{source}", handler). It runs only if its source fails, so a
-    #   join mixing it with anything else cannot be sized: in `A --> B; A -.-> E; E --> C;
-    #   B --> C`, C's set would wait for one of B and E forever. Before this tag existed,
-    #   the set was silently sized to the success path alone and E's close was a no-op.
-    #   A decision key per source keeps two different error paths from being mistaken for
-    #   alternatives of one decision.
+    # Tag every node on a *conditional* path -- a router branch, which runs only if its
+    # router picks it -- with the (router, candidate) it belongs to. Two nodes tagged with
+    # different candidates of the same router are mutually exclusive -- only one of them
+    # ever runs -- which is what lets converging branches skip fan-in promotion below.
     #
     # A dispatcher is followed through to its collector: the fan-out runs only if its
     # branch does.
@@ -1118,9 +1055,6 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
     for rid, cand_ids in router_candidates.items():
         for cid in cand_ids:
             _tag_branch(rid, cid)
-    for src, handler in error_map.items():
-        if src not in router_ids:  # a router's '-.->' is its degraded path, not an error path
-            _tag_branch(f"-.->{src}", handler)
 
     # Predecessors over chain edges. Every chain edge joins two nodes in one scope (checked
     # above), so this one map and one classification cover the top level and every arm.
@@ -1145,39 +1079,24 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
             other = sorted(set(srcs) - set(conditional))
             raise MermaidParseError(
                 f"Node '{dst}' mixes conditional predecessor(s) {conditional} -- on a router "
-                f"branch or an error path -- with {other or 'other conditional branches'}. A "
+                f"branch -- with {other or 'other conditional branches'}. A "
                 "fan-in set cannot be sized when its predecessors are not all guaranteed to run."
             )
         fan_in_collectors.add(dst)
 
-    # DAGNode.merge() is called once per predecessor below (to allow each predecessor
-    # its own on_error node), so it never sees the full group and can't run its own
-    # cardinality check -- validate the full group here instead (mirrors
-    # task_processor.py's _spec_to_dag_node, which has the same per-predecessor loop).
-    for dst in fan_in_collectors:
-        validate_fan_in_cardinality(tuple(dag_nodes[src] for src in predecessors[dst]), dag_nodes[dst])
-
-    # An error callback normally rides on another callback -- a chain successor, a
-    # fan-out or a router. A node with none of those (a leaf, an arm's last step, a
-    # collector with nothing after it) gets an ErrorCallback of its own instead, so its
-    # '-.->' edge is never dropped.
-    for edge in error_edges:
-        src = edge.src
-        if src in router_ids:
-            continue  # a router's degraded edge
-        if not (chain_successors[src] or src in fanout_dispatchers or src in router_children):
-            dag_nodes[src].on_error(dag_nodes[edge.dst])
-
     # ── Wiring ────────────────────────────────────────────────────────────────
     # Chain edges are live references (`.then()` / `merge()`), so their order is free.
+    # Wired per edge, in declaration order, so each node's callbacks keep the order its
+    # edges were written in; merge() then sees one predecessor at a time, so the full
+    # group's cardinality is checked here.
+    for dst in fan_in_collectors:
+        validate_fan_in_cardinality(tuple(dag_nodes[src] for src in predecessors[dst]), dag_nodes[dst])
     for src, succs in chain_successors.items():
-        error_nid = error_map.get(src)
-        on_error = dag_nodes[error_nid] if error_nid else None
         for dst in succs:
             if dst in fan_in_collectors:
-                DAGNode.merge(dag_nodes[src], into=dag_nodes[dst], on_error=on_error)
+                DAGNode.merge(dag_nodes[src], into=dag_nodes[dst])
             else:
-                dag_nodes[src].then(dag_nodes[dst], on_error=on_error)
+                dag_nodes[src].then(dag_nodes[dst])
 
     def _router_spec(rid: str) -> RouterSpec:
         """Serialise a router node and its candidate subtrees."""
@@ -1193,22 +1112,13 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
     # `to_spec()`. So they are attached bottom-up -- a node's callbacks only once
     # everything downstream of it is finished -- and a snapshot cannot miss a callback
     # attached later, whatever order the diagram declares its edges in.
-    #
-    # The two '-.->' edges in play on a router are different obligations and both are
-    # carried: the parent's own ('A -.-> E') fires when A fails permanently, in which case
-    # the routing never ran at all; the router's ('R -.-> D') fires when the routing
-    # itself fails after A completed.
     def _downstream(nid: str) -> list[str]:
         out = list(chain_successors[nid])
-        if nid in error_map:
-            out.append(error_map[nid])
         if nid in fanout_dispatchers:
             arm = arms[nid]
             out += [*arm.entries, arm.collector]
         for rid in router_children.get(nid, []):
             out += router_candidates[rid]
-            if rid in error_map:
-                out.append(error_map[rid])
         return out
 
     finished: set[str] = set()
@@ -1222,7 +1132,6 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
         finishing.add(nid)
         for child in _downstream(nid):
             _finish(child)
-        error_nid = error_map.get(nid)
         if nid in fanout_dispatchers:
             fo = fanout_dispatchers[nid]
             dag_nodes[nid].add_fanout_callback(
@@ -1230,29 +1139,21 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
                     arm_root=None if fo.dst in router_ids else dag_nodes[fo.dst].to_spec(),
                     arm_router=_router_spec(fo.dst) if fo.dst in router_ids else None,
                     collector=dag_nodes[arms[nid].collector].to_spec(),
-                    error_callback=dag_nodes[error_nid].to_spec() if error_nid else None,
                 )
             )
         for rid in router_children.get(nid, []):
-            degraded_nid = error_map.get(rid)
-            dag_nodes[nid].add_router_callback(
-                RouterCallback(
-                    router=_router_spec(rid),
-                    error_callback=dag_nodes[error_nid].to_spec() if error_nid else None,
-                    degraded_callback=dag_nodes[degraded_nid].to_spec() if degraded_nid else None,
-                )
-            )
+            dag_nodes[nid].add_router_callback(RouterCallback(router=_router_spec(rid)))
         finishing.discard(nid)
         finished.add(nid)
 
     for nid in all_ids:
         _finish(nid)
 
-    # Roots: top-level nodes with no predecessors that are not a collector, an error
-    # target, or inside a router branch -- a branch is submitted by its router at runtime,
-    # an error target by its source's failure, a collector by its fan-out.
+    # Roots: top-level nodes with no predecessors that are not a collector or inside a
+    # router branch -- a branch is submitted by its router at runtime, a collector by its
+    # fan-out.
     collector_ids = {arm.collector for arm in arms.values()}
-    excluded = collector_ids | set(error_map.values()) | set(branch_tags) | set(scope)
+    excluded = collector_ids | set(branch_tags) | set(scope)
     roots = [dag_nodes[nid] for nid in all_ids if not predecessors[nid] and nid not in excluded]
 
     if not roots:
@@ -1286,11 +1187,11 @@ def _spec_queues(spec: DAGTaskSpec, out: dict[str, str]) -> dict[str, str]:
         return out
     out[str(spec.id)] = spec.queue
     for cb in spec.dag_callbacks:
-        children: list[DAGTaskSpec | None] = [cb.error_callback]
+        children: list[DAGTaskSpec | None] = []
         if isinstance(cb, (SimpleCallback, FanInCallback)):
             children.append(cb.task)
         elif isinstance(cb, RouterCallback):
-            children += [cb.degraded_callback, *cb.router.candidates]
+            children += cb.router.candidates
         elif isinstance(cb, DynamicFanOutCallback):
             children += [cb.arm_root, cb.collector, *(cb.arm_router.candidates if cb.arm_router else [])]
         for child in children:
@@ -1310,8 +1211,7 @@ def dag_spec_to_mermaid(
     """
     Generate a mermaid ``flowchart TD`` diagram from a :class:`~jobbers.models.dag.DAGTaskSpec` tree.
 
-    This is the DAG *as submitted* (the plan): every router candidate and every error path
-    is drawn, and each fan-out's arm template is drawn once, its leaves joining the
+    This is the DAG *as submitted* (the plan): every router candidate is drawn, and each fan-out's arm template is drawn once, its leaves joining the
     collector with ``--o``. The output parses back to the same spec.
 
     A node's queue is the label on every edge into it (``src -->|heavy| dst``); a root on a
@@ -1383,35 +1283,21 @@ def dag_spec_to_mermaid(
         nested_fanouts = [cb for cb in s.dag_callbacks if isinstance(cb, DynamicFanOutCallback)]
         routers = [cb for cb in s.dag_callbacks if isinstance(cb, RouterCallback)]
 
-        # A leaf's own error handler: not a successor, so the node is still the arm's leaf.
-        for err_cb in (cb for cb in s.dag_callbacks if isinstance(cb, ErrorCallback)):
-            _add_edge(sid, str(err_cb.error_callback.id), "-.->")
-            _walk(err_cb.error_callback)
-
         if not arm_successors and not nested_fanouts and not routers:
             # Leaf: arm ends here — connect to the outer collector.
             _add_edge(sid, str(collector.id), "--o")
             return
 
-        # A router inside the arm: its candidates (and degraded node) are arm paths that
-        # end at this arm's collector, exactly like chain successors.
+        # A router inside the arm: its candidates are arm paths that end at this arm's
+        # collector, exactly like chain successors.
         for router_cb in routers:
             _emit_router(sid, router_cb.router, "-->")
-            if router_cb.error_callback is not None:
-                _add_edge(sid, str(router_cb.error_callback.id), "-.->")
-                _walk(router_cb.error_callback)
-            if router_cb.degraded_callback is not None:
-                _add_edge(str(router_cb.router.id), str(router_cb.degraded_callback.id), "-.->")
-                _walk_arm(router_cb.degraded_callback, collector)
             for candidate in router_cb.router.candidates:
                 _walk_arm(candidate, collector)
 
         for arm_cb in arm_successors:
             child_id = str(arm_cb.task.id)
             _add_edge(sid, child_id, "-->")
-            if arm_cb.error_callback is not None:
-                _add_edge(sid, str(arm_cb.error_callback.id), "-.->")
-                _walk(arm_cb.error_callback)
             _walk_arm(arm_cb.task, collector)
 
         for dag_cb in nested_fanouts:
@@ -1423,9 +1309,6 @@ def dag_spec_to_mermaid(
                 assert dag_cb.arm_root is not None  # noqa: S101 -- model validator guarantees it
                 _add_edge(sid, str(dag_cb.arm_root.id), "==>")
                 _walk_arm(dag_cb.arm_root, dag_cb.collector)
-            if dag_cb.error_callback is not None:
-                _add_edge(sid, str(dag_cb.error_callback.id), "-.->")
-                _walk(dag_cb.error_callback)
             # The inner collector continues this (outer) arm's chain rather than being
             # walked as a plain node -- see the docstring note above.
             _walk_arm(dag_cb.collector, collector)
@@ -1464,15 +1347,6 @@ def dag_spec_to_mermaid(
         for cb in s.dag_callbacks:
             if isinstance(cb, RouterCallback):
                 _emit_router(sid, cb.router, "-->")
-                # Two distinct edges: the parent's own error edge hangs off the parent,
-                # the degraded path off the rhombus. _add_edge dedupes, so a parent with
-                # several callbacks sharing one error_callback still emits one edge.
-                if cb.error_callback is not None:
-                    _add_edge(sid, str(cb.error_callback.id), "-.->")
-                    _walk(cb.error_callback)
-                if cb.degraded_callback is not None:
-                    _add_edge(str(cb.router.id), str(cb.degraded_callback.id), "-.->")
-                    _walk(cb.degraded_callback)
                 for candidate in cb.router.candidates:
                     _walk(candidate)
                 continue
@@ -1481,36 +1355,20 @@ def dag_spec_to_mermaid(
                 if cb.arm_router is not None:
                     # Per-item routing: the rhombus sits between dispatcher and arms.
                     _emit_router(sid, cb.arm_router, "==>")
-                    if cb.error_callback is not None:
-                        _add_edge(sid, str(cb.error_callback.id), "-.->")
-                        _walk(cb.error_callback)
                     for candidate in cb.arm_router.candidates:
                         _walk_arm(candidate, cb.collector)
                     _walk(cb.collector)
                     continue
                 assert cb.arm_root is not None  # noqa: S101 -- model validator guarantees it
                 _add_edge(sid, str(cb.arm_root.id), "==>")
-                if cb.error_callback is not None:
-                    _add_edge(sid, str(cb.error_callback.id), "-.->")
-                    _walk(cb.error_callback)
                 _walk_arm(cb.arm_root, cb.collector)
                 _walk(cb.collector)
-                continue
-
-            if isinstance(cb, ErrorCallback):
-                _add_edge(sid, str(cb.error_callback.id), "-.->")
-                _walk(cb.error_callback)
                 continue
 
             if not isinstance(cb, (SimpleCallback, FanInCallback)):
                 continue
             child_id = str(cb.task.id)
             _add_edge(sid, child_id, "-->")
-
-            if cb.error_callback is not None:
-                _add_edge(sid, str(cb.error_callback.id), "-.->")
-                _walk(cb.error_callback)
-
             _walk(cb.task)
 
     _walk(spec)

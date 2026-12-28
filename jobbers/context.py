@@ -16,6 +16,8 @@ async def my_task(**kwargs):
     task = get_current_task()
     upstream = await task.parent_results()
     task.heartbeat()
+    if task.is_final_attempt():
+        ...  # a failure now would not be retried
 ```
 """
 

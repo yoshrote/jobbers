@@ -80,17 +80,15 @@ flowchart TD
     C["process_chunk_b"]
     D["merge_results"]
     E["notify_slack(channel=ops)"]
-    err["notify_failure(channel=alerts)"]
 
     A --> B
     A --> C
     B --> D
     C --> D
     D --> E
-    A -.-> err
 ```
 
-`-->` is a success callback. `-.->` is an error callback — it fires if the source task fails permanently. Fan-in is inferred automatically: when two or more edges point at the same node, that node becomes a collector that waits for all predecessors.
+`-->` is a success callback. A task that fails permanently halts the run, which stays resumable once the cause is fixed. Fan-in is inferred automatically: when two or more edges point at the same node, that node becomes a collector that waits for all predecessors.
 
 Diagrams are submitted via the REST API:
 

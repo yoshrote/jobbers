@@ -17,7 +17,6 @@ import pytest
 from ulid import ULID
 
 from jobbers.adapters.redis import RedisTaskState
-from jobbers.constants import DAG_RUN_TRACKING_VERSION
 from jobbers.models.dag import DAGRunPagination, DagRunStatus, FanoutInit, FanoutInstance, ScopeCloseResult
 from jobbers.models.task import PaginationOrder, Task, TaskPagination
 from jobbers.models.task_config import DeadLetterPolicy
@@ -1911,78 +1910,6 @@ async def test_queue_defaults_when_never_set(task_adapter):
 
 
 @pytest.mark.asyncio
-async def test_record_dag_run_task_terminal_degraded_yields_degraded(task_adapter):
-    """A degraded outcome surfaces as its own status, not partial_failure."""
-    state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
-
-    await state.record_dag_run_task_terminal(ULID1, "completed")
-    await state.record_dag_run_task_terminal(ULID1, "degraded")
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.DEGRADED
-
-
-@pytest.mark.asyncio
-async def test_a_real_failure_outranks_degraded(task_adapter):
-    """Precedence is failed > degraded: a run that lost a task is not merely degraded."""
-    state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
-
-    await state.record_dag_run_task_terminal(ULID1, "degraded")
-    await state.record_dag_run_task_terminal(ULID1, "completed")
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.PARTIAL_FAILURE
-
-
-@pytest.mark.asyncio
-async def test_mark_dag_run_complete_does_not_clobber_degraded(task_adapter):
-    """
-    The run finishing must not overwrite degraded with complete.
-
-    This is the one failure mode that only shows up on a run's *last* close, which is
-    exactly when the signal matters most.
-    """
-    state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
-
-    await state.record_dag_run_task_terminal(ULID1, "degraded")
-    await state.record_dag_run_task_terminal(ULID1, "completed")
-    await state.mark_dag_run_complete(ULID1)
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.DEGRADED
-
-
-@pytest.mark.asyncio
-async def test_resume_reconcile_keeps_degraded(task_adapter):
-    """Resuming a stuck task does not un-take a fallback that already happened."""
-    state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
-
-    await state.record_dag_run_task_terminal(ULID1, "degraded")
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.reconcile_dag_run_task_retry(ULID1, count=1)
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.DEGRADED
-
-
-@pytest.mark.asyncio
 async def test_register_dag_run_task_adds_a_never_submitted_task_to_the_run(task_adapter):
     """
     A task created directly in a terminal status joins the run through save + register.
@@ -2379,19 +2306,15 @@ async def test_a_nested_fanouts_collector_holds_the_enclosing_scope_open(task_ad
 
 
 @pytest.mark.asyncio
-async def test_reopening_a_retried_task_drops_the_terminals_its_failure_fired(task_adapter):
-    """X failed, E handled it and ended the arm; resuming X removes E from the terminals."""
+async def test_reopening_a_task_clears_its_registrant_mark(task_adapter):
+    """A mark left by a failed attempt is cleared, so the retried task can end the arm itself."""
     state, _ = task_adapter
     run, fanout, scope = ULID(), ULID(), ULID()
     await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
-    # ULID1 = X (stuck, stays pending); ULID2 = E, fired by X.
-    await state.register_scope_tasks(run, scope, [ULID2], registrant=None, fired_by=ULID1)
-    await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2)
-    assert await state.get_fanout_terminals(run, fanout) == [ULID2]
+    # ULID1 = X (stuck, stays pending), marked as a registrant by its failed attempt.
+    await state.register_scope_tasks(run, scope, [], registrant=ULID1)
 
     await state.reopen_scope_task(run, scope, ULID1)
-    assert await state.get_fanout_terminals(run, fanout) == []
-    # X then succeeds and ends the arm itself.
     closed = await state.close_scope_task(run, scope, ULID1, terminal_id=ULID1)
     assert closed.completed_fanout == fanout
     assert await state.get_fanout_terminals(run, fanout) == [ULID1]
@@ -2399,15 +2322,14 @@ async def test_reopening_a_retried_task_drops_the_terminals_its_failure_fired(ta
 
 @pytest.mark.asyncio
 async def test_a_closed_task_registered_again_is_pending_again(task_adapter):
-    """An error handler re-fired by a second failure of its source."""
+    """Registering a task that already closed counts it pending again."""
     state, _ = task_adapter
     run, fanout, scope = ULID(), ULID(), ULID()
     await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
-    await state.register_scope_tasks(run, scope, [ULID2], registrant=None, fired_by=ULID1)
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=None)
     await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2)
-    await state.reopen_scope_task(run, scope, ULID1)
 
-    await state.register_scope_tasks(run, scope, [ULID2], registrant=None, fired_by=ULID1)
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=None)
     assert await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2) == ScopeCloseResult(remaining=1)
 
 
@@ -2433,31 +2355,6 @@ async def test_resubmitting_a_closed_task_makes_it_pending_in_its_run_again(task
     state.stage_submit_task(pipe, task)
     await pipe.execute()
     assert await state.close_dag_run_task(ULID1, ULID2) == 0
-
-
-# ── DAG run tracking version ──────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["submit_task", "stage_submit_task"])
-async def test_a_new_run_records_the_current_tracking_version(task_adapter, path):
-    """Every way a run gets created writes the version it is tracked under."""
-    state, submit = task_adapter
-    task = make_task(ULID2, submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    if path == "submit_task":
-        await submit.submit_task(task)
-    else:
-        pipe = state.pipeline(transaction=True)
-        state.stage_submit_task(pipe, task)
-        await pipe.execute()
-    assert await state.get_dag_run_tracking_version(ULID1) == DAG_RUN_TRACKING_VERSION
-
-
-@pytest.mark.asyncio
-async def test_an_unregistered_run_has_no_tracking_version(task_adapter):
-    state, _ = task_adapter
-    assert await state.get_dag_run_tracking_version(ULID()) is None
 
 
 @pytest.mark.asyncio

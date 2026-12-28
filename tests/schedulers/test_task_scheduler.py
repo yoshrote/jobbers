@@ -524,3 +524,33 @@ async def test_get_run_at_returns_none_after_removal(scheduler):
 async def test_recover_orphans_no_error_when_empty(scheduler):
     """recover_orphans completes without error when there are no scheduled tasks."""
     await scheduler.recover_orphans(PAST)
+
+
+# ── scheduled_queues ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_scheduled_queues_lists_every_queue_holding_a_scheduled_task(scheduler, dummy_task_adapter):
+    """Configured or not: it does not go through get_all_queues, so a deleted queue's work shows."""
+    assert await scheduler.scheduled_queues() == set()
+    for task_id, queue in (
+        ("01JQC31AJP7TSA9X8AEP64XG08", "default"),
+        ("01JQC31AJP7TSA9X8AEP64XG09", "default"),
+        ("01JQC31AJP7TSA9X8AEP64XG0A", "never_configured"),
+    ):
+        task = make_task(task_id, queue=queue)
+        await dummy_task_adapter.save_task(task)
+        await schedule(scheduler, task, FUTURE)
+
+    assert await scheduler.scheduled_queues() == {"default", "never_configured"}
+
+
+@pytest.mark.asyncio
+async def test_scheduled_queues_drops_a_queue_once_its_last_task_is_removed(scheduler, dummy_task_adapter):
+    task = make_task(queue="default")
+    await dummy_task_adapter.save_task(task)
+    await schedule(scheduler, task, FUTURE)
+
+    await scheduler.remove(task.id, task.queue)
+
+    assert await scheduler.scheduled_queues() == set()

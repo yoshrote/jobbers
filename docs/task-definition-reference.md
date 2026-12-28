@@ -159,6 +159,8 @@ A tuple of exception types that are considered retriable. When the task function
 
 `TimeoutError` (raised when `timeout` fires) is handled separately before the `expected_exceptions` check, but it also takes the retry path — you do not need to include it here.
 
+Inside the function, `get_current_task().is_final_attempt()` is true when a failure of this attempt would not be retried (`retry_attempt` has reached `max_retries`, or there is no config). A task that handles its own failure re-raises until then and returns an outcome on the last attempt; see [Handling failures](task-design-guide.md#handling-failures).
+
 ```python
 import httpx
 from jobbers.registry import register_task
@@ -177,7 +179,7 @@ async def call_external_api(url: str, **kwargs) -> dict:
         return response.json()  # stored as task.results
 ```
 
-Only exceptions listed here (or a `TimeoutError` from `timeout`) count against `max_retries`. Programming errors — `AttributeError`, `KeyError`, unhandled `ValueError`, etc. — immediately set the task to `FAILED` so bugs surface immediately rather than burning through retries.
+Only exceptions listed here (or a `TimeoutError` from `timeout`) count against `max_retries`. Programming errors — `AttributeError`, `KeyError`, unhandled `ValueError`, etc. — immediately set the task to `FAILED` so bugs surface immediately rather than burning through retries. That includes failures before the function body runs: a `FromParent` shape error, a missing argument, a dependency that raises during setup, or a `TypeError` from the call itself. Each fails the task the same way (`FAILED`, DLQ per `dead_letter_policy`, a DAG run held and resumable).
 
 ---
 
@@ -439,7 +441,7 @@ async def combine(**kwargs) -> dict:
 
 ### Singular mode is a DAG-shape contract, not a data one
 
-`FromParent(key)` (`many=False`) checks the task's parent *count* before ever looking at the data: whenever the task has any parents at all, it requires exactly one, unconditionally. Wiring a singular `FromParent` param to a task that receives more than one parent (a fan-in collector) always raises `ValueError` at execution time, regardless of what the parents' results actually contain — and `DAGNode.merge()` raises `FanInCardinalityError` even earlier, at graph-construction time, if it detects this (see [dag-composition.md](dag-composition.md)). This means a given `FromParent`-annotated parameter's shape never depends on runtime data — it's either always a scalar (singular) or always a list (`many=True`), never one or the other depending on which DAG wired it in.
+`FromParent(key)` (`many=False`) checks the task's parent *count* before ever looking at the data: whenever the task has any parents at all, it requires exactly one, unconditionally. Wiring a singular `FromParent` param to a task that receives more than one parent (a fan-in collector) always fails the task with a `ValueError` at execution time, regardless of what the parents' results actually contain — and `DAGNode.merge()` raises `FanInCardinalityError` even earlier, at graph-construction time, if it detects this (see [dag-composition.md](dag-composition.md)). This means a given `FromParent`-annotated parameter's shape never depends on runtime data — it's either always a scalar (singular) or always a list (`many=True`), never one or the other depending on which DAG wired it in.
 
 ### Root nodes are exempt — and that's what makes `FromParent` overridable
 
@@ -469,7 +471,7 @@ Calling a registered task function directly — in a test, or from a script, via
 
 ### Manual access
 
-For anything `FromParent` can't express — needing a producer's task ID rather than just its results, or deciding at runtime which keys to read — call `await task.parent_results()` directly; see [dag-composition.md](dag-composition.md#fetching-parent-results-manually). For an `on_error` callback that needs to know *why* its predecessor failed, use `await task.parent_errors()` instead — `parent_results()` returns `{}` for a permanently-failed parent (its function raised before returning anything); `parent_errors()` returns that parent's `errors` list.
+For anything `FromParent` can't express — needing a producer's task ID rather than just its results, or deciding at runtime which keys to read — call `await task.parent_results()` directly; see [dag-composition.md](dag-composition.md#fetching-parent-results-manually). `await task.parent_errors()` returns each parent's `errors` list: a parent is always `COMPLETED` by the time its child runs, so these are the errors of its earlier, retried attempts — a debugging aid.
 
 ---
 

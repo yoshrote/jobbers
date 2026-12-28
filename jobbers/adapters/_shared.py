@@ -44,7 +44,7 @@ from jobbers.models.dag import ScopeCloseResult, dag_run_in_progress
 from jobbers.models.task_status import TaskStatus
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 
     from redis.asyncio.client import Pipeline, Redis
 
@@ -107,9 +107,7 @@ class SharedTaskAdapterMixin(ABC):
     DAG_RUN_SCOPE_META = "dag-run:{dag_run_id}:scope-meta".format
     # Set "{scope}|{task}": tasks that registered a successor in their scope (not terminals).
     DAG_RUN_SCOPE_MARKED = "dag-run:{dag_run_id}:scope-marked".format
-    # Hash "{scope}|{task}" -> failed task id: which failure fired an error callback.
-    DAG_RUN_SCOPE_FIRED_BY = "dag-run:{dag_run_id}:scope-fired-by".format
-    # Set "{fanout}|{item_index:010d}|{task}|{fired_by or -}": recorded terminals. The
+    # Set "{fanout}|{item_index:010d}|{task}": recorded terminals. The
     # member encoding sorts lexicographically into item order, then id order (ULID strings
     # sort by mint order), which is the collector's parent order.
     DAG_RUN_SCOPE_TERMINALS = "dag-run:{dag_run_id}:scope-terminals".format
@@ -142,19 +140,16 @@ class SharedTaskAdapterMixin(ABC):
         return {1, remaining}
     """
 
-    # Register tasks pending in one scope. KEYS: pending, count, marked, fired-by.
-    # ARGV: scope, registrant ('' for none), fired_by ('' for none), task ids...
+    # Register tasks pending in one scope. KEYS: pending, count, marked.
+    # ARGV: scope, registrant ('' for none), task ids...
     # SADD's 0/1 is what keeps the count right: a task already pending is not counted
-    # twice, and one that closed and is registered again (a re-fired error handler) is.
+    # twice, and one that closed and is registered again is.
     _REGISTER_SCOPE_TASKS_SCRIPT = """
         local scope = ARGV[1]
-        for i = 4, #ARGV do
+        for i = 3, #ARGV do
             local member = scope .. '|' .. ARGV[i]
             if redis.call('SADD', KEYS[1], member) == 1 then
                 redis.call('HINCRBY', KEYS[2], scope, 1)
-            end
-            if ARGV[3] ~= '' then
-                redis.call('HSET', KEYS[4], member, ARGV[3])
             end
         end
         if ARGV[2] ~= '' then
@@ -163,7 +158,7 @@ class SharedTaskAdapterMixin(ABC):
         return 1
     """
 
-    # Close one task in its scope and cascade. KEYS: pending, count, meta, marked, fired-by,
+    # Close one task in its scope and cascade. KEYS: pending, count, meta, marked,
     # terminals, fanouts. ARGV: scope, task, terminal id ('' = never a terminal).
     # Returns -1 (not pending), the scope's remaining count (> 0), 0 (scope closed, its
     # fan-out still has open instances), or the fan-out id as a string when this close
@@ -176,41 +171,18 @@ class SharedTaskAdapterMixin(ABC):
         end
         local meta = redis.call('HGET', KEYS[3], scope)
         local registrant = redis.call('SREM', KEYS[4], member)
-        local fired_by = redis.call('HGET', KEYS[5], member)
         if registrant == 0 and ARGV[3] ~= '' and meta then
-            redis.call('SADD', KEYS[6], meta .. '|' .. ARGV[3] .. '|' .. (fired_by or '-'))
+            redis.call('SADD', KEYS[5], meta .. '|' .. ARGV[3])
         end
         local left = redis.call('HINCRBY', KEYS[2], scope, -1)
         if left > 0 or not meta then
             return left
         end
         local fanout = string.match(meta, '^([^|]+)|')
-        if redis.call('HINCRBY', KEYS[7], fanout, -1) > 0 then
+        if redis.call('HINCRBY', KEYS[6], fanout, -1) > 0 then
             return 0
         end
         return fanout
-    """
-
-    # Prepare a stuck task for a resume. KEYS: meta, marked, terminals. ARGV: scope, task.
-    # Drops terminals recorded for error handlers this task's failure fired, and any
-    # registrant mark from the failed attempt.
-    _REOPEN_SCOPE_TASK_SCRIPT = """
-        local scope = ARGV[1]
-        redis.call('SREM', KEYS[2], scope .. '|' .. ARGV[2])
-        local meta = redis.call('HGET', KEYS[1], scope)
-        if not meta then
-            return 0
-        end
-        local prefix = meta .. '|'
-        local suffix = '|' .. ARGV[2]
-        local dropped = 0
-        for _, m in ipairs(redis.call('SMEMBERS', KEYS[3])) do
-            if string.sub(m, 1, #prefix) == prefix and string.sub(m, -#suffix) == suffix then
-                redis.call('SREM', KEYS[3], m)
-                dropped = dropped + 1
-            end
-        end
-        return dropped
     """
 
     def __init__(self, data_store: Redis) -> None:
@@ -219,7 +191,6 @@ class SharedTaskAdapterMixin(ABC):
         self._fan_in_hash_script = self.data_store.register_script(self._FAN_IN_HASH_SCRIPT)
         self._register_scope_tasks_script = self.data_store.register_script(self._REGISTER_SCOPE_TASKS_SCRIPT)
         self._close_scope_task_script = self.data_store.register_script(self._CLOSE_SCOPE_TASK_SCRIPT)
-        self._reopen_scope_task_script = self.data_store.register_script(self._REOPEN_SCOPE_TASK_SCRIPT)
 
     @property
     def backend_key(self) -> str:
@@ -808,7 +779,6 @@ class SharedTaskAdapterMixin(ABC):
             self.DAG_RUN_SCOPE_COUNT(dag_run_id=dag_run_id),
             self.DAG_RUN_SCOPE_META(dag_run_id=dag_run_id),
             self.DAG_RUN_SCOPE_MARKED(dag_run_id=dag_run_id),
-            self.DAG_RUN_SCOPE_FIRED_BY(dag_run_id=dag_run_id),
             self.DAG_RUN_SCOPE_TERMINALS(dag_run_id=dag_run_id),
             self.DAG_RUN_FANOUTS(dag_run_id=dag_run_id),
         ]
@@ -818,7 +788,6 @@ class SharedTaskAdapterMixin(ABC):
             self.DAG_RUN_SCOPE_PENDING(dag_run_id=dag_run_id),
             self.DAG_RUN_SCOPE_COUNT(dag_run_id=dag_run_id),
             self.DAG_RUN_SCOPE_MARKED(dag_run_id=dag_run_id),
-            self.DAG_RUN_SCOPE_FIRED_BY(dag_run_id=dag_run_id),
         ]
 
     async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None) -> None:
@@ -842,13 +811,13 @@ class SharedTaskAdapterMixin(ABC):
         for inst in fanout.instances:
             await self._register_scope_tasks_script(
                 keys=self._register_keys(dag_run_id),
-                args=[str(inst.scope_id), "", "", str(inst.root_task_id)],
+                args=[str(inst.scope_id), "", str(inst.root_task_id)],
                 client=p,
             )
         if fanout.parent_scope_id is not None:
             await self._register_scope_tasks_script(
                 keys=self._register_keys(dag_run_id),
-                args=[str(fanout.parent_scope_id), str(fanout.registrant), "", fanout_id],
+                args=[str(fanout.parent_scope_id), str(fanout.registrant), fanout_id],
                 client=p,
             )
         # Extend-only, as for fan-in: a later fan-out's shorter ttl cannot cut short an earlier one's.
@@ -861,7 +830,6 @@ class SharedTaskAdapterMixin(ABC):
         task_ids: list[ULID],
         *,
         registrant: ULID | None,
-        fired_by: ULID | None = None,
     ) -> None:
         """Mark *task_ids* pending in *scope_id* before they are submitted (see TaskStateProtocol)."""
         if not task_ids and registrant is None:
@@ -871,7 +839,6 @@ class SharedTaskAdapterMixin(ABC):
             args=[
                 str(scope_id),
                 str(registrant) if registrant is not None else "",
-                str(fired_by) if fired_by is not None else "",
                 *(str(t) for t in task_ids),
             ],
         )
@@ -886,7 +853,6 @@ class SharedTaskAdapterMixin(ABC):
                 self.DAG_RUN_SCOPE_COUNT(dag_run_id=dag_run_id),
                 self.DAG_RUN_SCOPE_META(dag_run_id=dag_run_id),
                 self.DAG_RUN_SCOPE_MARKED(dag_run_id=dag_run_id),
-                self.DAG_RUN_SCOPE_FIRED_BY(dag_run_id=dag_run_id),
                 self.DAG_RUN_SCOPE_TERMINALS(dag_run_id=dag_run_id),
                 self.DAG_RUN_FANOUTS(dag_run_id=dag_run_id),
             ],
@@ -916,15 +882,8 @@ class SharedTaskAdapterMixin(ABC):
         return ULID.from_str(fanout), int(count) if count is not None else 0
 
     async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
-        """Drop the stuck task's error-handler terminals and registrant mark ahead of a resume."""
-        await self._reopen_scope_task_script(
-            keys=[
-                self.DAG_RUN_SCOPE_META(dag_run_id=dag_run_id),
-                self.DAG_RUN_SCOPE_MARKED(dag_run_id=dag_run_id),
-                self.DAG_RUN_SCOPE_TERMINALS(dag_run_id=dag_run_id),
-            ],
-            args=[str(scope_id), str(task_id)],
-        )
+        """Clear the stuck task's registrant mark ahead of a resume (see TaskStateProtocol)."""
+        await self.data_store.srem(self.DAG_RUN_SCOPE_MARKED(dag_run_id=dag_run_id), f"{scope_id}|{task_id}")
 
     async def register_dag_run_task(self, dag_run_id: ULID, task_id: ULID, *, closed: bool) -> None:
         """Add task_id straight to the run's pending or closed set (see TaskStateProtocol)."""
@@ -1114,16 +1073,16 @@ class _SharedRedisTaskSubmitBase:
             pipe.zremrangebyscore(self.QUEUE_RATE_LIMITER(queue=queue), min=0, max=earliest_time.timestamp())
         await pipe.execute()
 
-    async def get_next_task(self, queues: set[str], pop_timeout: int = 0) -> Task | None:
+    async def get_next_task(self, queues: Sequence[str], pop_timeout: int = 0) -> Task | None:
         """
-        Get the next task from the given queues.
+        Get the next task from the given queues, tried in the order given.
 
         Within a queue, tasks come out in score order, lowest first: the score is the
-        submission time, so the oldest task goes first. Which queue is popped from is not
-        prioritised: ``queues`` is a set, and ``BZPOPMIN`` pops from the first non-empty
-        key in whatever order the set iterates.
+        submission time, so the oldest task goes first. Across queues, ``BZPOPMIN`` pops
+        from the first non-empty key in ``queues``' order, which the caller sets
+        (``SubmissionRateLimiter.concurrency_limits``: priority, then turns).
         """
-        task_queues = {self.TASKS_BY_QUEUE(queue=queue) for queue in queues}
+        task_queues = [self.TASKS_BY_QUEUE(queue=queue) for queue in queues]
         while pop_result := await self._data_store.bzpopmin(task_queues, timeout=pop_timeout):
             queue_name, task_id_bytes, _ = cast("tuple[bytes, bytes, float]", pop_result)
             logger.debug("Popped task %s from %s", task_id_bytes, queue_name)

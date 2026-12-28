@@ -25,15 +25,11 @@ def _router_tree() -> DAGTaskSpec:
     tail = DAGTaskSpec(name="tail")
     fast = DAGTaskSpec(name="fast_path", dag_callbacks=[SimpleCallback(task=tail)])
     slow = DAGTaskSpec(name="slow_path", queue="heavy")
-    degraded = DAGTaskSpec(name="notify_bad_route")
-    parent_err = DAGTaskSpec(name="notify_root_failed")
     return DAGTaskSpec(
         name="root",
         dag_callbacks=[
             RouterCallback(
                 router=RouterSpec(router="route", parameters={"threshold": 5}, candidates=[fast, slow]),
-                error_callback=parent_err,
-                degraded_callback=degraded,
             )
         ],
     )
@@ -68,7 +64,7 @@ def test_fresh_copy_preserves_router_payload():
     ]
 
 
-def test_fresh_copy_remaps_candidate_subtrees_and_error_callback():
+def test_fresh_copy_remaps_candidate_subtrees():
     spec = _router_tree()
     original = spec.dag_callbacks[0]
     fresh, _ = spec.fresh_copy()
@@ -78,11 +74,6 @@ def test_fresh_copy_remaps_candidate_subtrees_and_error_callback():
     new_tail = copied.router.candidates[0].dag_callbacks[0].task
     assert new_tail.name == "tail"
     assert new_tail.id != old_tail.id
-
-    assert copied.error_callback is not None
-    assert copied.error_callback.id != original.error_callback.id
-    assert copied.degraded_callback is not None
-    assert copied.degraded_callback.id != original.degraded_callback.id
 
 
 def test_fresh_copy_shares_no_ids_with_the_original():
@@ -225,10 +216,7 @@ def test_router_callback_round_trips_through_the_union_discriminator():
     assert isinstance(cb, RouterCallback)
     assert cb.type == "router"
     assert cb.router.router == "route"
-    assert cb.error_callback is not None
-    assert cb.error_callback.name == "notify_root_failed"
-    assert cb.degraded_callback is not None
-    assert cb.degraded_callback.name == "notify_bad_route"
+    assert [c.name for c in cb.router.candidates] == ["fast_path", "slow_path"]
 
 
 # ── RouterPlaceholderParams ───────────────────────────────────────────────────
@@ -240,6 +228,8 @@ def _params(**overrides) -> RouterPlaceholderParams:
         "parent_id": ULID(),
         "reason": RouterFailureReason.RAISED,
         "retryable": False,
+        "mode": RouterMode.SIMPLE,
+        "parent_is_terminal_on_decline": True,
     }
     kwargs.update(overrides)
     return RouterPlaceholderParams(**kwargs)
@@ -267,12 +257,13 @@ def test_placeholder_params_survive_the_storage_round_trip():
     assert restored.mode is RouterMode.SIMPLE
 
 
-def test_placeholder_params_default_to_simple_mode():
-    """An older placeholder stored before `mode` existed reads as the simple shape."""
+def test_placeholder_params_require_a_mode():
+    """No placeholder predates the field, so a missing mode is invalid rather than guessed."""
     dumped = _params().model_dump(mode="json")
     del dumped["mode"]
 
-    assert RouterPlaceholderParams.model_validate(dumped).mode is RouterMode.SIMPLE
+    with pytest.raises(ValidationError, match="mode"):
+        RouterPlaceholderParams.model_validate(dumped)
 
 
 def test_per_item_params_require_the_fanout_callback():

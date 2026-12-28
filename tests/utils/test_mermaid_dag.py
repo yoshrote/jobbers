@@ -12,7 +12,6 @@ from ulid import ULID
 from jobbers.models.dag import (
     DAGTaskSpec,
     DynamicFanOutCallback,
-    ErrorCallback,
     FanInCallback,
     FanInCardinalityError,
     FromParent,
@@ -302,42 +301,23 @@ def test_parse_diamond_raises_for_singular_from_parent_on_collector(register_col
         parse_mermaid_dag(text)
 
 
-# ── parse_mermaid_dag — error callbacks ──────────────────────────────────────
+# ── parse_mermaid_dag — error edges ──────────────────────────────────────
 
 
-def test_parse_error_callback() -> None:
-    text = """
-    flowchart TD
-        A["fetch_data"]
-        B["process_data"]
-        err["notify_failure(channel=ops)"]
-        A --> B
-        A -.-> err
-    """
-    roots = parse_mermaid_dag(text)
-    assert len(roots) == 1
-    root = roots[0]
-    # err node should NOT be a root.
-    assert root._name == "fetch_data"
-    # The success edge should carry the on_error node.
-    assert len(root._successors) == 1
-    _successor, _fan_in_key, on_error = root._successors[0]
-    assert on_error is not None
-    assert on_error._name == "notify_failure"
-    assert on_error._parameters == {"channel": "ops"}
-
-
-def test_parse_multiple_error_callbacks_raises() -> None:
-    text = """
-    flowchart TD
-        A["fetch_data"]
-        err1["handler_a"]
-        err2["handler_b"]
-        A -.-> err1
-        A -.-> err2
-    """
-    with pytest.raises(MermaidParseError, match="multiple"):
-        parse_mermaid_dag(text)
+@pytest.mark.parametrize(
+    "diagram",
+    [
+        pytest.param(
+            'flowchart TD\n A["fetch_data"] --> B["process_data"]\n A -.-> err["notify"]\n',
+            id="beside-a-success-edge",
+        ),
+        pytest.param('flowchart TD\n A["fetch_data"] -.-> err["notify"]\n', id="on-a-leaf"),
+    ],
+)
+def test_parse_rejects_an_error_edge(diagram: str) -> None:
+    """There are no error callbacks: '-.->' is an unknown edge, with a hint saying why."""
+    with pytest.raises(MermaidParseError, match="There are no error edges"):
+        parse_mermaid_dag(diagram)
 
 
 # ── parse_mermaid_dag — node with queue and params ───────────────────────────
@@ -459,13 +439,6 @@ def test_fan_out_label_sets_every_arms_queue() -> None:
     assert (cb.arm_root.queue, cb.collector.queue) == ("heavy", "light")
 
 
-def test_error_edge_label_sets_the_handlers_queue() -> None:
-    spec = parse_mermaid_dag('flowchart TD\n    A["a"] --> B["b"]\n    A -.->|ops| E["on_fail"]')[0].to_spec()
-    (cb,) = spec.dag_callbacks
-    assert cb.error_callback is not None
-    assert cb.error_callback.queue == "ops"
-
-
 def test_label_into_a_router_is_rejected() -> None:
     text = 'flowchart TD\n    A["a"] -->|heavy| R{"route"}\n    R --> B["b"]'
     with pytest.raises(MermaidParseError, match="does not run on a queue"):
@@ -512,11 +485,11 @@ def test_start_marker_sets_a_roots_queue() -> None:
     [
         ('start((start)) --> A["a"]', "has no label"),
         ('start((start)) -->|heavy| A["a"]\n    B["b"] --> A', "also has incoming edges"),
-        ('start((start)) -.->|heavy| A["a"]', "only labels roots"),
+        ('start((start)) ==>|heavy| A["a"]', "only labels roots"),
         ('start((start)) -->|heavy| A["a"]\n    A --> start', "points at start marker"),
         ('start((start)) -->|heavy| R{"route"}\n    R --> A["a"]', "cannot be a root"),
     ],
-    ids=["unlabelled", "not-a-root", "error-edge", "edge-into-marker", "router-root"],
+    ids=["unlabelled", "not-a-root", "fanout-edge", "edge-into-marker", "router-root"],
 )
 def test_start_marker_rejected_shapes(diagram: str, match: str) -> None:
     with pytest.raises(MermaidParseError, match=match):
@@ -592,17 +565,6 @@ def test_generator_linear_chain() -> None:
     assert f"{a.id} --> {b.id}" in diagram
     assert "step_a" in diagram
     assert "step_b" in diagram
-
-
-def test_generator_error_callback_edge() -> None:
-    err = _simple_spec("notify_failure")
-    a = DAGTaskSpec(
-        id=ULID(),
-        name="fetch_data",
-        dag_callbacks=[SimpleCallback(task=_simple_spec("process"), error_callback=err)],
-    )
-    diagram = dag_spec_to_mermaid(a)
-    assert f"{a.id} -.-> {err.id}" in diagram
 
 
 def test_generator_status_overlay() -> None:
@@ -748,6 +710,30 @@ def test_parse_fanout_single_step_arm() -> None:
     assert isinstance(cb, DynamicFanOutCallback)
     assert cb.arm_root.name == "process_record"
     assert cb.collector.name == "aggregate_results"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'A["a"] --- B["b"]',
+        'A["a"] -> B["b"]',
+        'A["a"] ==o B["b"]',
+        'A["a"] -.- B["b"]',
+        'A["a"] --> B["b"] -.- C["c"]',
+        'A["a"] & B["b"] --> C["c"]',
+        'A["a"] --> B["b"] C["c"]',
+    ],
+)
+def test_parse_rejects_an_unknown_arrow(line: str) -> None:
+    """An arrow Jobbers doesn't understand fails, rather than dropping the edge and making its ends roots."""
+    with pytest.raises(MermaidParseError, match="Unrecognised edge"):
+        parse_mermaid_dag(f"flowchart TD\n    {line}\n")
+
+
+def test_parse_ignores_mermaid_statements_without_edges() -> None:
+    """Lines like ``class`` and ``direction`` carry no edge, so the arrow check leaves them alone."""
+    roots = parse_mermaid_dag('flowchart TD\n    A["a"] --> B["b"]\n    class A done\n    direction TB\n')
+    assert [r._name for r in roots] == ["a"]
 
 
 @pytest.mark.parametrize("edge", ["A -->> B", 'A --"batches">> B'])
@@ -946,11 +932,6 @@ def test_parse_nested_fanout_correct_collectors() -> None:
             id="edge-into-an-arm-from-outside",
         ),
         pytest.param(
-            'flowchart TD\n A["a"] ==> X["x"]\n X --> Y["y"]\n Y --o C["c"]\n C --> D["d"]\n D -.-> X\n',
-            "crosses a fan-out arm boundary",
-            id="error-edge-into-an-arm",
-        ),
-        pytest.param(
             'flowchart TD\n A["a"] ==> X["x"]\n X --> M["m"]\n M --o C["c"]\n X --> C\n',
             "only through '--o'",
             id="arm-node-reaches-collector-by-chain-edge",
@@ -1007,60 +988,6 @@ def test_work_beside_or_after_a_nested_fanout_stays_in_the_arm(diagram: str) -> 
     outer = root.to_spec().dag_callbacks[0]
     assert isinstance(outer, DynamicFanOutCallback)
     assert outer.collector.name == "oc"
-
-
-@pytest.mark.parametrize(
-    "diagram",
-    [
-        pytest.param('flowchart TD\n A["a"] -.-> E["e"]\n', id="top-level-leaf"),
-        pytest.param('flowchart TD\n A["a"] ==> X["x"]\n X --o C["c"]\n X -.-> E["e"]\n', id="arm-terminal"),
-        pytest.param('flowchart TD\n A["a"] ==> X["x"]\n X --o C["c"]\n C -.-> E["e"]\n', id="collector"),
-    ],
-)
-def test_an_error_edge_on_a_leaf_is_carried_by_its_own_callback(diagram: str) -> None:
-    """
-    A leaf has no success callback for its '-.->' to ride on, so it gets an ErrorCallback.
-
-    Round-trips through the generator too: the leaf is still drawn as the arm's last step
-    (`--o` to the collector), with its error edge beside it.
-    """
-
-    def _error_handlers(spec: DAGTaskSpec) -> list[str]:
-        found: list[str] = []
-
-        def walk(s: DAGTaskSpec) -> None:
-            for cb in s.dag_callbacks:
-                if isinstance(cb, ErrorCallback):
-                    found.append(cb.error_callback.name)
-                if isinstance(cb, DynamicFanOutCallback):
-                    walk(cb.arm_root)
-                    walk(cb.collector)
-
-        walk(spec)
-        return found
-
-    spec = parse_mermaid_dag(diagram)[0].to_spec()
-    assert _error_handlers(spec) == ["e"]
-    again = parse_mermaid_dag(dag_spec_to_mermaid(spec))[0].to_spec()
-    assert _error_handlers(again) == ["e"]
-
-
-def test_a_leaf_error_callback_fires_on_failure_and_not_on_success() -> None:
-    (root,) = parse_mermaid_dag('flowchart TD\n A["a"] -.-> E["e"]\n')
-    task = root.to_task()
-    assert [t.name for t in task.generate_error_callbacks()] == ["e"]
-    assert all(not isinstance(cb, SimpleCallback) for cb in task.dag_callbacks)
-
-
-def test_an_error_edge_mid_arm_is_kept() -> None:
-    spec = parse_mermaid_dag(
-        'flowchart TD\n A["a"] ==> X["x"]\n X --> Y["y"]\n Y --o C["c"]\n X -.-> E["e"]\n'
-    )[0].to_spec()
-    fanout = spec.dag_callbacks[0]
-    assert isinstance(fanout, DynamicFanOutCallback)
-    (chain,) = fanout.arm_root.dag_callbacks
-    assert chain.error_callback is not None
-    assert chain.error_callback.name == "e"
 
 
 def test_a_nested_fanout_mid_arm_is_accepted() -> None:
@@ -1300,43 +1227,3 @@ def test_generator_fanout_expanded_nested_no_spurious_edge() -> None:
     inner_cb2 = outer_cb2.arm_root.dag_callbacks[0]
     assert isinstance(inner_cb2, DynamicFanOutCallback)
     assert inner_cb2.collector.name == "aggregate_batch"
-
-
-# ── joins and error paths ─────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize(
-    "diagram",
-    [
-        pytest.param(
-            'flowchart TD\n A["a"] --> B["b"]\n A -.-> E["e"]\n E --> C["c"]\n B --> C\n',
-            id="error-path-and-success-path",
-        ),
-        pytest.param(
-            'flowchart TD\n A["a"] --> B["b"]\n X["x"] --> Y["y"]\n A -.-> E["e"]\n X -.-> F["f"]\n'
-            ' E --> C["c"]\n F --> C\n',
-            id="two-different-failures",
-        ),
-    ],
-)
-def test_a_join_mixing_an_error_path_with_anything_else_is_rejected(diagram: str) -> None:
-    """
-    An error path runs only if its source fails, so a join over it cannot be sized.
-
-    This used to parse, with the join's set silently sized to the other predecessors:
-    the error path's close was a no-op and the join never ran on failure.
-    """
-    with pytest.raises(MermaidParseError, match="conditional predecessor"):
-        parse_mermaid_dag(diagram)
-
-
-def test_a_join_wholly_inside_one_error_path_is_accepted() -> None:
-    (root,) = parse_mermaid_dag(
-        'flowchart TD\n A["a"] --> B["b"]\n A -.-> E["e"]\n E --> E1["e1"]\n E --> E2["e2"]\n'
-        ' E1 --> K["k"]\n E2 --> K\n'
-    )
-    (chain,) = root.to_spec().dag_callbacks
-    assert chain.error_callback is not None
-    branches = {c.task.name: c.task for c in chain.error_callback.dag_callbacks}
-    assert set(branches) == {"e1", "e2"}
-    assert all(isinstance(b.dag_callbacks[0], FanInCallback) for b in branches.values())

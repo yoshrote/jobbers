@@ -18,7 +18,6 @@ from sqlalchemy import case, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from ulid import ULID
 
-from jobbers.constants import DAG_RUN_TRACKING_VERSION
 from jobbers.migrations.schema import (
     dag_fanouts,
     dag_run_pending,
@@ -232,8 +231,6 @@ class SQLTaskState:
                             status=DagRunStatus.RUNNING.value,
                             completed_count=0,
                             failed_count=0,
-                            degraded_count=0,
-                            tracking_version=DAG_RUN_TRACKING_VERSION,
                         )
                     )
                 already_member = False
@@ -620,7 +617,6 @@ class SQLTaskState:
         task_ids: list[ULID],
         *,
         registrant: ULID | None,
-        fired_by: ULID | None,
     ) -> None:
         """Register *task_ids* pending in *scope_id* inside *session* (see register_scope_tasks)."""
         run_str, scope_str = str(dag_run_id), str(scope_id)
@@ -643,21 +639,16 @@ class SQLTaskState:
                         dag_run_id=run_str,
                         pending=True,
                         marked=False,
-                        fired_by=str(fired_by) if fired_by is not None else None,
                     )
                 )
                 added += 1
-            else:
-                values: dict[str, Any] = {"pending": True}
-                if fired_by is not None:
-                    values["fired_by"] = str(fired_by)
+            elif not row.pending:
                 await session.execute(
                     update(dag_scope_members)
                     .where(dag_scope_members.c.scope_id == scope_str, dag_scope_members.c.task_id == tid_str)
-                    .values(**values)
+                    .values(pending=True)
                 )
-                if not row.pending:
-                    added += 1  # closed, now pending again: a re-fired error handler
+                added += 1  # closed, now pending again
         if added:
             await session.execute(
                 update(dag_scopes)
@@ -695,16 +686,6 @@ class SQLTaskState:
         if self._use_for_update:
             lock = lock.with_for_update()
         await session.execute(lock)
-
-    async def get_dag_run_tracking_version(self, dag_run_id: ULID) -> int | None:
-        """Return the run's ``tracking_version`` column, or None if absent."""
-        async with self._sf() as session:
-            row = (
-                await session.execute(
-                    select(dag_runs.c.tracking_version).where(dag_runs.c.dag_run_id == str(dag_run_id))
-                )
-            ).first()
-            return row.tracking_version if row is not None else None
 
     async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None) -> None:
         """Record a dispatching fan-out and its instance scopes in one transaction (see TaskStateProtocol)."""
@@ -760,7 +741,6 @@ class SQLTaskState:
                 fanout.parent_scope_id,
                 [fanout.fanout_id],
                 registrant=fanout.registrant,
-                fired_by=None,
             )
 
     async def register_scope_tasks(
@@ -770,7 +750,6 @@ class SQLTaskState:
         task_ids: list[ULID],
         *,
         registrant: ULID | None,
-        fired_by: ULID | None = None,
     ) -> None:
         """Mark *task_ids* pending in *scope_id* before they are submitted (see TaskStateProtocol)."""
         if not task_ids and registrant is None:
@@ -778,7 +757,7 @@ class SQLTaskState:
         async with self._sf() as session:
             async with session.begin():
                 await self._register_in_session(
-                    session, dag_run_id, scope_id, task_ids, registrant=registrant, fired_by=fired_by
+                    session, dag_run_id, scope_id, task_ids, registrant=registrant
                 )
 
     async def close_scope_task(
@@ -818,7 +797,6 @@ class SQLTaskState:
                                     dag_run_id=run_str,
                                     fanout_id=scope_row.fanout_id,
                                     item_index=scope_row.item_index,
-                                    fired_by=member.fired_by,
                                 )
                             )
                         except IntegrityError:
@@ -876,7 +854,7 @@ class SQLTaskState:
             return [ULID.from_str(row.task_id) for row in result.all()]
 
     async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
-        """Drop the stuck task's error-handler terminals and registrant mark ahead of a resume."""
+        """Clear the stuck task's registrant mark ahead of a resume."""
         scope_str, task_str = str(scope_id), str(task_id)
         async with self._sf() as session:
             async with session.begin():
@@ -884,12 +862,6 @@ class SQLTaskState:
                     update(dag_scope_members)
                     .where(dag_scope_members.c.scope_id == scope_str, dag_scope_members.c.task_id == task_str)
                     .values(marked=False)
-                )
-                await session.execute(
-                    delete(dag_scope_terminals).where(
-                        dag_scope_terminals.c.scope_id == scope_str,
-                        dag_scope_terminals.c.fired_by == task_str,
-                    )
                 )
 
     # ── DAG run index ───────────────────────────────────────────────────────
@@ -946,12 +918,7 @@ class SQLTaskState:
             # CANCELLING until then. Cancelled tasks never leave dag_run_pending (see
             # finalize_dag_run_task), so "pending count reaches 0" can't be used as the
             # settled signal -- completed+failed reaching the full task count can.
-            # degraded_count counts as settled: a degraded placeholder records neither
-            # completed nor failed, so omitting it would pin a cancelled run containing
-            # one at CANCELLING forever.
-            settled = (run_row.completed_count + run_row.failed_count + run_row.degraded_count) >= len(
-                task_ids
-            )
+            settled = (run_row.completed_count + run_row.failed_count) >= len(task_ids)
             status = DagRunStatus.CANCELLED if settled else DagRunStatus.CANCELLING
         return DAGRunDetail(
             dag_run_id=dag_run_id,
@@ -1182,15 +1149,13 @@ class SQLTaskState:
         """Build the single UPDATE that increments the run's counters and recomputes status."""
         new_completed = dag_runs.c.completed_count + (1 if outcome == "completed" else 0)
         new_failed = dag_runs.c.failed_count + (1 if outcome == "failed" else 0)
-        new_degraded = dag_runs.c.degraded_count + (1 if outcome == "degraded" else 0)
         return (
             update(dag_runs)
             .where(dag_runs.c.dag_run_id == str(dag_run_id))
             .values(
                 completed_count=new_completed,
                 failed_count=new_failed,
-                degraded_count=new_degraded,
-                # failed > degraded > running. 'complete' is never written here.
+                # failed > running. 'complete' is never written here.
                 status=case(
                     (
                         new_failed > 0,
@@ -1199,7 +1164,6 @@ class SQLTaskState:
                             else_=DagRunStatus.FAILED.value,
                         ),
                     ),
-                    (new_degraded > 0, DagRunStatus.DEGRADED.value),
                     else_=DagRunStatus.RUNNING.value,
                 ),
             )
@@ -1261,8 +1225,6 @@ class SQLTaskState:
                     .where(dag_runs.c.dag_run_id == dag_run_id_str)
                     .values(
                         failed_count=new_failed,
-                        # degraded_count is deliberately untouched: resuming some other
-                        # stuck task does not un-take a fallback that already happened.
                         status=case(
                             (
                                 new_failed > 0,
@@ -1271,7 +1233,6 @@ class SQLTaskState:
                                     else_=DagRunStatus.FAILED.value,
                                 ),
                             ),
-                            (dag_runs.c.degraded_count > 0, DagRunStatus.DEGRADED.value),
                             else_=DagRunStatus.RUNNING.value,
                         ),
                     )
@@ -1279,11 +1240,7 @@ class SQLTaskState:
 
     async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
         """
-        Set the run's final status iff failed_count == 0. No-op if the run's record is missing.
-
-        'complete' when nothing went wrong, 'degraded' when a router fell back to its
-        '-.->' path. Without the degraded branch this write would clobber the degraded
-        status on the run's last close -- the one moment the signal matters most.
+        Set the run's status to 'complete' iff failed_count == 0. No-op if the record is missing.
 
         A single conditional UPDATE (see record_dag_run_task_terminal's docstring for
         why the row lock from a bare UPDATE is sufficient here too).
@@ -1294,12 +1251,7 @@ class SQLTaskState:
                 await session.execute(
                     update(dag_runs)
                     .where(dag_runs.c.dag_run_id == dag_run_id_str, dag_runs.c.failed_count == 0)
-                    .values(
-                        status=case(
-                            (dag_runs.c.degraded_count > 0, DagRunStatus.DEGRADED.value),
-                            else_=DagRunStatus.COMPLETE.value,
-                        )
-                    )
+                    .values(status=DagRunStatus.COMPLETE.value)
                 )
 
     # ── Lifecycle ───────────────────────────────────────────────────────────

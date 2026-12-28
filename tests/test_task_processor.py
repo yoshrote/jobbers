@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import datetime as dt
 from typing import Annotated
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -1824,168 +1823,6 @@ async def test_run_treats_stale_task_cancelled_error_as_clean_exit():
 # ── post_process_error ────────────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-async def test_post_process_error_submits_error_callbacks():
-    """post_process_error submits tasks returned by generate_error_callbacks."""
-    error_spec = DAGTaskSpec(name="error_handler")
-    child_spec = DAGTaskSpec(name="child")
-    task = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="test_task",
-        version=1,
-        queue="default",
-        status=TaskStatus.FAILED,
-        dag_callbacks=[SimpleCallback(task=child_spec, error_callback=error_spec)],
-    )
-    state_manager = _make_state_manager()
-
-    processor = TaskProcessor(state_manager)
-    await processor.post_process_error(task)
-
-    state_manager.submit_in_scope.assert_awaited_once()
-    submitted = state_manager.submit_in_scope.call_args[0][0][0]
-    assert submitted.id == error_spec.id
-    assert submitted.parent_ids == [task.id]
-    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": None, "fired_by": task.id}
-
-
-@pytest.mark.asyncio
-async def test_post_process_error_no_error_callbacks_does_nothing():
-    """post_process_error does not call submit_task when no error callbacks are set."""
-    task = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="test_task",
-        version=1,
-        queue="default",
-        status=TaskStatus.FAILED,
-        dag_callbacks=[SimpleCallback(task=DAGTaskSpec(name="child"))],
-    )
-    state_manager = _make_state_manager()
-
-    processor = TaskProcessor(state_manager)
-    await processor.post_process_error(task)
-
-    state_manager.submit_in_scope.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_process_failed_task_records_post_process_error_failure_without_raising():
-    """A post_process_error failure is logged, recorded on the task, and does not propagate."""
-    task = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="test_task",
-        version=1,
-        parameters={},
-        status=TaskStatus.SUBMITTED,
-        queue="test_queue",
-    )
-    state_manager = _make_state_manager()
-    task_function = AsyncMock(side_effect=ValueError("boom"))
-    task_config = TaskConfig(name="test_task", version=1, function=task_function, timeout=10, max_retries=0)
-
-    with (
-        patch("jobbers.task_processor.get_task_config", return_value=task_config),
-        patch("jobbers.task_processor.post_process_failures") as mock_counter,
-    ):
-        processor = TaskProcessor(state_manager)
-        with patch.object(processor, "post_process_error", AsyncMock(side_effect=RuntimeError("kaboom"))):
-            result_task = await processor.process(task)  # must not raise
-
-    assert result_task.status == TaskStatus.FAILED
-    assert any("post_process failed" in e and "kaboom" in e for e in result_task.errors)
-    mock_counter.add.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_failed_task_triggers_error_callback():
-    """When a task fails with an unexpected exception, error callbacks are submitted."""
-    error_spec = DAGTaskSpec(name="error_handler")
-    child_spec = DAGTaskSpec(name="child")
-    task = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="test_task",
-        version=1,
-        status=TaskStatus.SUBMITTED,
-        queue="default",
-        dag_callbacks=[SimpleCallback(task=child_spec, error_callback=error_spec)],
-    )
-    state_manager = _make_state_manager()
-
-    task_function = AsyncMock(side_effect=RuntimeError("boom"))
-    task_config = TaskConfig(name="test_task", version=1, function=task_function, timeout=10, max_retries=0)
-
-    with patch("jobbers.task_processor.get_task_config", return_value=task_config):
-        processor = TaskProcessor(state_manager)
-        result = await processor.process(task)
-
-    assert result.status == TaskStatus.FAILED
-    state_manager.submit_in_scope.assert_awaited_once()
-    submitted = state_manager.submit_in_scope.call_args[0][0][0]
-    assert submitted.id == error_spec.id
-    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": None, "fired_by": task.id}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("trigger_status", ["stalled", "cancelled", "dropped"])
-async def test_non_failed_terminal_statuses_do_not_trigger_error_callback(trigger_status):
-    """
-    STALLED, CANCELLED, and DROPPED tasks must not fire error callbacks.
-
-    Only FAILED represents a task that ran and produced an actionable error.
-    The other terminal statuses are control-flow outcomes (user stopped it,
-    system stopped it, or it was never registered) where firing an error
-    callback would be surprising and is explicitly not supported.
-    """
-    error_spec = DAGTaskSpec(name="error_handler")
-    child_spec = DAGTaskSpec(name="child")
-    task = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="test_task",
-        version=1,
-        status=TaskStatus.SUBMITTED,
-        queue="default",
-        dag_callbacks=[SimpleCallback(task=child_spec, error_callback=error_spec)],
-    )
-    state_manager = _make_state_manager()
-
-    if trigger_status == "stalled":
-        # CancelledError from the system with STOP policy → STALLED
-        task_function = AsyncMock(side_effect=asyncio.CancelledError)
-        task_config = TaskConfig(
-            name="test_task",
-            version=1,
-            function=task_function,
-            timeout=10,
-            on_shutdown=TaskShutdownPolicy.STOP,
-        )
-        with patch("jobbers.task_processor.get_task_config", return_value=task_config):
-            processor = TaskProcessor(state_manager)
-            with contextlib.suppress(asyncio.CancelledError):
-                await processor.process(task)
-        assert task.status == TaskStatus.STALLED
-    elif trigger_status == "cancelled":
-        # Simulate user cancellation: the cancellation monitor sets status to
-        # CANCELLED before CancelledError reaches the process() handler.
-        async def user_cancelled_fn(**_):
-            task.set_status(TaskStatus.CANCELLED)
-            raise asyncio.CancelledError
-
-        task_config = TaskConfig(name="test_task", version=1, function=user_cancelled_fn, timeout=10)
-        with patch("jobbers.task_processor.get_task_config", return_value=task_config):
-            processor = TaskProcessor(state_manager)
-            with contextlib.suppress(asyncio.CancelledError):
-                await processor.process(task)
-        assert task.status == TaskStatus.CANCELLED
-    else:
-        # Unknown task type → DROPPED
-        with patch("jobbers.task_processor.get_task_config", return_value=None):
-            processor = TaskProcessor(state_manager)
-            await processor.process(task)
-        assert task.status == TaskStatus.DROPPED
-
-    state_manager.submit_tasks_batch.assert_not_awaited()
-
-
 # ── handle_success cron_id branch ────────────────────────────────────────────
 
 
@@ -2202,51 +2039,6 @@ async def test_timeout_retry_delay_uses_pre_increment_attempt(
     )
 
 
-@pytest.mark.asyncio
-async def test_retried_task_does_not_trigger_error_callback():
-    """A task being retried (SCHEDULED) does not fire error callbacks."""
-    error_spec = DAGTaskSpec(name="error_handler")
-    child_spec = DAGTaskSpec(name="child")
-    task = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="test_task",
-        version=1,
-        status=TaskStatus.SUBMITTED,
-        queue="default",
-        dag_callbacks=[SimpleCallback(task=child_spec, error_callback=error_spec)],
-    )
-    state_manager = _make_state_manager()
-    state_manager.submit_task = AsyncMock()
-
-    task_config = _retryable_config(max_retries=3)
-    task_config.function = AsyncMock(
-        side_effect=task_config.expected_exceptions[0]("retrying")
-        if task_config.expected_exceptions
-        else ValueError("retrying")
-    )
-
-    # Use an expected exception so retry logic kicks in
-    async def failing_fn(**_):
-        raise ValueError("retry me")
-
-    task_config = TaskConfig(
-        name="test_task",
-        version=1,
-        function=failing_fn,
-        timeout=10,
-        max_retries=3,
-        retry_delay=5,
-        expected_exceptions=(ValueError,),
-    )
-
-    with patch("jobbers.task_processor.get_task_config", return_value=task_config):
-        processor = TaskProcessor(state_manager)
-        result = await processor.process(task)
-
-    assert result.status == TaskStatus.SCHEDULED
-    state_manager.submit_task.assert_not_awaited()
-
-
 # ── FromParent ────────────────────────────────────────────────────────────────
 
 
@@ -2290,8 +2082,8 @@ async def test_from_parent_single_parent_key_present_injects_scalar():
 
 
 @pytest.mark.asyncio
-async def test_from_parent_single_parent_key_absent_no_default_raises_type_error():
-    """Key absent + no Python default -- the kwarg is omitted and the call itself raises."""
+async def test_from_parent_single_parent_key_absent_no_default_fails_the_task():
+    """Key absent + no Python default -- the kwarg is omitted, the call raises, and the task fails."""
     parent_id = ULID()
     task = _make_from_parent_task([parent_id])
     state_manager = _make_state_manager()
@@ -2306,8 +2098,10 @@ async def test_from_parent_single_parent_key_absent_no_default_raises_type_error
             task.__class__, "parent_results", new_callable=AsyncMock, return_value={parent_id: {}}
         ):
             processor = TaskProcessor(state_manager)
-            with pytest.raises(TypeError):
-                await processor.process(task)
+            result = await processor.process(task)
+    assert result.status == TaskStatus.FAILED
+    assert any("missing 1 required positional argument" in e for e in result.errors)
+    state_manager.fail_task.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -2336,8 +2130,8 @@ async def test_from_parent_single_parent_key_absent_with_python_default_uses_it(
 
 
 @pytest.mark.asyncio
-async def test_from_parent_wrong_parent_count_always_raises():
-    """many=False requires exactly one parent -- always raises, regardless of what the parents' data contains."""
+async def test_from_parent_wrong_parent_count_always_fails_the_task():
+    """many=False requires exactly one parent -- always fails the task, whatever the parents' data contains."""
     p1, p2 = ULID(), ULID()
     task = _make_from_parent_task([p1, p2])
     state_manager = _make_state_manager()
@@ -2356,8 +2150,9 @@ async def test_from_parent_wrong_parent_count_always_raises():
                 task.__class__, "parent_results", new_callable=AsyncMock, return_value=parent_results
             ):
                 processor = TaskProcessor(state_manager)
-                with pytest.raises(ValueError, match="requires exactly one parent"):
-                    await processor.process(task)
+                result = await processor.process(task)
+                assert result.status == TaskStatus.FAILED
+                assert "requires exactly one parent" in result.errors[-1]
     assert calls == []
 
 

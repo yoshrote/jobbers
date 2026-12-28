@@ -6,7 +6,7 @@ import {
 } from '../api/client'
 
 const RATE_PERIODS = ['', 'second', 'minute', 'hour', 'day']
-const emptyQueueForm = { name: '', max_concurrent: '10', rate_numerator: '', rate_denominator: '', rate_period: '', paused: false }
+const emptyQueueForm = { name: '', max_concurrent: '10', rate_numerator: '', rate_denominator: '', rate_period: '', paused: false, priority: '0' }
 
 export default function Queues() {
   // ── data ──
@@ -31,6 +31,7 @@ export default function Queues() {
   const [editQueue, setEditQueue] = useState(null)
   const [queueForm, setQueueForm] = useState(emptyQueueForm)
   const [queueError, setQueueError] = useState(null)
+  const [queueNotice, setQueueNotice] = useState(null) // e.g. "no role holds this queue"
 
   useEffect(() => { loadAll() }, [])
 
@@ -124,6 +125,7 @@ export default function Queues() {
       rate_denominator: cfg?.rate_denominator ?? '',
       rate_period:     cfg?.rate_period     ?? '',
       paused:          cfg?.paused          ?? false,
+      priority:        String(cfg?.priority ?? 0),
     })
   }
 
@@ -137,6 +139,12 @@ export default function Queues() {
     setQueueError(null)
     const isNew = editQueue === ''
     if (isNew && !queueForm.name.trim()) { setQueueError('Queue name is required.'); return }
+    const rateSet = [queueForm.rate_numerator, queueForm.rate_denominator, queueForm.rate_period]
+      .filter(v => v !== '' && v != null).length
+    if (rateSet !== 0 && rateSet !== 3) {
+      setQueueError('A rate limit needs all three of Rate, Per and Period, or none of them for no limit.')
+      return
+    }
     const body = {
       name:             isNew ? queueForm.name.trim() : editQueue,
       max_concurrent:   queueForm.max_concurrent  !== '' ? Number(queueForm.max_concurrent)  : null,
@@ -145,13 +153,12 @@ export default function Queues() {
       rate_period:      queueForm.rate_period || null,
       // Always sent: the save replaces the whole config, so omitting it would unpause.
       paused:           Boolean(queueForm.paused),
+      // Also always sent, for the same reason: omitting it would reset it to 0.
+      priority:         queueForm.priority !== '' ? Number(queueForm.priority) : 0,
     }
     try {
-      if (isNew) {
-        await createQueue(body)
-      } else {
-        await updateQueue(editQueue, body)
-      }
+      const res = isNew ? await createQueue(body) : await updateQueue(editQueue, body)
+      setQueueNotice(res?.warning ?? null)
       setEditQueue(null)
       await loadAll()
     } catch (e) {
@@ -162,7 +169,14 @@ export default function Queues() {
   async function handleDeleteQueue(name) {
     if (!confirm(`Delete queue "${name}"? It will be removed from all roles.`)) return
     try {
-      await deleteQueue(name)
+      try {
+        await deleteQueue(name)
+      } catch (e) {
+        // 409: the queue still has work the delete would strand. Say what, and let the
+        // operator decide; a forced delete leaves that work where nothing will run it.
+        if (e.status !== 409 || !confirm(`${e.message}\n\nDelete "${name}" anyway?`)) throw e
+        await deleteQueue(name, { force: true })
+      }
       await loadAll()
       if (editQueue === name) setEditQueue(null)
     } catch (e) {
@@ -257,6 +271,21 @@ export default function Queues() {
             </div>
 
             <div className="form-row">
+              <label>Priority</label>
+              <input
+                type="number"
+                step="1"
+                value={queueForm.priority}
+                onChange={e => updateForm('priority', e.target.value)}
+                placeholder="0"
+                style={{ maxWidth: 120 }}
+              />
+              <small style={{ color: '#888' }}>
+                A worker takes from its highest-priority queue first; equal queues take turns.
+              </small>
+            </div>
+
+            <div className="form-row">
               <label>
                 <input
                   type="checkbox"
@@ -281,6 +310,13 @@ export default function Queues() {
           </div>
         )}
 
+        {queueNotice && (
+          <p style={{ color: '#b45309', marginBottom: '.5rem' }}>
+            {queueNotice}{' '}
+            <button className="btn btn-sm btn-secondary" onClick={() => setQueueNotice(null)}>Dismiss</button>
+          </p>
+        )}
+
         {allQueueNames.length === 0 ? (
           <p className="empty-msg">No queues configured.</p>
         ) : (
@@ -290,6 +326,7 @@ export default function Queues() {
                 <th>Name</th>
                 <th>Max Concurrent</th>
                 <th>Rate Limit</th>
+                <th>Priority</th>
                 <th>Status</th>
                 <th></th>
               </tr>
@@ -310,6 +347,7 @@ export default function Queues() {
                         ? rateLabel(cfg)
                         : <span style={{ color: '#aaa' }}>— (default)</span>}
                     </td>
+                    <td>{cfg?.priority ?? 0}</td>
                     <td>{cfg?.paused ? <strong style={{ color: '#b45309' }}>paused</strong> : 'active'}</td>
                     <td style={{ whiteSpace: 'nowrap' }}>
                       <button

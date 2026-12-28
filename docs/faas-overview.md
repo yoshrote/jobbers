@@ -49,20 +49,18 @@ flowchart TD
     C["process_chunk_b"]
     D["merge_results"]
     E["notify_slack(channel=ops)"]
-    err["notify_failure(channel=alerts)"]
 
     A --> B
     A --> C
     B --> D
     C --> D
     D --> E
-    A -.-> err
 ```
 
-- `-->` is a success edge (run downstream on completion); `-.->` is an error callback (run only on permanent failure) — analogous to a Step Functions `Catch`.
+- `-->` is a success edge (run downstream on completion). There is no error edge: a permanent failure halts the run, stuck and resumable once the cause is fixed. A function that wants a `Catch`-style fallback catches its own error and returns a result saying so (see [Handling failures](task-design-guide.md#handling-failures)).
 - Fan-out/fan-in are inferred from graph shape; a node with multiple incoming edges automatically becomes a collector that waits on all of its predecessors.
 - Results flow forward: a downstream function reads an upstream result via `parent_results()` or by declaring `Annotated[T, FromParent("key")]` — the closest Jobbers equivalent to piping one Lambda's output into the next state's input.
-- Branch counts that aren't known until runtime are supported via **dynamic fan-out** (`DynamicFanOut` / the `-->>` … `--o` diagram edges) — a function returns a variable number of children at execution time, each spawned as its own node.
+- Branch counts that aren't known until runtime are supported via **dynamic fan-out** (`DynamicFanOut` / the `==>` … `--o` diagram edges) — a function returns a variable number of children at execution time, each spawned as its own node.
 - *Which* function runs next can also be decided at runtime, via a **router node** — a rhombus in the diagram naming a pure `@register_router` function that picks one of the candidate tasks the diagram declares. Closest to a Step Functions `Choice` state, except the predicate is ordinary Python rather than a JSONPath expression.
 
 Graphs are submitted the same way whether authored in Python (`DAGNode`) or as a diagram over `POST /submit-dag`. See [dag-composition.md](dag-composition.md) and [mermaid-dag-spec.md](mermaid-dag-spec.md).
@@ -133,7 +131,7 @@ The Docker Compose stack wires this to an OpenTelemetry Collector → OpenObserv
 | Cron rule | Cron DAG (`POST /cron-dags`) |
 | Retry policy / DLQ redrive | `max_retries` + `backoff_strategy`; `dead_letter_policy=SAVE` + DLQ resubmit |
 | Step Functions state machine | DAG (Mermaid diagram or `DAGNode` builder) |
-| Catch / error branch | `-.->` error edge in a DAG |
+| Catch / error branch | The function catches its own error and returns an outcome; an uncaught one halts the run, resumable via `POST /dags/{id}/resume` |
 | Execution history / console | `GET /task-status/{id}`, DAG status diagram, admin UI |
 | Function concurrency limit | Per-queue `max_concurrent` + worker `WORKER_CONCURRENT_TASKS` |
 | Reserved/provisioned capacity | Queues + roles (`WORKER_ROLE`), scaled by running more worker processes |

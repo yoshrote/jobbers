@@ -88,6 +88,15 @@ parser.add_argument(
     help="Drop RediSearch indexes left behind by older schema versions (RedisJSON backends only).",
 )
 parser.add_argument(
+    "--report-stranded-scheduled",
+    action="store_true",
+    default=False,
+    help=(
+        "Read-only: log a warning for every deleted queue that still holds scheduled tasks. "
+        "Those tasks are never dispatched until the queue is recreated and put in a role."
+    ),
+)
+parser.add_argument(
     "--clean-orphaned-dlq",
     action="store_true",
     default=False,
@@ -111,6 +120,7 @@ async def cleaner(args: argparse.Namespace) -> None:
         sweep_in_progress_dag_runs=args.sweep_in_progress_dag_runs,
         cancel_queued_tasks=args.cancel_queued_tasks,
         clear_scheduled_and_dlq=args.clear_scheduled_and_dlq,
+        report_stranded_scheduled=args.report_stranded_scheduled,
     )
 
 

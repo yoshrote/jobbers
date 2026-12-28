@@ -15,7 +15,6 @@ from .dag import (
     DAGCallback,
     DAGTaskSpec,
     DynamicFanOutCallback,
-    ErrorCallback,
     FanInCallback,
     SimpleCallback,
     StoredFanOut,
@@ -97,7 +96,7 @@ class Task(BaseModel):
     cron_id: OptionalULIDField = Field(default=None)
     # Shared across every task in a DAG run; None for standalone tasks.
     # Generated once at submission time (submit_dag / dispatch_cron_dag) and propagated to all
-    # descendants via generate_callbacks, generate_error_callbacks, and _handle_dynamic_fanout.
+    # descendants via generate_callbacks and _handle_dynamic_fanout.
     dag_run_id: OptionalULIDField = Field(default=None)
     # Human-readable name of the DAG run, set once alongside dag_run_id by whichever call
     # site mints it (StateManager.submit_dag, StateManager._dispatch_cron_dag_locked,
@@ -108,7 +107,7 @@ class Task(BaseModel):
     dag_run_name: str | None = Field(default=None)
     # The fan-out arm instance this task belongs to; None at the top level of a run. Minted
     # once per arm instance when a fan-out dispatches and inherited by every task that
-    # instance spawns -- chain successors, router choices, error and degraded nodes --
+    # instance spawns -- chain successors, router choices, router placeholders --
     # exactly the way dag_run_id is. The instance is finished when no task in it is still
     # pending, which is what a fan-out's collector waits on (see TaskStateProtocol's scope
     # operations).
@@ -236,6 +235,20 @@ class Task(BaseModel):
             return False
         return self.retry_attempt < self.task_config.max_retries
 
+    def is_final_attempt(self) -> bool:
+        """
+        Return True when a failure of this attempt would not be retried.
+
+        For a task that handles its own failure but wants to keep its retry policy: on an
+        earlier attempt it re-raises (an exception in ``expected_exceptions``, so the
+        attempt is retried), and only on the last one does it catch the error and return a
+        result saying what happened. An exception outside ``expected_exceptions`` is never
+        retried, whatever this returns.
+
+        Called from the task function: ``get_current_task().is_final_attempt()``.
+        """
+        return not self.should_retry()
+
     def should_schedule(self) -> bool:
         """Return True if the retry should be delayed (SCHEDULED) rather than immediate (UNSUBMITTED)."""
         if not self.task_config:
@@ -263,32 +276,6 @@ class Task(BaseModel):
             scope_id=self.scope_id,
         )
 
-    def generate_error_callbacks(self) -> list[Self]:
-        """
-        Return tasks to submit when this task fails permanently.
-
-        For each `dag_callback` that has an `error_callback` spec, a task is
-        created with `parent_ids=[self.id]`.  No Redis I/O is required.
-
-        Deduplicated by spec id. One `-.->` edge is attached to *every* callback the
-        source node has, so a node with two successors and one error edge carries the
-        same error spec twice -- and because the spec's ULID is pre-assigned, submitting
-        both would enqueue one task id twice and run it twice.
-
-        A `RouterCallback`'s `error_callback` participates here like any other, and its
-        `degraded_callback` deliberately does not: that one belongs to a failed
-        *routing*, which is `TaskProcessor._handle_router_failure`'s business and comes
-        with `degraded` run accounting this path has no part in.
-        """
-        seen: set[ULID] = set()
-        callbacks: list[Self] = []
-        for cb in self.dag_callbacks:
-            if cb.error_callback is None or cb.error_callback.id in seen:
-                continue
-            seen.add(cb.error_callback.id)
-            callbacks.append(self._build_callback_task(cb.error_callback, [self.id]))
-        return callbacks
-
     async def generate_callbacks(self, ta: "TaskStateProtocol", *, redo: bool = False) -> list[Self]:
         """
         Generate tasks to submit after this task completes.
@@ -313,9 +300,8 @@ class Task(BaseModel):
         results: list[Self] = []
         for cb in self.dag_callbacks:
             match cb:
-                case DynamicFanOutCallback() | ErrorCallback():
-                    # A fan-out is handled by TaskProcessor.post_process; an ErrorCallback
-                    # has no success path, only generate_error_callbacks reads it.
+                case DynamicFanOutCallback():
+                    # A fan-out is handled by TaskProcessor.post_process.
                     continue
                 case SimpleCallback():
                     results.append(self._build_callback_task(cb.task, [self.id]))
@@ -410,10 +396,9 @@ class Task(BaseModel):
         """
         Fetch the error history of this task's parent(s) using `parent_ids`.
 
-        For an `on_error` callback task, this is how to see *why* the failing
-        predecessor(s) failed -- `parent_results()` only ever returns `results`,
-        which stays `{}` on a permanent failure since the task function raised
-        instead of returning.
+        A debugging aid. A parent is always ``COMPLETED`` by the time its child runs, so
+        these are the errors of the parent's earlier attempts, the ones that were retried
+        before it succeeded.
         """
         if not self.parent_ids:
             return {}

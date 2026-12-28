@@ -34,6 +34,7 @@ def _parse_queues(raw: list[dict[str, Any]]) -> list[QueueConfig]:
             rate_denominator=q.get("rate_denominator"),
             rate_period=RatePeriod(q["rate_period"]) if q.get("rate_period") else None,
             paused=bool(q.get("paused", False)),
+            priority=int(q.get("priority", 0)),
         )
         for q in raw
     ]

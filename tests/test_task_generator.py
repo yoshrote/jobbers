@@ -14,14 +14,16 @@ EXHAUSTED = object()
 
 
 @pytest.mark.asyncio
-async def test_find_queues_default_role():
-    """Test that TaskGenerator finds default queues for the 'default' role."""
+async def test_find_queues_default_role_reads_the_stored_role():
+    """The 'default' role is read from storage like any other, so editing it reaches its workers."""
     state_manager = Mock(spec=StateManager)
+    state_manager.get_queues = AsyncMock(return_value={"default", "extra"})
     task_generator = TaskGenerator(state_manager, role="default")
 
     queues = await task_generator.find_queues()
 
-    assert queues == {"default"}
+    assert queues == {"default", "extra"}
+    state_manager.get_queues.assert_called_once_with("default")
 
 
 @pytest.mark.asyncio
@@ -54,6 +56,7 @@ async def test_find_queues_custom_role_no_queues():
 async def test_task_generator_iteration():
     """Test that TaskGenerator iterates over tasks."""
     state_manager = Mock(spec=StateManager)
+    state_manager.get_queues = AsyncMock(return_value={"default"})
     task = Task(
         id=ULID(), name="test_task", version=1, status=TaskStatus.SUBMITTED, submitted_at=datetime.now(tz=UTC)
     )
@@ -395,6 +398,7 @@ async def test_queues_polls_config_version_every_iteration():
 async def test_queues_invalidates_queue_config_on_refresh_tag_change():
     """When refresh_tag changes, invalidate_queue_config is called for each queue in the role."""
     state_manager = Mock(spec=StateManager)
+    state_manager.get_queues = AsyncMock(return_value={"default"})
     state_manager.active_tasks_per_queue = {}
     state_manager.get_queue_limits = AsyncMock(return_value={})
     state_manager.refresh_config_if_stale = AsyncMock(return_value=False)
@@ -418,6 +422,7 @@ async def test_queues_invalidates_queue_config_on_refresh_tag_change():
 async def test_queues_pubsub_message_triggers_refresh_on_new_tag():
     """A pub/sub message carrying a new tag causes queues() to reload even without a poll cycle."""
     state_manager = Mock(spec=StateManager)
+    state_manager.get_queues = AsyncMock(return_value={"default"})
     state_manager.active_tasks_per_queue = {}
     state_manager.get_queue_limits = AsyncMock(return_value={})
     state_manager.refresh_config_if_stale = AsyncMock(return_value=False)

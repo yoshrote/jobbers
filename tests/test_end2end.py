@@ -216,40 +216,6 @@ async def test_diamond_fan_out_fan_in(sm: StateManager) -> None:
 # ── Scenario 4: Error callback fires on permanent failure ─────────────────────
 
 
-@pytest.mark.asyncio
-async def test_error_callback_fires_on_failure(sm: StateManager) -> None:
-    """When A fails permanently its error callback (-.-> edge) is submitted; the success callback is not."""
-    # A fails permanently; B is the (never-reached) success callback;
-    # C is the error callback that should fire when A fails.
-    diagram = """
-    flowchart TD
-      A["always_fail_task@1"] --> B["echo_task@1(value=success_cb)"]
-      A -.-> C["echo_task@1(value=error_cb)"]
-    """
-    roots = parse_mermaid_dag(diagram)
-    await sm.submit_dag(*roots, name="test-run")
-    await run_until_done(sm)
-
-    a_node = roots[0]
-    # _successors entry: (successor, fan_in_key, error_node)
-    c_node = a_node._successors[0][2]
-
-    task_a = await sm.task_state.get_task(a_node.id)
-    task_c = await sm.task_state.get_task(c_node.id)
-
-    assert task_a is not None
-    assert task_a.status == TaskStatus.FAILED
-    assert task_a.retry_attempt == 2
-    assert len(task_a.errors) == 3
-
-    assert task_c is not None
-    assert task_c.status == TaskStatus.COMPLETED
-    assert task_c.results == {"value": "error_cb"}
-
-    dlq = await sm.dead_queue.get_by_ids([str(a_node.id)])
-    assert len(dlq) == 1
-
-
 # ── Scenario 5: Downstream task never submitted when parent fails ──────────────
 
 

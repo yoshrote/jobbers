@@ -55,7 +55,7 @@ This is enforced in memory by `StateManager.current_tasks_by_queue` — a dict u
 }
 ```
 
-Interpreted as: **10 tasks every 1 minute**. The rate period in seconds is `rate_denominator × period_unit`.
+Interpreted as: **10 tasks every 1 minute**. The rate period in seconds is `rate_denominator × period_unit`. Set all three fields or none: a config with only some of them is rejected (422), and `rate_numerator` and `rate_denominator` must be at least 1.
 
 Rate limiting is enforced at **submission time** and is supported by `redis`, `redis_json`, and `sql` (`TASK_BACKEND`); the mechanism differs per backend but the windowing semantics are identical.
 

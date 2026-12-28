@@ -60,8 +60,6 @@ class MaxTaskCounter:
 class TaskGenerator:
     """Generates tasks from the Redis list 'task-list'."""
 
-    DEFAULT_QUEUES = {"default"}
-
     def __init__(
         self,
         state_manager: StateManager,
@@ -76,9 +74,12 @@ class TaskGenerator:
         self._run: bool = True
 
     async def find_queues(self) -> set[str]:
-        """Find all queues we should listen to via Redis."""
-        if self.role == "default":
-            return self.DEFAULT_QUEUES
+        """
+        Find the queues this worker's role holds.
+
+        Every role, ``default`` included, is read from the routing backend, so editing a
+        role's queues reaches its workers. A role with no stored queues polls nothing.
+        """
         queues = await self.state_manager.get_queues(self.role)
         return queues or set()
 

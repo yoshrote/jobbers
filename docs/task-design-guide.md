@@ -169,6 +169,84 @@ short tasks — it adds Cleaner bookkeeping for no benefit.
 
 ---
 
+## Handling failures
+
+By default a Task that fails permanently -- `FAILED` after its retries, or `STALLED`,
+`CANCELLED`, `DROPPED` -- **halts its path**. Nothing after it runs, anything waiting on it
+(a fan-in, a fan-out's collector) keeps waiting, and the DAG run reports `failed` or
+`partial_failure` and stays resumable: fix the cause, `POST /dags/{dag_run_id}/resume`, and only
+the stuck tasks run again. There are no error callbacks. That default is usually right: a
+collector over 99 of 100 records is wrong in a way nothing downstream can detect.
+
+When a step *should* carry on past a failure, the Task handles it itself and says what happened
+in its results. Its successor, collector or router then decides what that means.
+
+### Report an outcome on the last attempt
+
+Re-raise while a retry is left, so the retry policy still applies; catch only on the last
+attempt. `task.is_final_attempt()` is true when a failure now would not be retried.
+
+```python
+from jobbers.context import get_current_task
+
+@register_task(name="fetch_quote", max_retries=3, expected_exceptions=(ConnectionError,),
+               retry_delay=5, backoff_strategy=BackoffStrategy.EXPONENTIAL_JITTER)
+async def fetch_quote(symbol: str) -> dict:
+    task = get_current_task()
+    try:
+        return {"ok": True, "price": await quotes.get(symbol)}
+    except ConnectionError as exc:
+        if not task.is_final_attempt():
+            raise                       # retried, as configured
+        return {"ok": False, "error": str(exc)}
+```
+
+The exception must be in `expected_exceptions` for the earlier attempts to be retried at all; an
+unexpected exception fails the Task at once.
+
+### Sort parents in a collector
+
+A collector reads every arm's outcome and decides what the whole fan-out amounts to:
+
+```python
+@register_task(name="summarise_quotes")
+async def summarise_quotes(
+    oks: Annotated[list[bool], FromParent("ok", many=True)],
+) -> dict:
+    task = get_current_task()
+    results = (await task.parent_results()).values()   # no ordering guarantee
+    failed = [r["error"] for r in results if not r["ok"]]
+    if len(failed) > len(oks) // 2:
+        raise QuoteOutage(f"{len(failed)} of {len(oks)} quotes failed")   # halt the run
+    return {"priced": len(oks) - len(failed), "failed": failed}
+```
+
+Raising here is still available: the collector can turn "too many arms came up short" back into a
+halt.
+
+### Fall back inside a router
+
+A router that fails halts too (its placeholder is `FAILED` and resumable). For a fallback, the
+router returns its fallback candidate itself. The candidate still has to be one the diagram
+declares:
+
+```python
+@register_router(name="route_by_region")
+def route_by_region(results: dict) -> str | RouteTo:
+    region = results.get("region")
+    if region not in ("us", "eu"):
+        return RouteTo("manual_review")   # declared: R --> M["manual_review"]
+    return RouteTo("process", queue=region)
+```
+
+### What handling a failure costs
+
+A caught failure ends `COMPLETED`. It does not reach the DLQ, does not mark the run failed, and
+cannot be resumed. If it needs to be visible, put it in the results (as above) and log it or emit a
+metric. Only catch what the rest of the DAG can make sense of; everything else should halt.
+
+---
+
 ## Concurrency: which knob to use
 
 See [resource-management.md](resource-management.md) for full detail. Quick
@@ -204,6 +282,9 @@ unrelated fast tasks sharing a queue.
       `dag_run_id`) where the downstream API supports one?
 - [ ] Does a slow/external-dependency step live on its own queue, separate
       from fast/local steps, so it can carry its own concurrency/rate limits?
+- [ ] Should a failure here halt the run (the default), or does a step handle it and report
+      an outcome? If it handles it, does it re-raise until `is_final_attempt()`, and does the
+      successor check the outcome?
 - [ ] For fan-in nodes (`DAGNode.merge`), do `FromParent` params use
       `many=True`? (Enforced at construction time via
       `FanInCardinalityError` — see [dag-composition.md](dag-composition.md).)

@@ -33,7 +33,7 @@ from typing_extensions import Protocol
 
 if TYPE_CHECKING:
     import datetime as dt
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
     from typing import Any
 
     from ulid import ULID
@@ -210,8 +210,12 @@ class TaskSubmitProtocol(Protocol):  # pragma: no cover
         """Check the sliding rate-limit window and enqueue only if under the limit."""
         ...
 
-    async def get_next_task(self, queues: set[str], pop_timeout: int = 0) -> Task | None:
-        """Blocking pop the next task from any of the given queues.  Returns None on timeout."""
+    async def get_next_task(self, queues: Sequence[str], pop_timeout: int = 0) -> Task | None:
+        """
+        Blocking pop of the next task, trying ``queues`` in the order given.
+
+        The first queue with a task gives its oldest one. Returns None on timeout.
+        """
         ...
 
     async def clean_rate_limiter(
@@ -322,16 +326,6 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     # collector's parents are the tasks that ended each instance (its "terminals"). Only
     # tasks *inside* a fan-out arm have a scope; the top level of a run is tracked by the
     # run's own pending set, so none of these are called with a None scope.
-    async def get_dag_run_tracking_version(self, dag_run_id: ULID) -> int | None:
-        """
-        Return the run's tracking version, written when the run was created.
-
-        ``None`` when the run has no version recorded -- it predates versioning, or is not
-        registered at all. Callers go through ``StateManager.require_scope_tracking``, which
-        treats that as an error rather than guessing at a legacy path.
-        """
-        ...
-
     async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None) -> None:
         """
         Record a dispatching fan-out: its open-instance count, and one scope per instance.
@@ -350,21 +344,16 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         task_ids: list[ULID],
         *,
         registrant: ULID | None,
-        fired_by: ULID | None = None,
     ) -> None:
         """
         Mark *task_ids* pending in *scope_id*. Called before they are submitted.
 
         *registrant* is the task that spawned them; it is marked as having a successor so
-        that its own close does not record it as a terminal. ``None`` for error callbacks,
-        whose source failed and never closes.
-
-        *fired_by* is set for an error callback: the failed task whose failure fired it. A
-        terminal recorded for such a task is dropped again when that source is retried
-        (``reopen_scope_task``).
+        that its own close does not record it as a terminal. ``None`` when nothing in the
+        scope spawned them (a fan-out's arm roots).
 
         Idempotent per task while it is pending. A task that already closed in the scope
-        is pending again -- an error handler re-fired by a second failure.
+        is pending again.
         """
         ...
 
@@ -402,9 +391,8 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         """
         Prepare a stuck task in *scope_id* to be retried by a resume.
 
-        Drops the terminals recorded for error callbacks it fired (they stop being the
-        arm's outputs once the failure is being retried) and clears any registrant mark
-        left from its failed attempt. The task itself never closed, so it is still pending.
+        Clears any registrant mark left from its failed attempt. The task itself never
+        closed, so it is still pending.
         """
         ...
 
@@ -516,12 +504,12 @@ class TaskQueueProtocol(Protocol):  # pragma: no cover
         """Enqueue task_id into queue with the given score.  Returns False if already queued (NX)."""
         ...
 
-    async def get_next_task_id(self, queues: set[str], pop_timeout: int = 0) -> tuple[ULID, str] | None:
+    async def get_next_task_id(self, queues: Sequence[str], pop_timeout: int = 0) -> tuple[ULID, str] | None:
         """
-        Blocking pop from any of the given queues.  Returns (task_id, queue_name) or None.
+        Blocking pop, trying ``queues`` in the order given.  Returns (task_id, queue_name) or None.
 
-        Within a queue, the lowest score comes out first. Which queue is popped from is
-        not prioritised: ``queues`` is a set.
+        Within a queue, the lowest score comes out first; across queues, the first in
+        ``queues`` with a task wins.
         """
         ...
 
@@ -564,6 +552,16 @@ class TaskSchedulerProtocol(Protocol):  # pragma: no cover
     ) -> list[tuple[Task, dt.datetime]]: ...
 
     async def recover_orphans(self, now: dt.datetime) -> None: ...
+
+    async def scheduled_queues(self) -> set[str]:
+        """
+        Return every queue holding at least one scheduled task, configured or not.
+
+        Unlike every other read here this does not go through ``get_all_queues``, so it
+        also finds the scheduled work of a queue that was deleted: the Scheduler and
+        ``/scheduled-tasks`` enumerate by configured queue and can no longer see it.
+        """
+        ...
 
 
 # ---------------------------------------------------------------------------

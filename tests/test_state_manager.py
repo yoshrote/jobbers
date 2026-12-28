@@ -6,6 +6,8 @@ from collections import defaultdict
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from ulid import ULID
 
 from jobbers import registry
@@ -13,11 +15,14 @@ from jobbers.adapters.redis import (
     RedisCancellationBus,
     RedisCronDAGScheduler,
     RedisDeadQueue,
+    RedisRoutingBackend,
     RedisRoutingNotifications,
     RedisTaskScheduler,
 )
 from jobbers.adapters.sql import SQLQueueConfigAdapter, SQLRoutingBackend
+from jobbers.adapters.static import StaticRoutingBackend
 from jobbers.constants import RERUN_ROUTER_TASK
+from jobbers.migrations.runner import run_migrations
 from jobbers.models.cron_dag import ConcurrencyPolicy, CronDAGEntry
 from jobbers.models.dag import DAGNode, DagRunStatus, DAGTaskSpec, FanInCallback
 from jobbers.models.queue_config import QueueConfig, RatePeriod
@@ -31,9 +36,10 @@ from jobbers.state_manager import (
     StateManager,
     TaskException,
     TaskRateLimitedError,
-    UnsupportedDagRunTrackingError,
+    UnknownQueueError,
     UserCancellationError,
 )
+from jobbers.utils.mermaid_dag import parse_mermaid_dag
 from tests.conftest import DummyCronDAGScheduler, DummyTaskSubmit
 
 FROZEN_TIME = dt.datetime.fromisoformat("2021-01-01T00:00:00+00:00")
@@ -128,7 +134,7 @@ async def test_concurrency_limits_no_limits(rate_limiter):
     }
 
     result = await rate_limiter.concurrency_limits(task_queues, current_tasks_by_queue)
-    assert result == {"queue1", "queue2"}
+    assert set(result) == {"queue1", "queue2"}
 
 
 @pytest.mark.asyncio
@@ -143,7 +149,7 @@ async def test_concurrency_limits_with_limits(state_manager, rate_limiter):
     }
 
     result = await rate_limiter.concurrency_limits(task_queues, current_tasks_by_queue)
-    assert result == {"queue2"}
+    assert result == ["queue2"]
 
 
 @pytest.mark.asyncio
@@ -155,7 +161,7 @@ async def test_concurrency_limits_max_concurrent_zero_is_unlimited(state_manager
     current_tasks_by_queue = {"queue1": {ULID(), ULID(), ULID()}}
 
     result = await rate_limiter.concurrency_limits(task_queues, current_tasks_by_queue)
-    assert result == {"queue1"}
+    assert result == ["queue1"]
 
 
 @pytest.mark.asyncio
@@ -167,7 +173,7 @@ async def test_concurrency_limits_empty_queues(state_manager, rate_limiter):
     current_tasks_by_queue = defaultdict(set)
 
     result = await rate_limiter.concurrency_limits(task_queues, current_tasks_by_queue)
-    assert result == {"queue1", "queue2"}
+    assert set(result) == {"queue1", "queue2"}
 
 
 # ── clean ─────────────────────────────────────────────────────────────────────
@@ -3129,26 +3135,6 @@ async def test_record_terminal_task_writes_nothing_when_the_transaction_fails(st
 
 
 @pytest.mark.asyncio
-async def test_record_terminal_task_degraded_outcome_is_registered_closed(state_manager_real_ta):
-    """A non-stuck placeholder registers already closed and reports the outcome it was given."""
-    dag_run_id = ULID1
-    anchor = Task(id=ULID.from_str("01JQC31AJP7TSA9X8AEP64XG09"), name="my_task", queue="default")
-    anchor.dag_run_id = dag_run_id
-    await state_manager_real_ta.submit_tasks_batch([anchor])
-
-    placeholder = _placeholder_task(dag_run_id, status=TaskStatus.COMPLETED)
-    await state_manager_real_ta.record_terminal_task(placeholder, outcome="degraded")
-
-    detail = await state_manager_real_ta.task_state.get_dag_run(dag_run_id)
-    assert detail is not None
-    assert detail.status == DagRunStatus.DEGRADED
-    # Registered closed, so there is nothing pending left to move.
-    assert await state_manager_real_ta.task_state.close_dag_run_task(dag_run_id, placeholder.id) == -1
-    # COMPLETED is not stuck, so no DLQ entry regardless of the SAVE policy.
-    assert await state_manager_real_ta.dead_queue.get_by_ids([str(placeholder.id)]) == []
-
-
-@pytest.mark.asyncio
 async def test_record_terminal_task_saga_mode_still_records_everything(saga_state_manager):
     """Without an atomic adapter the same four writes happen sequentially, blob first."""
     dag_run_id = ULID1
@@ -3160,55 +3146,6 @@ async def test_record_terminal_task_saga_mode_still_records_everything(saga_stat
     assert saga_state_manager.task_state.registered_dag_run_tasks == [(dag_run_id, placeholder.id, False)]
     dlq = await saga_state_manager.dead_queue.get_by_ids([str(placeholder.id)])
     assert len(dlq) == 1
-
-
-# ── DAG run tracking version ──────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_scope_operations_proceed_for_a_run_on_the_current_tracking_version(state_manager_real_ta):
-    sm = state_manager_real_ta
-    task = Task(id=ULID1, name="t", queue="default", dag_run_id=ULID2, submitted_at=FROZEN_TIME)
-    await sm.submit_tasks_batch([task])
-
-    await sm.require_scope_tracking(ULID2)  # does not raise
-    assert ULID2 in sm._tracked_runs, "checked once per process, then cached"
-
-
-@pytest.mark.asyncio
-async def test_a_run_with_no_tracking_version_is_an_error(state_manager_real_ta):
-    """Absent is not "assume the current scheme": there is no legacy path to fall back to."""
-    sm = state_manager_real_ta
-    with pytest.raises(UnsupportedDagRunTrackingError, match="no tracking version"):
-        await sm.require_scope_tracking(ULID())
-    with pytest.raises(UnsupportedDagRunTrackingError):
-        await sm.close_scope_task(ULID(), ULID(), ULID1, terminal_id=ULID1)
-
-
-@pytest.mark.asyncio
-async def test_a_run_on_an_unknown_tracking_version_is_an_error(redis, state_manager_real_ta):
-    sm = state_manager_real_ta
-    task = Task(id=ULID1, name="t", queue="default", dag_run_id=ULID2, submitted_at=FROZEN_TIME)
-    await sm.submit_tasks_batch([task])
-    await redis.hset(sm.task_state.DAG_RUN_META(dag_run_id=ULID2), "tracking_version", 99)
-
-    with pytest.raises(UnsupportedDagRunTrackingError, match="version 99"):
-        await sm.require_scope_tracking(ULID2)
-
-
-@pytest.mark.asyncio
-async def test_a_fanout_that_starts_its_own_run_skips_the_check(state_manager_real_ta):
-    """The run does not exist yet; its arms create it, on the current version."""
-    from jobbers.models.dag import FanoutInit, FanoutInstance
-
-    sm = state_manager_real_ta
-    fanout = FanoutInit(
-        fanout_id=ULID(),
-        parent_scope_id=None,
-        registrant=ULID1,
-        instances=(FanoutInstance(scope_id=ULID(), item_index=0, root_task_id=ULID()),),
-    )
-    await sm.init_fanout(ULID(), fanout, new_run=True)  # does not raise
 
 
 # ── cancel_queued_tasks (the Cleaner's --cancel-queued-tasks) ─────────────────
@@ -3373,6 +3310,271 @@ async def test_paused_queue_does_not_block_other_queues(state_manager_real_ta):
     popped = await sm.get_next_task({"default", "other"}, pop_timeout=1)
     assert popped is not None
     assert popped.queue == "other"
+
+
+# ── every queue a DAG names must exist ────────────────────────────────────────
+
+_MISSING_QUEUE_DAGS = {
+    "a successor": 'A["t"] -->|missing| B["t"]',
+    "a join": 'A["t"] --> J["t"]\n    B["t"] -->|missing| J',
+    "a router candidate": 'A["t"] --> R{"r"}\n    R -->|missing| B["t"]\n    R --> C["t"]',
+    "a fan-out arm": 'A["t"] ==>|missing| X["t"]\n    X --o C["t"]',
+    "a per-item router candidate": (
+        'A["t"] ==> R{"r"}\n    R -->|missing| X["t"]\n    R --> Y["t"]\n    X --o C["t"]\n    Y --o C'
+    ),
+    "a collector": 'A["t"] ==> X["t"]\n    X --o|missing| C["t"]',
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", sorted(_MISSING_QUEUE_DAGS))
+async def test_submit_dag_rejects_a_dag_naming_a_missing_queue_anywhere(real_sm, where):
+    """Any node that could run is checked, and nothing is written when one is missing."""
+    roots = parse_mermaid_dag("flowchart TD\n    " + _MISSING_QUEUE_DAGS[where])
+
+    with pytest.raises(UnknownQueueError, match="missing"):
+        await real_sm.submit_dag(*roots, name="t")
+
+    for root in roots:
+        assert await real_sm.task_state.get_task(root.id) is None
+    assert await real_sm.task_submit.get_next_task(["default"], pop_timeout=1) is None
+
+
+@pytest.mark.asyncio
+async def test_submit_dag_accepts_a_dag_whose_queues_all_exist(real_sm):
+    await real_sm.routing.save_queue_config(QueueConfig(name="present"))
+    roots = parse_mermaid_dag('flowchart TD\n    A["t"] -->|present| B["t"]')
+
+    _, (task,) = await real_sm.submit_dag(*roots, name="t")
+
+    assert task.status == TaskStatus.SUBMITTED
+
+
+@pytest.mark.asyncio
+async def test_a_cron_run_whose_queue_was_deleted_is_skipped_and_rescheduled(redis, state_manager):
+    """The queue went away after the entry was saved: no task is submitted, the entry still advances."""
+    spec = DAGTaskSpec(name="my_job", queue="gone")
+    entry = CronDAGEntry(name="daily", cron_expr="0 0 * * *", dag_spec=spec)
+
+    await state_manager.dispatch_cron_dag(entry, FROZEN_TIME)
+
+    assert state_manager.task_state._store == {}
+    assert (
+        await redis.zscore("cron-schedule", bytes(entry.id))
+        == (FROZEN_TIME + dt.timedelta(days=1)).timestamp()
+    )
+
+
+# ── what deleting a queue would strand ────────────────────────────────────────
+
+
+async def _put(sm, queue: str, status: TaskStatus) -> Task:
+    task = Task(id=ULID(), name="t", queue=queue, submitted_at=FROZEN_TIME)
+    task.status = status
+    if status == TaskStatus.SUBMITTED:
+        await sm.task_submit.submit_task(task)
+    else:
+        await sm.task_state.save_task(task)
+        if status == TaskStatus.STARTED:
+            task.heartbeat_at = FROZEN_TIME
+            await sm.task_state.update_task_heartbeat(task)
+        if status == TaskStatus.SCHEDULED:
+            await sm.task_scheduler.add(task, FROZEN_TIME + dt.timedelta(days=1))
+    return task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "label"),
+    [(TaskStatus.SUBMITTED, "queued"), (TaskStatus.STARTED, "running"), (TaskStatus.SCHEDULED, "scheduled")],
+)
+async def test_queue_work_remaining_names_each_kind_of_work(real_sm, status, label):
+    await real_sm.routing.save_queue_config(QueueConfig(name="busy"))
+    await _put(real_sm, "busy", status)
+
+    assert await real_sm.queue_work_remaining("busy") == [label]
+    assert await real_sm.queue_work_remaining("default") == []
+
+
+@pytest.mark.asyncio
+async def test_finished_and_dead_lettered_work_does_not_hold_a_queue(real_sm):
+    await real_sm.routing.save_queue_config(QueueConfig(name="done"))
+    for status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+        await _put(real_sm, "done", status)
+
+    assert await real_sm.queue_work_remaining("done") == []
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_queue_with_scheduled_tasks_is_reported_stranded(real_sm, caplog):
+    await real_sm.routing.save_queue_config(QueueConfig(name="retired"))
+    await _put(real_sm, "retired", TaskStatus.SCHEDULED)
+    await _put(real_sm, "default", TaskStatus.SCHEDULED)
+    assert await real_sm.stranded_scheduled_queues() == set()
+
+    await real_sm.routing.delete_queue("retired")
+
+    assert await real_sm.stranded_scheduled_queues() == {"retired"}
+    with caplog.at_level(logging.WARNING, logger="jobbers.state_manager"):
+        await real_sm.clean(report_stranded_scheduled=True)
+    assert "Queue 'retired' was deleted but still holds scheduled tasks" in caplog.text
+
+
+# ── the default queue and role ────────────────────────────────────────────────
+
+
+@pytest.fixture(params=["redis", "sql"])
+def sm_with_routing(request, state_manager_real_ta, redis, session_factory):
+    """Return a StateManager over a real, writable routing backend, starting empty."""
+    sm = state_manager_real_ta
+    sm.routing = (
+        RedisRoutingBackend(redis) if request.param == "redis" else SQLRoutingBackend(session_factory)
+    )
+    sm.get_queue_config = sm.routing.get_queue_config
+    return sm
+
+
+@pytest.mark.asyncio
+async def test_ensure_default_queue_creates_the_queue_and_role_on_an_empty_backend(sm_with_routing):
+    sm = sm_with_routing
+    assert await sm.routing.get_queue_config("default") is None
+
+    await sm.ensure_default_queue()
+
+    assert await sm.routing.get_queue_config("default") == QueueConfig(name="default")
+    assert await sm.routing.get_queues("default") == {"default"}
+
+
+@pytest.mark.asyncio
+async def test_ensure_default_queue_never_overwrites_an_edited_queue_or_role(sm_with_routing):
+    sm = sm_with_routing
+    edited = QueueConfig(name="default", max_concurrent=3, priority=2)
+    await sm.routing.create_queue_config(edited)
+    await sm.routing.create_queue_config(QueueConfig(name="other"))
+    await sm.routing.create_role("default", {"default", "other"})
+
+    await sm.ensure_default_queue()
+
+    assert await sm.routing.get_queue_config("default") == edited
+    assert await sm.routing.get_queues("default") == {"default", "other"}
+
+
+@pytest_asyncio.fixture(params=["redis", "sql"])
+async def pooled_routing(request, redis, tmp_path):
+    """
+    Yield a writable routing backend whose concurrent sessions are really separate.
+
+    SQL runs on a file-backed SQLite here: the in-memory engine the other fixtures use
+    shares one connection between sessions, so one session's rollback undoes another's
+    insert, and a race on it tests the harness, not the backend.
+    """
+    if request.param == "redis":
+        yield RedisRoutingBackend(redis)
+        return
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'routing.db'}")
+    await run_migrations(engine)
+    yield SQLRoutingBackend(async_sessionmaker(engine, expire_on_commit=False))
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_startups_both_succeed(state_manager_real_ta, pooled_routing):
+    """A Manager and a Worker starting together each try to create; one wins, neither fails."""
+    sm = state_manager_real_ta
+    sm.routing = pooled_routing
+    sm.get_queue_config = sm.routing.get_queue_config
+
+    await asyncio.gather(sm.ensure_default_queue(), sm.ensure_default_queue())
+
+    assert await sm.routing.get_queue_config("default") == QueueConfig(name="default")
+    assert await sm.routing.get_queues("default") == {"default"}
+
+
+@pytest.mark.asyncio
+async def test_ensure_default_queue_leaves_a_static_backend_alone(state_manager_real_ta):
+    """The static backend is read-only; its config decides, even one with no default queue."""
+    sm = state_manager_real_ta
+    sm.routing = StaticRoutingBackend(queues=[QueueConfig(name="only")], roles={"workers": {"only"}})
+    sm.get_queue_config = sm.routing.get_queue_config
+
+    await sm.ensure_default_queue()
+
+    assert await sm.routing.get_queue_config("default") is None
+
+
+# ── queue priority ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_concurrency_limits_orders_queues_by_priority_highest_first(state_manager, rate_limiter):
+    for name, priority in (("low", -1), ("mid", 0), ("high", 5)):
+        await state_manager.routing.save_queue_config(QueueConfig(name=name, priority=priority))
+    current = {"low": set(), "mid": set(), "high": set()}
+
+    assert await rate_limiter.concurrency_limits({"low", "mid", "high"}, current) == ["high", "mid", "low"]
+
+
+@pytest.mark.asyncio
+async def test_concurrency_limits_rotates_queues_of_equal_priority(state_manager, rate_limiter):
+    """Each call moves the next queue of a tie to the front; a higher tier stays ahead of all of them."""
+    await state_manager.routing.save_queue_config(QueueConfig(name="top", priority=1))
+    for name in ("a", "b", "c"):
+        await state_manager.routing.save_queue_config(QueueConfig(name=name))
+    current = {q: set() for q in ("top", "a", "b", "c")}
+    queues = {"top", "a", "b", "c"}
+
+    orders = [await rate_limiter.concurrency_limits(queues, current) for _ in range(4)]
+
+    assert orders == [
+        ["top", "a", "b", "c"],
+        ["top", "b", "c", "a"],
+        ["top", "c", "a", "b"],
+        ["top", "a", "b", "c"],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_full_high_priority_queue_falls_through_to_a_lower_one(state_manager, rate_limiter):
+    await state_manager.routing.save_queue_config(QueueConfig(name="high", priority=1, max_concurrent=1))
+    await state_manager.routing.save_queue_config(QueueConfig(name="low"))
+    current = {"high": {ULID()}, "low": set()}
+
+    assert await rate_limiter.concurrency_limits({"high", "low"}, current) == ["low"]
+
+
+@pytest.mark.asyncio
+async def test_a_worker_pops_its_highest_priority_queue_first(real_sm):
+    """On a real backend: the high-priority queue's task comes out first even though it is newer."""
+    await real_sm.routing.save_queue_config(QueueConfig(name="low"))
+    await real_sm.routing.save_queue_config(QueueConfig(name="high", priority=10))
+    older = Task(id=ULID(), name="t", queue="low", submitted_at=FROZEN_TIME)
+    newer = Task(id=ULID(), name="t", queue="high", submitted_at=FROZEN_TIME + dt.timedelta(minutes=1))
+    for task in (older, newer):
+        task.status = TaskStatus.SUBMITTED
+        await real_sm.task_submit.submit_task(task)
+
+    first = await real_sm.get_next_task({"low", "high"}, pop_timeout=1)
+    second = await real_sm.get_next_task({"low", "high"}, pop_timeout=1)
+
+    assert first is not None
+    assert first.id == newer.id
+    assert second is not None
+    assert second.id == older.id
+
+
+@pytest.mark.asyncio
+async def test_queues_of_equal_priority_take_turns(real_sm):
+    """Two equal queues each holding two tasks are drained alternately, not one queue at a time."""
+    for name in ("a", "b"):
+        await real_sm.routing.save_queue_config(QueueConfig(name=name))
+    for i, queue in enumerate(("a", "a", "b", "b")):
+        task = Task(id=ULID(), name="t", queue=queue, submitted_at=FROZEN_TIME + dt.timedelta(seconds=i))
+        task.status = TaskStatus.SUBMITTED
+        await real_sm.task_submit.submit_task(task)
+
+    popped = [await real_sm.get_next_task({"a", "b"}, pop_timeout=1) for _ in range(4)]
+
+    assert [t.queue for t in popped if t] == ["a", "b", "a", "b"]
 
 
 # ── multi-root DAGs on rate-limited queues ────────────────────────────────────

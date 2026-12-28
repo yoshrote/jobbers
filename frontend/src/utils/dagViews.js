@@ -7,15 +7,15 @@
  *
  * Three views:
  *
- *   PLAN       the DAG as submitted. Every router candidate and every error path.
+ *   PLAN       the DAG as submitted. Every router candidate.
  *   SUMMARY    how the run went, one node per plan node. A fan-out arm is drawn once and
  *              each node carries the aggregate status of its instances. Router candidates
- *              that were not taken, and error/degraded paths that never fired, are hidden.
+ *              that were not taken are hidden.
  *   EXECUTION  as SUMMARY, but each fan-out arm instance is drawn as its own subgraph.
  *
  * In SUMMARY and EXECUTION an unconditional node that has not run yet is still drawn,
- * uncoloured; only conditional nodes (router candidates, error and degraded paths) wait
- * for a task before they appear.
+ * uncoloured; only conditional nodes (router candidates) wait for a task before they
+ * appear.
  *
  * Placing tasks is exact. A task outside any fan-out arm has its plan node's id. An arm
  * instance is a fresh copy of its arm template -- same shape, new ids -- and its root task
@@ -35,16 +35,14 @@ const START_ID = 'start'
 // `|queue|` for an edge into a node on `queue`; nothing for the default queue.
 const queueLabel = (queue) => (queue && queue !== 'default' ? `|${queue}|` : '')
 
-// Edge kinds a node's visibility propagates along. The rest -- router_choice, error,
-// degraded -- are conditional: their target appears only once a task exists for it.
+// Edge kinds a node's visibility propagates along. The rest -- router_choice -- are
+// conditional: their target appears only once a task exists for it.
 const UNCONDITIONAL = new Set(['chain', 'router'])
 
 const ARROWS = {
   chain: '-->',
   router: '-->',
   router_choice: '-->',
-  error: '-.->',
-  degraded: '-.->',
   fan_out: '==>',
   collect: '--o',
 }
@@ -65,7 +63,7 @@ const STATUS_CLASS = {
 
 // Worst first: the class a node with several instances takes.
 const CLASS_SEVERITY = [
-  'status_error', 'status_active', 'status_scheduled', 'status_cancelled', 'status_degraded', 'status_done',
+  'status_error', 'status_active', 'status_scheduled', 'status_cancelled', 'status_done', 'router',
 ]
 
 // Status order inside an aggregate label: the ones worth noticing first.
@@ -79,15 +77,15 @@ export const CLASS_DEFS = [
   '    classDef status_scheduled fill:#fff3cd,stroke:#ffc107,color:#000',
   '    classDef status_cancelled fill:#e2e3e5,stroke:#6c757d,color:#000',
   '    classDef status_active    fill:#cce5ff,stroke:#0d6efd,color:#000',
-  '    classDef status_degraded  fill:#fef3c7,stroke:#d97706,color:#000',
   '    classDef router           fill:#E6D7FF,stroke:#7A4FBF,color:#000',
 ].join('\n')
 
-// A placeholder carries the router node's own id, so its status colours the rhombus -- but a
-// COMPLETED one means the '-.->' degraded path was taken, not that the routing succeeded,
-// so it must not go green.
+// A placeholder carries the router node's own id, so its status colours the rhombus. A
+// COMPLETED one is a routing that was resumed and succeeded: the rhombus goes back to plain
+// router purple, as for any router that resolved -- the thing that went green is the
+// candidate it picked.
 export function nodeClass(task) {
-  if (task.name === RERUN_ROUTER_TASK && task.status === 'completed') return 'status_degraded'
+  if (task.name === RERUN_ROUTER_TASK && task.status === 'completed') return 'router'
   return STATUS_CLASS[task.status] ?? 'status_active'
 }
 
@@ -145,7 +143,7 @@ const labelHead = (node) => (node.version ? `${node.name}@${node.version}` : nod
  * Returns `{nodes, edges, out, roots, topLevel, fanouts, armOf, specOf}`:
  *   - `nodes`: Map id -> {id, kind: 'task'|'router', label, name, version, queue}
  *   - `edges`: [{src, dst, kind, arrow}], kind one of chain | router | router_choice |
- *     error | degraded | fan_out | collect
+ *     fan_out | collect
  *   - `fanouts`: Map dispatcher id -> {dispatcher, router, entries, collector, members}.
  *     `router` is a per-item rhombus (`D ==> R`), which sits beside the dispatcher, not in
  *     the arm; `entries` are the arm roots (or the rhombus's candidates); `members` are the
@@ -156,7 +154,7 @@ const labelHead = (node) => (node.version ? `${node.name}@${node.version}` : nod
  *   - `specOf`: Map task node id -> its spec, for pairing arm instances with templates.
  *
  * Edges are drawn the way the backend generator draws them: an arm's leaves join its
- * collector with `--o`, and an error handler is never an arm leaf.
+ * collector with `--o`.
  */
 export function buildPlan(...rootSpecs) {
   const nodes = new Map()
@@ -199,12 +197,6 @@ export function buildPlan(...rootSpecs) {
     visited.add(s.id)
     addTask(s)
     const cbs = s.dag_callbacks ?? []
-    for (const cb of cbs) {
-      if (cb.error_callback) {
-        addEdge(s.id, cb.error_callback.id, 'error')
-        walk(cb.error_callback, null)
-      }
-    }
     const successors = cbs.filter((cb) => cb.type === 'simple' || cb.type === 'fan_in')
     const routers = cbs.filter((cb) => cb.type === 'router')
     const fanouts = cbs.filter((cb) => cb.type === 'dynamic_fanout')
@@ -218,10 +210,6 @@ export function buildPlan(...rootSpecs) {
       for (const c of cb.router.candidates) {
         addEdge(cb.router.id, c.id, 'router_choice')
         walk(c, collector)
-      }
-      if (cb.degraded_callback) {
-        addEdge(cb.router.id, cb.degraded_callback.id, 'degraded')
-        walk(cb.degraded_callback, collector)
       }
     }
     for (const cb of successors) {
@@ -321,7 +309,6 @@ function callbackSig(cb) {
   switch (cb.type) {
     case 'simple':
     case 'fan_in': return `${cb.type}:${specSig(cb.task)}`
-    case 'error': return `error:${specSig(cb.error_callback)}`
     case 'router': return `router:${routerSig(cb.router)}`
     case 'dynamic_fanout':
       return `fanout:${cb.arm_router ? routerSig(cb.arm_router) : specSig(cb.arm_root)}:${specSig(cb.collector)}`
@@ -350,7 +337,6 @@ function pairSpecs(t, inst, nodeOf) {
     if (a && b) pairSpecs(a, b, nodeOf)
   }
   pairBySig(t.dag_callbacks ?? [], inst.dag_callbacks ?? [], callbackSig, (tc, ic) => {
-    optional(tc.error_callback, ic.error_callback)
     switch (tc.type) {
       case 'simple':
       case 'fan_in':
@@ -359,7 +345,6 @@ function pairSpecs(t, inst, nodeOf) {
       case 'router':
         nodeOf.set(ic.router.id, tc.router.id)
         pairBySig(tc.router.candidates, ic.router.candidates, specSig, (a, b) => pairSpecs(a, b, nodeOf))
-        optional(tc.degraded_callback, ic.degraded_callback)
         break
       case 'dynamic_fanout':
         if (tc.arm_router) {
@@ -565,8 +550,7 @@ class RunRenderer {
         const src = this.keyOf(ctx, n)
         const dst = this.keyOf(ctx, e.dst)
         const queue = this.plan.nodes.get(e.dst)?.queue
-        if (e.kind === 'error' || e.kind === 'degraded') this.edge(src, '-.->', dst, queue)
-        else if (e.kind === 'fan_out') this.edge(src, '==>', dst) // dispatcher ==> its rhombus
+        if (e.kind === 'fan_out') this.edge(src, '==>', dst) // dispatcher ==> its rhombus
         else if (e.kind !== 'collect') this.edge(src, '-->', dst, queue)
       }
     }

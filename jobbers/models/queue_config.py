@@ -4,7 +4,7 @@ import re
 from enum import StrEnum
 from typing import Any, Self
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # A queue name must be addressable from a mermaid edge label, so it shares the
 # identifier rule used for task and router names in jobbers/utils/mermaid_dag.py.
@@ -37,16 +37,23 @@ class QueueConfig(BaseModel):
     # SubmissionRateLimiter.concurrency_limits and task_generator.py's
     # filter_by_worker_queue_capacity) into an is-not-None check.
     max_concurrent: int | None = Field(default=10, ge=0)
-    # Rate limiting is {task_number} tasks every {rate_number} {rate_period}
-    #  e.g. 5 tasks every 2 minutes
-    rate_numerator: int | None = None  # Number of tasks to process from this queue
-    rate_denominator: int | None = None  # Number of tasks to rate limit
-    rate_period: RatePeriod | None = None  # Period for rate limiting
+    # Rate limiting is {rate_numerator} tasks every {rate_denominator} {rate_period}s,
+    # e.g. 5 tasks every 2 minutes. All three are set, or none is (_check_rate_fields);
+    # ask is_rate_limited() rather than testing the fields.
+    rate_numerator: int | None = Field(default=None, ge=1)  # Tasks admitted per window
+    rate_denominator: int | None = Field(default=None, ge=1)  # Window length, in rate_periods
+    rate_period: RatePeriod | None = None  # Unit of the window
     # A paused queue holds its work: workers stop taking tasks from it, while submissions,
     # retries and scheduler dispatch keep adding to it, so nothing is rejected and a fan-out
     # mid-dispatch is not broken. Tasks already running finish normally. Unpausing lets
     # workers drain the backlog. Checked pop-side in SubmissionRateLimiter.concurrency_limits.
     paused: bool = False
+    # Pop order across a worker's queues: a worker takes from its highest-priority queue
+    # that has work and room, and only from a lower one when every higher one is empty,
+    # paused or at capacity. Strict, so a saturated high-priority queue with a fast
+    # producer starves lower ones on the workers it shares with them. Queues of equal
+    # priority take turns, one pop each (SubmissionRateLimiter.concurrency_limits).
+    priority: int = 0
 
     @field_validator("name")
     @classmethod
@@ -57,6 +64,20 @@ class QueueConfig(BaseModel):
                 "can be named by a mermaid edge label. Hyphens are not allowed -- use underscores."
             )
         return v
+
+    @model_validator(mode="after")
+    def _check_rate_fields(self) -> Self:
+        rate_fields = (self.rate_numerator, self.rate_denominator, self.rate_period)
+        if any(f is None for f in rate_fields) and any(f is not None for f in rate_fields):
+            raise ValueError(
+                "A rate limit needs all of rate_numerator, rate_denominator and rate_period "
+                "(e.g. 5 tasks every 2 minutes), or none of them for no limit."
+            )
+        return self
+
+    def is_rate_limited(self) -> bool:
+        """Whether a first submit to this queue goes through its rate limiter."""
+        return self.rate_numerator is not None
 
     def period_in_seconds(self) -> int | None:
         """Convert the rate period to seconds."""
@@ -74,8 +95,8 @@ class QueueConfig(BaseModel):
 
     @classmethod
     def from_row(cls, row: Any) -> Self:
-        """Construct from a row (name, max_concurrent, rate_numerator, rate_denominator, rate_period, paused)."""
-        name, max_concurrent, rate_numerator, rate_denominator, rate_period, paused = row
+        """Construct from a row (name, max_concurrent, rate_numerator, rate_denominator, rate_period, paused, priority)."""
+        name, max_concurrent, rate_numerator, rate_denominator, rate_period, paused, priority = row
         return cls(
             name=name,
             max_concurrent=max_concurrent,
@@ -83,4 +104,5 @@ class QueueConfig(BaseModel):
             rate_denominator=rate_denominator,
             rate_period=RatePeriod(rate_period) if rate_period else None,
             paused=bool(paused),
+            priority=priority or 0,
         )

@@ -279,63 +279,18 @@ async def combine(**kwargs):
         ...
 ```
 
-### Error Callbacks
+### Failures
 
-Pass `on_error` to `then()` or `merge()` to submit a task when a node fails **permanently** (all retries exhausted, status `FAILED`):
+There are no error callbacks. A node that fails permanently (`FAILED` after its retries, or
+`STALLED`, `CANCELLED`, `DROPPED`, `CONTINUATION_FAILED`) halts its path: nothing after it runs,
+anything waiting on it (a fan-in, a fan-out's collector) keeps waiting, and the run reports
+`failed` or `partial_failure` and stays [resumable](interacting-with-dags.md#4-resuming-dag-runs).
+Fix the cause and resume the run; only the stuck tasks run again.
 
-```python
-notify = DAGNode("notify_failure", parameters={"channel": "ops-alerts"})
-a.then(b, on_error=notify)
-```
-
-```mermaid
-graph TD
-    A[fetch_data] --> B[process_data]
-    A -.-> E[notify_failure]
-```
-
-The error task receives `parent_ids=[failing_task.id]` so it can inspect the failure. Use `parent_errors()`, not `parent_results()`, to see *why* it failed — a permanently-failed task's `results` stays `{}` (the function raised before returning anything); the error text lives in `errors`:
-
-```python
-@register_task(name="notify_failure")
-async def notify_failure(**kwargs):
-    task = get_current_task()
-    errors = next(iter((await task.parent_errors()).values()), [])
-    last_error = errors[-1] if errors else "unknown error"
-    ...
-```
-
-`parent_results()` is still the right call if the failing task saved partial results via `task.make_result(...)` before raising — the two accessors are independent and can be combined.
-
-Error callbacks only fire on **permanent** failure — tasks still in their retry window do not trigger them.
-
-An error callback does not resolve the failure: the failed task stays `FAILED`, the run
-reports it, and anything waiting on that task, such as a fan-in or a fan-out's collector,
-keeps waiting until the run is resumed. See [When an arm fails](#when-an-arm-fails) for
-why.
-
-For fan-in, a single `on_error` node fires when **any** predecessor fails:
-
-```python
-err = DAGNode("handle_pipeline_error")
-DAGNode.merge(branch_a, branch_b, into=collector, on_error=err)
-```
-
-For a node with no successor to attach it to -- the last step of a DAG or an arm -- use `on_error`:
-
-```python
-a.then(b)
-b.on_error(notify)  # b is a leaf: nothing for on_error= to ride on
-```
-
-`on_error` works on any node; a handler attached both ways runs once.
-
-An error path can branch and join again (`E --> E1; E --> E2; E1 --> K; E2 --> K`): its
-joins are set up each time the path runs, so they work again if the failure recurs after
-a resume. A join cannot mix an error path with other predecessors -- the error path only
-runs if its source fails, so the join could never tell how many parents to wait for.
-
-The error node itself is a plain `DAGNode` and can have its own `then()` chain for multi-step failure handling.
+When a node should carry on past a failure instead, it handles the failure itself: catch the
+error, return a result that says what happened, and let its successor decide what that means.
+[Handling failures](task-design-guide.md#handling-failures) covers the patterns: a last-attempt
+outcome, a collector that sorts its parents, and a router with its own fallback.
 
 ### Dynamic Fan-Out
 
@@ -411,14 +366,10 @@ This is deliberate:
   result. The collector would already have finished, and its successors with it.
   Holding the collector is what lets a resume finish the job the run started.
 
-An error edge does not change this. `X -.-> E` inside an arm runs `E` when `X` fails, for
-alerting or cleanup, but the arm is still failed and the collector still waits. An error
-callback *handles* a failure; it does not *end* it. There is no way to skip a failed arm
-and run the collector anyway. If the run should not continue, cancel it.
-
-When the resumed task succeeds, the error handler stops being part of that arm's output:
-the collector receives the results of the arm's real last step, not the handler's. If the
-task fails again, the handler runs again.
+There is no way to skip a failed arm and run the collector anyway. If the run should not
+continue, cancel it. If an arm should be allowed to come up short, its tasks handle their own
+failures and report them in their results, so the arm completes and the collector sees what
+happened; see [Handling failures](task-design-guide.md#handling-failures).
 
 #### What the collector receives
 
@@ -537,8 +488,4 @@ For fan-in collectors (static or dynamic), `parent_results()` returns a `dict[UL
 
 ### SQL Task State and Optimistic Dispatch
 
-The SQL task state adapter does not implement the Redis WATCH/MULTI optimistic locking protocol. If you use `TASK_BACKEND=sql`, the scheduler dispatches tasks in saga mode (sequential calls) rather than an atomic pipeline. This means a crash between the state update and the queue push is possible; the Cleaner process reconciles this on its next run.
-
-### FanIn multiple-predecessors failure note
-
-When multiple FanIn predecessors fail concurrently, each will try to submit an error callback task with the same pre-assigned ULID. The first writer wins; subsequent submissions overwrite or conflict depending on the adapter. This is acceptable for the initial implementation — in practice most DAGs have at most one failing predecessor per fan-in. This can be addressed later with a Redis-set guard similar to the fan-in tracking set.
+`SQLTaskState` implements the full atomic protocol with `SELECT ... FOR UPDATE` in place of Redis's WATCH/MULTI, so an all-SQL deployment dispatches scheduled tasks atomically too. Saga mode (sequential writes, reconciled by the Cleaner) applies only when the task state, scheduler and DLQ backends cannot share a transaction.

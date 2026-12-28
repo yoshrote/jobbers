@@ -9,7 +9,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from jobbers.adapters._shared import _SharedRedisTaskSubmitBase
-from jobbers.constants import DAG_RUN_TRACKING_VERSION
 
 if TYPE_CHECKING:
     from redis.asyncio.client import Pipeline, Redis
@@ -36,7 +35,6 @@ _MSGPACK_SUBMIT_SCRIPT = """
         redis.call('HSETNX', KEYS[6], 'status', 'running')
         redis.call('HSETNX', KEYS[6], 'completed', 0)
         redis.call('HSETNX', KEYS[6], 'failed', 0)
-        redis.call('HSETNX', KEYS[6], 'tracking_version', __TRACKING_VERSION__)
     end
     return 1
 """
@@ -75,17 +73,9 @@ _MSGPACK_SUBMIT_RATE_LIMITED_SCRIPT = """
         redis.call('HSETNX', KEYS[7], 'status', 'running')
         redis.call('HSETNX', KEYS[7], 'completed', 0)
         redis.call('HSETNX', KEYS[7], 'failed', 0)
-        redis.call('HSETNX', KEYS[7], 'tracking_version', __TRACKING_VERSION__)
     end
     return enqueued
 """
-
-# A new run's metadata records the tracking version it was created under, so the Lua
-# scripts take it from the one Python constant rather than repeating the number.
-_MSGPACK_SUBMIT_SCRIPT = _MSGPACK_SUBMIT_SCRIPT.replace("__TRACKING_VERSION__", str(DAG_RUN_TRACKING_VERSION))
-_MSGPACK_SUBMIT_RATE_LIMITED_SCRIPT = _MSGPACK_SUBMIT_RATE_LIMITED_SCRIPT.replace(
-    "__TRACKING_VERSION__", str(DAG_RUN_TRACKING_VERSION)
-)
 
 
 class RedisTaskSubmit(_SharedRedisTaskSubmitBase):
@@ -148,4 +138,3 @@ class RedisTaskSubmit(_SharedRedisTaskSubmitBase):
         pipe.hsetnx(meta_key, "status", "running")
         pipe.hsetnx(meta_key, "completed", 0)
         pipe.hsetnx(meta_key, "failed", 0)
-        pipe.hsetnx(meta_key, "tracking_version", DAG_RUN_TRACKING_VERSION)

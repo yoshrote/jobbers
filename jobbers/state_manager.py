@@ -5,7 +5,7 @@ import datetime as dt
 import logging
 import os
 import time
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -16,7 +16,7 @@ from opentelemetry import metrics
 from ulid import ULID
 
 from jobbers import registry
-from jobbers.constants import DAG_RUN_TRACKING_VERSION
+from jobbers.constants import DEFAULT_QUEUE, DEFAULT_ROLE
 from jobbers.models.cron_dag import ConcurrencyPolicy
 from jobbers.models.dag import (
     DAGCancelResult,
@@ -26,14 +26,16 @@ from jobbers.models.dag import (
     DAGResumeResult,
     FanInCallback,
     collect_fan_in_keys,
+    collect_queues,
 )
+from jobbers.models.queue_config import QueueConfig
 from jobbers.models.task import Task, TaskPagination
 from jobbers.models.task_config import DeadLetterPolicy
 from jobbers.models.task_status import TaskStatus
-from jobbers.protocols import CancellationKind
+from jobbers.protocols import CancellationKind, RoutingBackendReadOnlyError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator
 
     from jobbers.models.cron_dag import CronDAGEntry
     from jobbers.models.dag import (
@@ -42,10 +44,10 @@ if TYPE_CHECKING:
         DagRunOutcome,
         DAGRunPagination,
         DAGRunSummary,
+        DAGTaskSpec,
         FanoutInit,
         ScopeCloseResult,
     )
-    from jobbers.models.queue_config import QueueConfig
     from jobbers.protocols import (
         AtomicCronDAGSchedulerProtocol,
         AtomicDagRunProtocol,
@@ -76,9 +78,6 @@ config_refreshes = meter.create_counter("config_refreshes", unit="1")
 # restart.
 CONFIG_POLL_INTERVAL = float(os.environ.get("CONFIG_POLL_INTERVAL", "5.0"))
 
-# How many runs' tracking versions a process remembers having checked
-# (StateManager.require_scope_tracking). A miss costs one read, so this only bounds memory.
-_TRACKED_RUNS_LIMIT = 10_000
 
 # Statuses a cancel handles itself, with no worker to signal.
 _UNSTARTED_STATUSES = frozenset({TaskStatus.SCHEDULED, TaskStatus.SUBMITTED, TaskStatus.UNSUBMITTED})
@@ -88,13 +87,8 @@ _CANCEL_ATTEMPTS = 4
 
 
 def _is_rate_limited(queue_config: QueueConfig | None) -> bool:
-    """Whether a first submit to this queue goes through its rate limiter."""
-    return bool(
-        queue_config
-        and queue_config.rate_numerator
-        and queue_config.rate_denominator
-        and queue_config.rate_period
-    )
+    """Whether a first submit to this queue (if it exists) goes through its rate limiter."""
+    return queue_config is not None and queue_config.is_rate_limited()
 
 
 def _dag_run_uses_fan_in(tasks: list[Task]) -> bool:
@@ -195,12 +189,14 @@ class RateLimitedMultiRootDAGError(TaskException):
     """
 
 
-class UnsupportedDagRunTrackingError(TaskException):
+class UnknownQueueError(TaskException):
     """
-    A DAG run's tracking version is missing or not one this code knows how to track.
+    Raised when a DAG names a queue that does not exist.
 
-    Raised before any arm-scope operation (``StateManager.require_scope_tracking``). A run
-    without a version predates versioned tracking; there is no legacy path for it.
+    Checked over the whole DAG, router candidates and fan-out arms included, before
+    anything is written (``StateManager.check_dag_queues``). A task submitted to a
+    missing queue would wait there forever: no role can poll a queue that does not
+    exist, so nothing ever takes it.
     """
 
 
@@ -233,7 +229,6 @@ class StateManager:
         # Runs whose tracking version has been checked. A run's version never changes once
         # written, so one check per run per process is enough; bounded so a long-lived
         # worker does not grow it without limit.
-        self._tracked_runs: OrderedDict[ULID, None] = OrderedDict()
         self._config_checked_at: float | None = None
         self.submission_limiter = SubmissionRateLimiter(self.get_queue_config)
         self.current_tasks_by_queue: dict[str, set[ULID]] = defaultdict(set)
@@ -381,6 +376,7 @@ class StateManager:
         sweep_in_progress_dag_runs: bool = False,
         cancel_queued_tasks: bool = False,
         clear_scheduled_and_dlq: bool = False,
+        report_stranded_scheduled: bool = False,
     ) -> None:
         """
         Clean up the state manager.
@@ -394,10 +390,20 @@ class StateManager:
         ``completed_task_age`` sweep in the same call sees the cancellations.
         ``clear_scheduled_and_dlq`` does the same for scheduled tasks, through
         ``clear_scheduled_and_dlq``, and also empties the dead letter queue.
+
+        ``report_stranded_scheduled`` changes nothing: it logs a warning for every queue
+        that holds scheduled tasks but no longer exists (``stranded_scheduled_queues``).
         """
         now = dt.datetime.now(dt.UTC)
         queues = set(await self.get_all_queues())
 
+        if report_stranded_scheduled:
+            for stranded in sorted(await self.stranded_scheduled_queues()):
+                logger.warning(
+                    "Queue %r was deleted but still holds scheduled tasks, which will never be "
+                    "dispatched; recreate the queue and add it to a role to release them.",
+                    stranded,
+                )
         if cancel_queued_tasks:
             await self.cancel_queued_tasks(queues)
         if clear_scheduled_and_dlq:
@@ -504,24 +510,25 @@ class StateManager:
         if removed:
             logger.info("Removed %d orphaned DLQ entries", removed)
 
-    async def get_next_task(self, queues: set[str], pop_timeout: int = 0) -> Task | None:
+    async def get_next_task(self, queues: Collection[str], pop_timeout: int = 0) -> Task | None:
         """
         Get the next task from the given queues.
 
-        Within a queue, tasks come out oldest first (by submission time). Which queue
-        is popped from is not prioritised: ``queues`` is a set, so its order is arbitrary.
+        Within a queue, tasks come out oldest first (by submission time). Across queues,
+        the highest ``QueueConfig.priority`` with work goes first, and queues of equal
+        priority take turns (``SubmissionRateLimiter.concurrency_limits``).
         """
         if not queues:
             logger.info("no queues defined")
             return None
 
-        queues = await self.submission_limiter.concurrency_limits(queues, self.current_tasks_by_queue)
-        if not queues:
+        ordered = await self.submission_limiter.concurrency_limits(queues, self.current_tasks_by_queue)
+        if not ordered:
             # Every queue is paused or at capacity. The caller backs off and retries; a
             # multi-key pop with no keys would be an error on Redis.
             return None
 
-        return await self.task_submit.get_next_task(queues, pop_timeout)
+        return await self.task_submit.get_next_task(ordered, pop_timeout)
 
     async def resubmit_dead_tasks(self, tasks: list[Task], reset_retry_count: bool = True) -> list[Task]:
         """Re-enqueue DLQ tasks and remove them from the DLQ in a single atomic transaction."""
@@ -757,6 +764,16 @@ class StateManager:
     async def _dispatch_cron_dag_locked(self, entry: CronDAGEntry, run_at: dt.datetime) -> None:
         """Run dispatch_cron_dag's body while its dispatch lock is held."""
         next_run_at = croniter(entry.cron_expr, run_at).get_next(dt.datetime)
+
+        try:
+            await self.check_dag_queues([entry.dag_spec])
+        except UnknownQueueError as exc:
+            # A queue was deleted after the entry was saved. Submitting would strand the
+            # run's tasks in a queue nothing polls, so this occurrence is skipped, and the
+            # entry is rescheduled so it runs again once the queue is back.
+            logger.error("Cron entry %s (%s) skipped: %s", entry.id, entry.name, exc)
+            await self.cron_dag_scheduler.reschedule(entry.id, next_run_at)
+            return
 
         async with self._concurrency_guard(entry, next_run_at) as stager:
             if stager.skipped:
@@ -1249,12 +1266,7 @@ class StateManager:
         use submit_task() for rate-limited queues, which enforces limits via Lua script.
         The queue_config must be pre-fetched by the caller before building the pipeline.
         """
-        if (
-            queue_config
-            and queue_config.rate_numerator
-            and queue_config.rate_denominator
-            and queue_config.rate_period
-        ):
+        if _is_rate_limited(queue_config):
             raise ValueError(
                 f"Queue '{task.queue}' is rate-limited; use submit_task() instead of stage_submit_task()."
             )
@@ -1318,7 +1330,6 @@ class StateManager:
         fanout: FanoutInit,
         arms: list[Task],
         ttl: int | None,
-        new_run: bool,
     ) -> None:
         """
         Record a fan-out and submit its arms: arm joins, the pre-saved collector, ``init_fanout``, the arms.
@@ -1328,8 +1339,6 @@ class StateManager:
         post-processing checks for it before dispatching again. Sequential otherwise, in
         the order that keeps a scope's registration ahead of its arms' submission.
         """
-        if not new_run:
-            await self.require_scope_tracking(dag_run_id)
         for arm in arms:
             arm.set_status(TaskStatus.SUBMITTED)
         if self._atomic_state is not None:
@@ -1351,50 +1360,10 @@ class StateManager:
         await asyncio.gather(*(self.task_submit.enqueue(t) for t in arms))
 
     # ── Arm-scope tracking ──────────────────────────────────────────────────
-    # Every arm-scope operation goes through the methods below, and each starts with
-    # require_scope_tracking. That is the one place a run's tracking version decides which
-    # tracking logic applies -- add a new version's handling there and in these methods.
+    # Every arm-scope operation goes through the methods below.
 
-    async def require_scope_tracking(self, dag_run_id: ULID) -> None:
-        """
-        Check that *dag_run_id* tracks its fan-outs with the current scheme before touching it.
-
-        ``DAG_RUN_TRACKING_VERSION`` (arm-instance scopes) proceeds to the normal path. A
-        run with no version, or one this code does not know, raises
-        ``UnsupportedDagRunTrackingError``: guessing would mix two tracking schemes in one
-        run. When a second version exists, this is where runs are told apart -- dispatch
-        to that version's logic here rather than spreading version checks through callers.
-        """
-        if dag_run_id in self._tracked_runs:
-            self._tracked_runs.move_to_end(dag_run_id)
-            return
-        version = await self.task_state.get_dag_run_tracking_version(dag_run_id)
-        if version is None:
-            raise UnsupportedDagRunTrackingError(
-                f"DAG run {dag_run_id} has no tracking version; it predates versioned tracking "
-                "and cannot be tracked by this release."
-            )
-        if version != DAG_RUN_TRACKING_VERSION:
-            raise UnsupportedDagRunTrackingError(
-                f"DAG run {dag_run_id} uses tracking version {version}; this release supports "
-                f"version {DAG_RUN_TRACKING_VERSION}."
-            )
-        self._tracked_runs[dag_run_id] = None
-        if len(self._tracked_runs) > _TRACKED_RUNS_LIMIT:
-            self._tracked_runs.popitem(last=False)
-
-    async def init_fanout(
-        self, dag_run_id: ULID, fanout: FanoutInit, *, ttl: int | None = None, new_run: bool = False
-    ) -> None:
-        """
-        Record a dispatching fan-out (see ``TaskStateProtocol.init_fanout``).
-
-        *new_run* is for a fan-out that starts its own run (a dispatcher outside any run):
-        nothing exists to check yet, and the run is created with the current version when
-        its arms are submitted.
-        """
-        if not new_run:
-            await self.require_scope_tracking(dag_run_id)
+    async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, *, ttl: int | None = None) -> None:
+        """Record a dispatching fan-out (see ``TaskStateProtocol.init_fanout``)."""
         await self.task_state.init_fanout(dag_run_id, fanout, ttl=ttl)
 
     async def register_scope_tasks(
@@ -1404,34 +1373,26 @@ class StateManager:
         task_ids: list[ULID],
         *,
         registrant: ULID | None,
-        fired_by: ULID | None = None,
     ) -> None:
         """Mark tasks pending in an arm scope (see ``TaskStateProtocol.register_scope_tasks``)."""
-        await self.require_scope_tracking(dag_run_id)
-        await self.task_state.register_scope_tasks(
-            dag_run_id, scope_id, task_ids, registrant=registrant, fired_by=fired_by
-        )
+        await self.task_state.register_scope_tasks(dag_run_id, scope_id, task_ids, registrant=registrant)
 
     async def close_scope_task(
         self, dag_run_id: ULID, scope_id: ULID, task_id: ULID, *, terminal_id: ULID | None
     ) -> ScopeCloseResult:
         """Close a task in its arm scope (see ``TaskStateProtocol.close_scope_task``)."""
-        await self.require_scope_tracking(dag_run_id)
         return await self.task_state.close_scope_task(dag_run_id, scope_id, task_id, terminal_id=terminal_id)
 
     async def get_fanout_terminals(self, dag_run_id: ULID, fanout_id: ULID) -> list[ULID]:
         """Return a finished fan-out's collector parents (see ``TaskStateProtocol.get_fanout_terminals``)."""
-        await self.require_scope_tracking(dag_run_id)
         return await self.task_state.get_fanout_terminals(dag_run_id, fanout_id)
 
     async def get_scope_fanout(self, dag_run_id: ULID, scope_id: ULID) -> tuple[ULID, int] | None:
         """Return a scope's fan-out and its open instances (see ``TaskStateProtocol.get_scope_fanout``)."""
-        await self.require_scope_tracking(dag_run_id)
         return await self.task_state.get_scope_fanout(dag_run_id, scope_id)
 
     async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
         """Prepare a stuck arm task for a resume (see ``TaskStateProtocol.reopen_scope_task``)."""
-        await self.require_scope_tracking(dag_run_id)
         await self.task_state.reopen_scope_task(dag_run_id, scope_id, task_id)
 
     async def submit_in_scope(
@@ -1439,20 +1400,18 @@ class StateManager:
         tasks: list[Task],
         *,
         registrant: ULID | None,
-        fired_by: ULID | None = None,
         only_new: bool = False,
     ) -> list[Task]:
         """
         Submit tasks that may belong to a fan-out arm, registering them in their scope first.
 
         Every task spawned inside an arm instance goes through here: chain successors,
-        a router's choice, a degraded node, error callbacks. Registering *before*
+        a router's choice, a router placeholder. Registering *before*
         submitting is what makes a scope's pending count safe: a successor that ran and
         closed before it was registered would leave a pending entry nothing ever removes.
 
         *registrant* is the task that spawned them, recorded as having a successor so it
-        is not counted as one of the arm's terminals. *fired_by* is set for error
-        callbacks (see ``TaskStateProtocol.register_scope_tasks``). Tasks with no
+        is not counted as one of the arm's terminals. Tasks with no
         ``scope_id`` -- the top level of a run -- are submitted as-is.
 
         *only_new* (redone post-processing) leaves out tasks already submitted, and does
@@ -1473,9 +1432,7 @@ class StateManager:
                 if t.id in fresh_ids:
                     ids.append(t.id)
         for (dag_run_id, scope_id), ids in by_scope.items():
-            await self.register_scope_tasks(
-                dag_run_id, scope_id, ids, registrant=registrant, fired_by=fired_by
-            )
+            await self.register_scope_tasks(dag_run_id, scope_id, ids, registrant=registrant)
         return await self.submit_tasks_batch(tasks, only_new=only_new)
 
     async def requeue_task(self, task: Task) -> None:
@@ -1637,6 +1594,43 @@ class StateManager:
             await self.bump_config_version()
         return created
 
+    async def unpolled_queue_warning(self, queue_name: str) -> str | None:
+        """
+        Return a warning if no role holds *queue_name*, else ``None``.
+
+        A queue in no role accepts submissions and nothing ever takes them, and the
+        Scheduler, which promotes due tasks only for its own role's queues, never
+        dispatches its scheduled tasks or retries either. Not an error: a new queue is
+        normally created first and added to a role next.
+        """
+        if await self.routing.get_roles_for_queue(queue_name):
+            return None
+        message = (
+            f"No role holds queue {queue_name!r}, so no worker polls it: tasks submitted to it "
+            "wait, and its scheduled tasks and retries are never dispatched, until a role "
+            "that a worker runs includes it."
+        )
+        logger.warning(message)
+        return message
+
+    async def ensure_default_queue(self) -> None:
+        """
+        Create the ``default`` queue, and a ``default`` role polling it, if either is missing.
+
+        Called at Manager and Worker startup. Both creates are atomic and refuse to replace
+        what exists, so concurrent startups are safe and an edited ``default`` queue or
+        role (other limits, other queues) is left as it is. A deleted one comes back on the
+        next startup. The static backend is read-only and ships its own defaults: its
+        config file decides, and nothing is created.
+        """
+        try:
+            if await self.create_queue_config(QueueConfig(name=DEFAULT_QUEUE)):
+                logger.info("Created the %r queue", DEFAULT_QUEUE)
+            if await self.create_role(DEFAULT_ROLE, {DEFAULT_QUEUE}):
+                logger.info("Created the %r role", DEFAULT_ROLE)
+        except RoutingBackendReadOnlyError:
+            return
+
     async def get_queues(self, role: str) -> set[str]:
         """Return the set of queues assigned to a role."""
         return await self.routing.get_queues(role)
@@ -1663,6 +1657,39 @@ class StateManager:
         if created:
             await self.routing_notifications.bump_refresh_tag(role)
         return created
+
+    async def queue_work_remaining(self, queue_name: str) -> list[str]:
+        """
+        Name what still holds work for *queue_name*: any of ``queued``, ``running``, ``scheduled``.
+
+        Checked before deleting a queue (``DELETE /queues/{name}`` refuses unless forced).
+        Each would be stranded by the delete: queued tasks are never popped, a running
+        task's retry lands in the deleted queue, and scheduled tasks vanish from every view
+        that enumerates configured queues -- the Scheduler, ``/scheduled-tasks`` and
+        ``recover_orphans``. Dead-lettered tasks are not counted: they wait for a decision
+        and are not dispatched on their own.
+        """
+        remaining: list[str] = []
+        if await self.task_state.get_all_tasks(
+            TaskPagination(queue=queue_name, status=TaskStatus.SUBMITTED, limit=1)
+        ):
+            remaining.append("queued")
+        # Running means holding a heartbeat entry, as /active-tasks reports it. Plain Redis
+        # cannot list STARTED tasks by status: its task listing reads the queue's set.
+        if await self.task_state.get_active_tasks({queue_name}):
+            remaining.append("running")
+        if queue_name in await self.task_scheduler.scheduled_queues():
+            remaining.append("scheduled")
+        return remaining
+
+    async def stranded_scheduled_queues(self) -> set[str]:
+        """
+        Return queues holding scheduled tasks that no longer exist.
+
+        Those tasks are never dispatched: the Scheduler finds work by configured queue.
+        Recreating the queue (and putting it in a role) makes them visible again.
+        """
+        return await self.task_scheduler.scheduled_queues() - set(await self.get_all_queues())
 
     async def delete_queue(self, queue_name: str) -> None:
         # Invalidate *after* the delete, not before: a concurrent `get_queue_config` on
@@ -1748,14 +1775,17 @@ class StateManager:
         order to build that default) can supply it; every other caller lets this
         method self-generate one exactly as before.
 
+        A DAG naming a queue that does not exist anywhere in it is rejected
+        (``UnknownQueueError``) before anything is written.
+
         A DAG with several roots is rejected (``RateLimitedMultiRootDAGError``) before
         anything is written if any root's queue is rate-limited: the roots are submitted
         one at a time, so the limit could let some through and reject the rest. A
         single root rejected by its rate limit raises ``TaskRateLimitedError`` with
         nothing submitted.
         """
+        await self.check_dag_queues(root.to_spec() for root in roots)
         if len(roots) > 1:
-            await self.refresh_config_if_stale()
             limited = sorted(
                 {root.queue for root in roots if _is_rate_limited(await self.get_queue_config(root.queue))}
             )
@@ -1780,6 +1810,25 @@ class StateManager:
             await self.submit_task(task)
             submitted.append(task)
         return dag_run_id, submitted
+
+    async def check_dag_queues(self, specs: Iterable[DAGTaskSpec]) -> None:
+        """
+        Raise ``UnknownQueueError`` if any queue the DAGs in *specs* can submit to is missing.
+
+        Used by ``submit_dag``, by the cron-DAG routes when an entry is saved, and by
+        cron dispatch, which re-checks because a queue can be deleted after its entry was
+        saved. One cached config read per distinct queue.
+        """
+        await self.refresh_config_if_stale()
+        names = sorted(set().union(*(collect_queues(spec) for spec in specs)))
+        configs = await asyncio.gather(*(self.get_queue_config(q) for q in names))
+        unknown = [q for q, config in zip(names, configs, strict=True) if config is None]
+        if unknown:
+            raise UnknownQueueError(
+                f"Unknown queue(s) {', '.join(unknown)}: no queue with that name exists. Create "
+                "it (POST /queues) and add it to a role that a worker runs before submitting this "
+                "DAG; a queue no role holds is never polled either."
+            )
 
     async def list_dag_runs(self, pagination: DAGRunPagination) -> tuple[list[DAGRunSummary], int]:
         """Return a paginated list of DAG runs ordered by submission time."""
@@ -1846,7 +1895,7 @@ class StateManager:
         close_result = cast("list[int]", results[-1])
         return int(close_result[1])
 
-    async def record_terminal_task(self, task: Task, *, outcome: DagRunOutcome | None = None) -> None:
+    async def record_terminal_task(self, task: Task) -> None:
         """
         Persist a task that was created already in a terminal status and never submitted.
 
@@ -1856,10 +1905,6 @@ class StateManager:
         save-only task would be absent from ``get_dag_run``'s task list and therefore
         invisible to ``can_resume_dag_run`` -- which is exactly the mechanism it needs.
         Hence the explicit ``register_dag_run_task``.
-
-        *outcome* overrides what the run's counters record. Default derives it from the
-        task's status the same way ``record_dag_run_task_terminal`` does; the degraded
-        placeholder passes ``"degraded"``, which is neither a success nor a failure.
 
         A stuck task stays pending (matching ``finalize_dag_run_task``, which deliberately
         never closes one, so the run remains resumable); a non-stuck one is registered
@@ -1880,7 +1925,7 @@ class StateManager:
         needs_dlq = bool(
             stuck and task.task_config and task.task_config.dead_letter_policy == DeadLetterPolicy.SAVE
         )
-        resolved: DagRunOutcome = outcome if outcome is not None else ("failed" if stuck else "completed")
+        resolved: DagRunOutcome = "failed" if stuck else "completed"
 
         if self._atomic_state is not None and (self._atomic_dlq is not None or not needs_dlq):
             await self._record_terminal_task_atomic(task, resolved, stuck=stuck, needs_dlq=needs_dlq, now=now)
@@ -2065,23 +2110,42 @@ class SubmissionRateLimiter:
 
     def __init__(self, get_queue_config: Callable[[str], Awaitable[QueueConfig | None]]) -> None:
         self._get_queue_config = get_queue_config
+        # Advances once per call, so queues of equal priority take turns at the front.
+        self._turn = 0
 
     async def concurrency_limits(
-        self, task_queues: set[str], current_tasks_by_queue: dict[str, set[ULID]]
-    ) -> set[str]:
-        """Limit the number of concurrent tasks in each queue."""
-        queues_to_use = set()
-        queues = list(task_queues)
+        self, task_queues: Collection[str], current_tasks_by_queue: dict[str, set[ULID]]
+    ) -> list[str]:
+        """
+        Return the queues a worker may pop from now, in the order to try them.
+
+        A queue is left out while it is paused or at its ``max_concurrent``. The rest are
+        ordered by ``QueueConfig.priority``, highest first. Queues of equal priority are
+        rotated by one place per call, so over successive pops each gets a turn first;
+        sorting by name before rotating keeps the rotation stable whatever order the
+        caller's collection iterates in. A queue with no stored config ranks at priority 0.
+        """
+        tiers: dict[int, list[str]] = defaultdict(list)
+        queues = sorted(set(task_queues))
         configs = await asyncio.gather(*(self._get_queue_config(q) for q in queues))
         for queue, config in zip(queues, configs, strict=True):
             if config and config.paused:
                 continue  # held: nothing is taken from a paused queue (QueueConfig.paused)
             # Deliberately truthy, not `is not None`: max_concurrent=0 means unlimited,
             # same as None -- see QueueConfig.max_concurrent's docstring.
-            if config and config.max_concurrent:
-                if len(current_tasks_by_queue[queue]) < config.max_concurrent:
-                    queues_to_use.add(queue)
-            else:
-                queues_to_use.add(queue)
+            if (
+                config
+                and config.max_concurrent
+                and len(current_tasks_by_queue[queue]) >= config.max_concurrent
+            ):
+                continue
+            tiers[config.priority if config else 0].append(queue)
 
-        return queues_to_use
+        turn = self._turn
+        self._turn += 1
+        ordered: list[str] = []
+        for priority in sorted(tiers, reverse=True):
+            tier = tiers[priority]
+            shift = turn % len(tier)
+            ordered.extend(tier[shift:] + tier[:shift])
+        return ordered

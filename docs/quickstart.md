@@ -95,7 +95,7 @@ The simplest routing setup is a static config file — no database migration req
 
 Pass `--static-config routing.json` to any process. A `default` queue and `default` role are the minimum needed to run work.
 
-If you need to create and modify queues at runtime without restarting processes, use a dynamic routing backend instead (`ROUTING_BACKEND=redis`).
+If you need to create and modify queues at runtime without restarting processes, use a dynamic routing backend instead (`ROUTING_BACKEND=redis`). On a dynamic backend the Manager and the Worker create a `default` queue and a `default` role polling it when they start, if either is missing, so a fresh install runs work with no setup. They never overwrite an existing one, so your edits to either stand.
 
 ---
 
@@ -166,7 +166,7 @@ process.then(publish)
 dag_run_id, roots = await get_state_manager().submit_dag(ingest)
 ```
 
-Fan-out, fan-in, and error callbacks are all supported. See [dag-composition.md](dag-composition.md) for the full builder API.
+Fan-out, fan-in and router nodes are all supported. See [dag-composition.md](dag-composition.md) for the full builder API.
 
 ### Mermaid DAGs
 
@@ -180,7 +180,7 @@ flowchart TD
   A --> B --> C
 ```
 
-`-->` means "run B when A succeeds"; `-.->` means "run only when A permanently fails". See [mermaid-dag-spec.md](mermaid-dag-spec.md) for the full node syntax (versions, queues, parameters).
+`-->` means "run B when A succeeds". A task that fails permanently halts the run, which can be resumed once the cause is fixed. See [mermaid-dag-spec.md](mermaid-dag-spec.md) for the full node syntax (versions, queues, parameters).
 
 ---
 

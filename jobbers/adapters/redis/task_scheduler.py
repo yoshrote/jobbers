@@ -168,6 +168,11 @@ class RedisTaskScheduler:
 
         return results
 
+    async def scheduled_queues(self) -> set[str]:
+        """Return every queue holding a scheduled task, from the task→queue hash."""
+        values = await cast("Awaitable[list[bytes]]", self.data_store.hvals(self.SCHEDULE_TASK_QUEUE))
+        return {v.decode() if isinstance(v, bytes) else v for v in values}
+
     async def recover_orphans(self, now: dt.datetime) -> None:
         """
         Re-add tasks that were acquired by the Lua script but never dispatched.

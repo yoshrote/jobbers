@@ -611,6 +611,7 @@ async def test_create_queue():
     """POST /queues creates a new queue."""
     mock_sm = MagicMock()
     mock_sm.create_queue_config = AsyncMock(return_value=True)
+    mock_sm.unpolled_queue_warning = AsyncMock(return_value=None)
 
     with patch("jobbers.task_routes.db.get_state_manager", return_value=mock_sm):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -675,6 +676,30 @@ async def test_update_queue(state_manager):
 
 
 @pytest.mark.asyncio
+async def test_saving_a_queue_no_role_holds_warns(state_manager):
+    """Both create and update say so when nothing will poll the queue yet."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        created = await client.post("/queues", json={"name": "lonely"})
+        updated = await client.put("/queues/lonely", json={"name": "lonely", "max_concurrent": 2})
+
+    assert created.status_code == 201
+    assert "No role holds queue 'lonely'" in created.json()["warning"]
+    assert "No role holds queue 'lonely'" in updated.json()["warning"]
+
+
+@pytest.mark.asyncio
+async def test_saving_a_queue_a_role_holds_does_not_warn(state_manager):
+    await state_manager.routing.save_queue_config(QueueConfig(name="held"))
+    await state_manager.routing.save_role("workers", {"held"})
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.put("/queues/held", json={"name": "held", "max_concurrent": 2})
+
+    assert response.status_code == 200
+    assert "warning" not in response.json()
+
+
+@pytest.mark.asyncio
 async def test_create_queue_with_invalid_name_returns_422():
     """POST /queues rejects a name no mermaid edge label could address."""
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -698,6 +723,7 @@ async def test_delete_queue_found():
     """DELETE /queues/{name} removes the queue."""
     mock_sm = MagicMock()
     mock_sm.get_all_queues = AsyncMock(return_value=["myqueue"])
+    mock_sm.queue_work_remaining = AsyncMock(return_value=[])
     mock_sm.delete_queue = AsyncMock()
 
     with patch("jobbers.task_routes.db.get_state_manager", return_value=mock_sm):
@@ -719,6 +745,24 @@ async def test_delete_queue_not_found():
             response = await client.delete("/queues/noqueue")
 
     assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_delete_queue_with_work_left_returns_409_unless_forced():
+    mock_sm = MagicMock()
+    mock_sm.get_all_queues = AsyncMock(return_value=["busy"])
+    mock_sm.queue_work_remaining = AsyncMock(return_value=["queued", "scheduled"])
+    mock_sm.delete_queue = AsyncMock()
+
+    with patch("jobbers.task_routes.db.get_state_manager", return_value=mock_sm):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            refused = await client.delete("/queues/busy")
+            forced = await client.delete("/queues/busy?force=true")
+
+    assert refused.status_code == 409
+    assert "queued, scheduled" in refused.json()["detail"]
+    assert forced.status_code == 200
+    mock_sm.delete_queue.assert_called_once_with("busy")
 
 
 # ── DLQ routes ────────────────────────────────────────────────────────────────
@@ -970,7 +1014,8 @@ async def test_delete_queue_bumps_config_version(state_manager, redis):
     version_before = await redis.get("config:version")
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.delete("/queues/default")
+        # force: the guard is covered elsewhere, and the dummy task state cannot list tasks.
+        response = await client.delete("/queues/default?force=true")
 
     assert response.status_code == 200
     version_after = await redis.get("config:version")
@@ -1963,6 +2008,7 @@ async def test_submit_dag_with_unregistered_router_candidate_returns_400():
 @pytest.mark.usefixtures("router_dag_registry")
 async def test_submit_dag_with_router_succeeds(state_manager):
     """A fully registered router diagram submits and returns its root task id."""
+    await state_manager.routing.save_queue_config(QueueConfig(name="heavy"))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post("/submit-dag", json={"diagram": ROUTER_DIAGRAM})
 
@@ -1977,6 +2023,29 @@ async def test_submit_dag_with_router_succeeds(state_manager):
     diagram = detail.json()["dag_diagram"]
     assert '{"pick_branch"}:::router' in diagram
     assert "-->|heavy| " in diagram
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_dag_registry")
+async def test_submit_dag_naming_a_missing_queue_returns_400(state_manager):
+    """ROUTER_DIAGRAM sends one candidate to queue 'heavy', which does not exist here."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/submit-dag", json={"diagram": ROUTER_DIAGRAM})
+
+    assert response.status_code == 400
+    assert "heavy" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_dag_registry")
+async def test_create_cron_dag_naming_a_missing_queue_returns_400(state_manager):
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/cron-dags", json={"name": "c", "cron_expr": "0 * * * *", "diagram": ROUTER_DIAGRAM}
+        )
+
+    assert response.status_code == 400
+    assert "heavy" in response.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -2017,58 +2086,3 @@ flowchart TD
     R2 --> D
     R2 --> E
 """
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("router_dag_registry")
-async def test_submit_dag_with_unregistered_nested_router_degraded_task_returns_400():
-    """
-    A nested router's `-.->` degraded task is registry-checked like any other node.
-
-    This used to `continue` past the shared error-callback check, so a nested router's
-    degraded node could be unregistered, pass validation with a 201, and only surface as a
-    DROPPED task at runtime -- while a top-level router's was checked correctly.
-    """
-    diagram = NESTED_ROUTER_DIAGRAM + '    R2 -.-> X["totally_unregistered_xyz"]\n'
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post("/submit-dag", json={"diagram": diagram})
-
-    assert response.status_code == 400, response.json()
-    assert "totally_unregistered_xyz" in response.json()["detail"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("router_dag_registry")
-async def test_submit_dag_with_unregistered_nested_parent_error_task_returns_400():
-    """
-    The same for the error node of a node whose only successor is a router.
-
-    `B -.-> X` is B's own handler, not the nested router's degraded path, and was skipped
-    by the same `continue`.
-    """
-    diagram = NESTED_ROUTER_DIAGRAM + '    B -.-> X["totally_unregistered_xyz"]\n'
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post("/submit-dag", json={"diagram": diagram})
-
-    assert response.status_code == 400, response.json()
-    assert "totally_unregistered_xyz" in response.json()["detail"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("router_dag_registry")
-async def test_submit_dag_with_registered_nested_router_degraded_task_succeeds(state_manager):
-    """The same shape passes once the degraded task is registered."""
-    from jobbers.registry import register_task
-
-    @register_task(name="nested_degraded", version=0)
-    async def _task(**kwargs):  # pragma: no cover - never executed
-        return {}
-
-    diagram = NESTED_ROUTER_DIAGRAM + '    R2 -.-> X["nested_degraded"]\n'
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post("/submit-dag", json={"diagram": diagram})
-
-    assert response.status_code == 200, response.json()

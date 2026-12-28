@@ -70,19 +70,19 @@ Returns `dag_run_id` and the IDs of the submitted root tasks. All task names in 
 GET /dags/{dag_run_id}
 ```
 
-Returns the run's `name`, aggregate `status` (`running`, `complete`, `degraded`, `partial_failure`, `failed`, `cancelling`, `cancelled`), `submitted_at`, and the full `task_ids` list for the run. `degraded` means every task succeeded but a router failed and its declared `-.->` fallback path was taken instead of the branch it would have chosen -- counted separately from `partial_failure` so that "a task in this run failed" keeps meaning exactly that (see [mermaid-dag-spec.md](mermaid-dag-spec.md#failure-handling)). `cancelling` means `POST /dags/{dag_run_id}/cancel` was called but at least one task hasn't reached a terminal status yet; `cancelled` means every task in the run has. For live per-task status with diagram colouring, poll `GET /task-status/{task_id}` on any task in the run and read its `dag_diagram` field (see [dag-composition.md](dag-composition.md)).
+Returns the run's `name`, aggregate `status` (`running`, `complete`, `partial_failure`, `failed`, `cancelling`, `cancelled`), `submitted_at`, and the full `task_ids` list for the run. `cancelling` means `POST /dags/{dag_run_id}/cancel` was called but at least one task hasn't reached a terminal status yet; `cancelled` means every task in the run has. For live per-task status with diagram colouring, poll `GET /task-status/{task_id}` on any task in the run and read its `dag_diagram` field (see [dag-composition.md](dag-composition.md)).
 
 ### Viewing a run
 
 The backend serves only the **plan**, the DAG as submitted: a root task's `dag_callbacks` from `GET /task-status/{task_id}` (as data; `dag_diagram` is the same plan as mermaid text, for copying). The backend has no rendering modes. The run page in the admin UI (`/dags/{dag_run_id}`) combines that plan with each task's `GET /task-status` record (`status`, `parent_ids`, `scope_id`, and its own `dag_callbacks`) and offers three views:
 
-| View | Fan-outs | Router candidates | Error / degraded paths |
-| --- | --- | --- | --- |
-| **Plan** | arm template drawn once | all | all |
-| **Summary** | arm template drawn once, each node labelled with its instances' statuses (`{COMPLETED ×8 · FAILED ×2}`) | only the ones taken | only if they ran |
-| **Execution** | one subgraph per arm instance, every task drawn | only the ones taken | only if they ran |
+| View | Fan-outs | Router candidates |
+| --- | --- | --- |
+| **Plan** | arm template drawn once | all |
+| **Summary** | arm template drawn once, each node labelled with its instances' statuses (`{COMPLETED ×8 · FAILED ×2}`) | only the ones taken |
+| **Execution** | one subgraph per arm instance, every task drawn | only the ones taken |
 
-In Summary and Execution, an unconditional node that hasn't run yet is still drawn, uncoloured. Only conditional nodes (router candidates, error callbacks, degraded paths) wait for a task before they appear.
+In Summary and Execution, an unconditional node that hasn't run yet is still drawn, uncoloured. Only conditional nodes (router candidates) wait for a task before they appear.
 
 Placing tasks is exact. A task outside a fan-out arm has its plan node's id. An arm instance is a fresh copy of the arm template, with the same shape and new ids, and its root task stores that copy as its `dag_callbacks`. So the UI walks the template and the copy side by side and maps every instance id back to the template node it was cloned from. Callbacks are paired by what they point at rather than by position. For a per-item router, the instance root is matched to the candidate it was routed to by name, version and queue, which the parser guarantees are distinct. Arms of a fan-out that a task function returns at runtime aren't in the plan at all. They're drawn off their parents, and Summary groups siblings that share a name into one node. The code is in `frontend/src/utils/dagViews.js`.
 

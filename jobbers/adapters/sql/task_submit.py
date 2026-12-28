@@ -9,11 +9,10 @@ from __future__ import annotations
 import datetime as dt
 from typing import TYPE_CHECKING
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import case, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from jobbers.adapters.sql.task_state import _row_to_task, _task_to_row, _upsert_task
-from jobbers.constants import DAG_RUN_TRACKING_VERSION
 from jobbers.migrations.schema import (
     dag_run_pending,
     dag_runs,
@@ -25,6 +24,8 @@ from jobbers.migrations.schema import (
 from jobbers.models.dag import DagRunStatus
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     from jobbers.models.queue_config import QueueConfig
@@ -53,7 +54,6 @@ async def _register_dag_run(session: AsyncSession, task: Task) -> None:
                 status=DagRunStatus.RUNNING.value,
                 completed_count=0,
                 failed_count=0,
-                tracking_version=DAG_RUN_TRACKING_VERSION,
             )
         )
     already_member = False
@@ -91,21 +91,23 @@ class SQLTaskSubmit:
     def _use_for_update(self) -> bool:
         return "sqlite" not in self._dsn
 
-    async def get_next_task(self, queues: set[str], pop_timeout: int = 0) -> Task | None:
+    async def get_next_task(self, queues: Sequence[str], pop_timeout: int = 0) -> Task | None:
         """
-        Atomically pop and return the oldest queued task from any of the given queues.
+        Atomically pop and return the next queued task, trying ``queues`` in order.
 
-        Non-blocking: ``pop_timeout`` is ignored.  Removes the entry from ``task_queue``
-        so subsequent calls will not return the same task.
+        The first queue in ``queues`` that has a task gives its oldest one, as Redis's
+        ``BZPOPMIN`` does with its keys. Non-blocking: ``pop_timeout`` is ignored. Removes
+        the entry from ``task_queue`` so subsequent calls will not return the same task.
         """
         if not queues:
             return None
+        rank = case({q: i for i, q in enumerate(queues)}, value=task_queue.c.queue)
         async with self._sf() as session:
             async with session.begin():
                 stmt = (
                     select(task_queue.c.task_id)
-                    .where(task_queue.c.queue.in_(queues))
-                    .order_by(task_queue.c.submitted_at)
+                    .where(task_queue.c.queue.in_(list(queues)))
+                    .order_by(rank, task_queue.c.submitted_at)
                     .limit(1)
                 )
                 if self._use_for_update:

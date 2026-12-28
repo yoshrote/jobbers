@@ -11,17 +11,53 @@ from jobbers.models.queue_config import QueueConfig, RatePeriod
 @pytest.mark.parametrize(
     ("rate_period", "rate_denominator", "expected_seconds"),
     [
-        (None, 1, None),
-        (RatePeriod.SECOND, None, None),
         (RatePeriod.SECOND, 1, 1),
         (RatePeriod.MINUTE, 1, 60),
+        (RatePeriod.MINUTE, 2, 120),
         (RatePeriod.HOUR, 1, 3600),
         (RatePeriod.DAY, 1, 86400),
     ],
 )
 def test_period_in_seconds(rate_period, rate_denominator, expected_seconds):
-    config = QueueConfig(name="test_queue", rate_denominator=rate_denominator, rate_period=rate_period)
+    config = QueueConfig(
+        name="test_queue", rate_numerator=5, rate_denominator=rate_denominator, rate_period=rate_period
+    )
     assert config.period_in_seconds() == expected_seconds
+
+
+def test_no_rate_fields_means_not_rate_limited():
+    config = QueueConfig(name="test_queue")
+    assert not config.is_rate_limited()
+    assert config.period_in_seconds() is None
+
+
+def test_all_three_rate_fields_mean_rate_limited():
+    config = QueueConfig(name="q", rate_numerator=5, rate_denominator=2, rate_period=RatePeriod.MINUTE)
+    assert config.is_rate_limited()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"rate_numerator": 5},
+        {"rate_denominator": 1},
+        {"rate_period": RatePeriod.MINUTE},
+        {"rate_numerator": 5, "rate_denominator": 1},
+        {"rate_numerator": 5, "rate_period": RatePeriod.MINUTE},
+        {"rate_denominator": 1, "rate_period": RatePeriod.MINUTE},
+    ],
+)
+def test_a_partial_rate_limit_is_rejected(fields):
+    """Some fields set and others not was once silently 'no limit'; now it is an error."""
+    with pytest.raises(ValidationError, match="all of rate_numerator, rate_denominator and rate_period"):
+        QueueConfig(name="q", **fields)
+
+
+@pytest.mark.parametrize("field", ["rate_numerator", "rate_denominator"])
+def test_a_zero_rate_field_is_rejected(field):
+    fields = {"rate_numerator": 5, "rate_denominator": 1, "rate_period": RatePeriod.MINUTE, field: 0}
+    with pytest.raises(ValidationError):
+        QueueConfig(name="q", **fields)
 
 
 # ---------------------------------------------------------------------------

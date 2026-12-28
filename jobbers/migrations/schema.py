@@ -37,6 +37,7 @@ queues = Table(
     Column("rate_denominator", Integer, nullable=True),
     Column("rate_period", String, nullable=True),
     Column("paused", Boolean, nullable=False, server_default="0"),
+    Column("priority", Integer, nullable=False, server_default="0"),
 )
 
 role_queues = Table(
@@ -157,16 +158,9 @@ dag_runs = Table(
     Column("status", String, nullable=False, server_default="running"),
     Column("completed_count", Integer, nullable=False, server_default="0"),
     Column("failed_count", Integer, nullable=False, server_default="0"),
-    # Tasks that neither succeeded nor failed: a router placeholder whose '-.->' degraded
-    # path was taken. Counted apart from failed_count so "this run has a failed task"
-    # keeps meaning that; see DagRunStatus.DEGRADED.
-    Column("degraded_count", Integer, nullable=False, server_default="0"),
     # Set once, idempotently, by StateManager.request_dag_cancellation. NULL means
     # cancellation was never requested for this run.
     Column("cancelled_at", DateTime(timezone=True), nullable=True),
-    # How the run tracks completion (jobbers.constants.DAG_RUN_TRACKING_VERSION), written
-    # when the run is created so a future tracking change can tell old runs from new.
-    Column("tracking_version", Integer, nullable=True),
 )
 
 Index("idx_dag_runs_submitted", dag_runs.c.submitted_at)
@@ -213,7 +207,7 @@ dag_scopes = Table(
 Index("idx_dag_scopes_run", dag_scopes.c.dag_run_id)
 
 # A task's membership in its scope. `marked` = it registered a successor there, so it is
-# not a terminal. `fired_by` = the failed task whose failure fired it (error callbacks).
+# not a terminal.
 dag_scope_members = Table(
     "dag_scope_members",
     metadata,
@@ -222,7 +216,6 @@ dag_scope_members = Table(
     Column("dag_run_id", String(26), nullable=False),
     Column("pending", Boolean, nullable=False, server_default="0"),
     Column("marked", Boolean, nullable=False, server_default="0"),
-    Column("fired_by", String(26), nullable=True),
 )
 
 Index("idx_dag_scope_members_run", dag_scope_members.c.dag_run_id)
@@ -237,7 +230,6 @@ dag_scope_terminals = Table(
     Column("dag_run_id", String(26), nullable=False),
     Column("fanout_id", String(26), nullable=False),
     Column("item_index", Integer, nullable=False),
-    Column("fired_by", String(26), nullable=True),
 )
 
 Index("idx_dag_scope_terminals_fanout", dag_scope_terminals.c.fanout_id, dag_scope_terminals.c.item_index)

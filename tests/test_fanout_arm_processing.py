@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from jobbers.models.dag import DagRunStatus
+from jobbers.models.queue_config import QueueConfig
 from jobbers.models.router import RouteTo
 from jobbers.models.task import Task, TaskStatus
 from jobbers.registry import register_router, register_task, reset_registry
@@ -107,7 +108,6 @@ async def _fail(processor: TaskProcessor, task: Task) -> None:
     """Fail *task* permanently the way the worker does."""
     task.status = TaskStatus.FAILED
     await processor.state_manager.save_task(task)
-    await processor.post_process_error(task)
     await processor.state_manager.finalize_dag_run_task(task)
 
 
@@ -323,27 +323,101 @@ async def test_a_halted_router_inside_an_arm_holds_the_collector_until_resumed(s
     assert (await _one(sm, dag_run_id, "collect")).parent_ids == [fast.id]
 
 
+DECLINING_ROUTER_IN_ARM = """
+flowchart TD
+    D["dispatch"] ==> X["classify"]
+    X --> R{"route_by_size"}
+    R --> F["fast"]
+    F --o C["collect"]
+"""
+SIBLING = """    X --> Y["side"]
+    Y --o C
+"""
+
+
+async def _decline_and_collect(sm, diagram: str, *, halt_first: bool, monkeypatch) -> list[str]:
+    """Run one arm whose router declines, inline or after a halt and resume; name the collector's parents."""
+    from jobbers import db
+    from jobbers.context import _current_task
+    from jobbers.system_tasks import rerun_router
+
+    monkeypatch.setattr(db, "get_state_manager", lambda: sm)
+    reset_registry()
+    for name in TASK_NAMES:
+
+        @register_task(name=name, version=0)
+        async def _task(**kwargs):  # pragma: no cover - never executed here
+            return {}
+
+    def _register_declining_router():
+        @register_router(name="route_by_size", version=0)
+        def route_by_size(results):
+            return None
+
+    if not halt_first:
+        _register_declining_router()
+    processor = TaskProcessor(sm)
+    dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(diagram), name="t")
+    await _complete(processor, root, {"items": [{"i": 0}]})
+    await _complete(processor, await _one(sm, dag_run_id, "classify"))
+    if halt_first:
+        # The router was not registered: the routing halted. Register it and resume.
+        _register_declining_router()
+        (placeholder_id,) = (await sm.resume_dag_run(dag_run_id)).resumed_task_ids
+        placeholder = await sm.task_state.get_task(placeholder_id)
+        assert placeholder is not None
+        token = _current_task.set(placeholder)
+        try:
+            results = await rerun_router(**placeholder.parameters)
+        finally:
+            _current_task.reset(token)
+        await _complete(processor, placeholder, results)
+    if "side" in await _by_name(sm, dag_run_id):
+        await _complete(processor, await _one(sm, dag_run_id, "side"))
+    by_id = {t.id: t.name for ts in (await _by_name(sm, dag_run_id)).values() for t in ts}
+    return [by_id[pid] for pid in (await _one(sm, dag_run_id, "collect")).parent_ids]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("with_sibling", "expected"), [(False, ["classify"]), (True, ["side"])], ids=["alone", "beside-a-sibling"]
+)
+async def test_a_resumed_router_that_declines_ends_the_arm_as_an_inline_decline_would(
+    scoped_sm, monkeypatch, with_sibling, expected
+):
+    """
+    Inline or after a halt and resume, a declining router leaves the collector the same parents.
+
+    The parent is the arm's terminal only if nothing else it spawned continues the arm. A
+    resumed routing used to report the parent as a terminal regardless, so beside a sibling
+    the collector got `[classify, side]` after a resume and `[side]` inline (finding F2).
+    """
+    diagram = DECLINING_ROUTER_IN_ARM + (SIBLING if with_sibling else "")
+    inline = await _decline_and_collect(scoped_sm, diagram, halt_first=False, monkeypatch=monkeypatch)
+    resumed = await _decline_and_collect(scoped_sm, diagram, halt_first=True, monkeypatch=monkeypatch)
+    assert inline == expected
+    assert resumed == expected
+
+
 # ── failures inside an arm ────────────────────────────────────────────────────
 
-ERROR_IN_ARM = """
+FAILURE_IN_ARM = """
 flowchart TD
     D["dispatch"] ==> X["classify"]
     X --> Y["finish"]
     Y --o C["collect"]
-    X -.-> E["notify"]
 """
 
 
 @pytest.mark.asyncio
-async def test_an_error_handler_does_not_release_the_collector(scoped_sm):
-    """E runs when X fails, but X is still stuck: the arm stays open and the run failed."""
+async def test_a_failed_arm_task_holds_the_collector(scoped_sm):
+    """X fails and stays stuck: the arm stays open and the run failed."""
     sm = scoped_sm
     processor = TaskProcessor(sm)
-    dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(ERROR_IN_ARM), name="t")
+    dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(FAILURE_IN_ARM), name="t")
     await _complete(processor, root, {"items": [{"i": 0}]})
     await _fail(processor, await _one(sm, dag_run_id, "classify"))
 
-    await _complete(processor, await _one(sm, dag_run_id, "notify"))
     assert "collect" not in await _by_name(sm, dag_run_id)
     detail = await sm.get_dag_run(dag_run_id)
     assert detail is not None
@@ -351,19 +425,13 @@ async def test_an_error_handler_does_not_release_the_collector(scoped_sm):
 
 
 @pytest.mark.asyncio
-async def test_a_resumed_task_drops_its_error_handlers_terminal(scoped_sm):
-    """
-    After a resume that succeeds, the collector sees the resumed path -- not the handler.
-
-    E completed as a terminal of the arm while X was failed. Resuming X drops that
-    entry, so the collector's parents are only Y.
-    """
+async def test_a_resumed_arm_task_releases_the_collector(scoped_sm):
+    """After a resume that succeeds, the collector runs, with the resumed path as its parent."""
     sm = scoped_sm
     processor = TaskProcessor(sm)
-    dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(ERROR_IN_ARM), name="t")
+    dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(FAILURE_IN_ARM), name="t")
     await _complete(processor, root, {"items": [{"i": 0}]})
     await _fail(processor, await _one(sm, dag_run_id, "classify"))
-    await _complete(processor, await _one(sm, dag_run_id, "notify"))
 
     await sm.resume_dag_run(dag_run_id)
     await _complete(processor, await _one(sm, dag_run_id, "classify"))
@@ -371,24 +439,6 @@ async def test_a_resumed_task_drops_its_error_handlers_terminal(scoped_sm):
     await _complete(processor, finish)
 
     assert (await _one(sm, dag_run_id, "collect")).parent_ids == [finish.id]
-
-
-@pytest.mark.asyncio
-async def test_a_second_failure_fires_the_error_handler_again(scoped_sm):
-    """Resume, fail again: E is re-registered pending and becomes the arm's terminal again."""
-    sm = scoped_sm
-    processor = TaskProcessor(sm)
-    dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(ERROR_IN_ARM), name="t")
-    await _complete(processor, root, {"items": [{"i": 0}]})
-    await _fail(processor, await _one(sm, dag_run_id, "classify"))
-    await _complete(processor, await _one(sm, dag_run_id, "notify"))
-
-    await sm.resume_dag_run(dag_run_id)
-    await _fail(processor, await _one(sm, dag_run_id, "classify"))
-    notify = await _one(sm, dag_run_id, "notify")
-    assert notify.status == TaskStatus.SUBMITTED, "re-fired under its pre-assigned id"
-    await _complete(processor, notify)
-    assert "collect" not in await _by_name(sm, dag_run_id), "X is stuck again"
 
 
 # ── siblings of a fan-out ─────────────────────────────────────────────────────
@@ -553,6 +603,7 @@ async def test_resuming_a_nested_per_item_fanout_holds_the_outer_arm_until_it_fi
 
     monkeypatch.setattr(db, "get_state_manager", lambda: scoped_sm)
     sm = scoped_sm
+    await sm.routing.save_queue_config(QueueConfig(name="us"))
     processor = TaskProcessor(sm)
     dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(NESTED_PER_ITEM), name="t")
     await _complete(processor, root, {"items": [{"i": 0}]})
@@ -582,84 +633,6 @@ async def test_resuming_a_nested_per_item_fanout_holds_the_outer_arm_until_it_fi
     assert (await _one(sm, dag_run_id, "outer_collect")).parent_ids == [inner.id]
 
 
-# ── error edges on leaf nodes ─────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_a_failing_arm_leaf_fires_its_error_handler_in_the_arm(scoped_sm):
-    """`X --o C; X -.-> E`: E runs when X fails; the arm stays open, as for any failure."""
-    sm = scoped_sm
-    processor = TaskProcessor(sm)
-    diagram = """
-    flowchart TD
-        D["dispatch"] ==> X["arm"]
-        X --o C["collect"]
-        X -.-> E["notify"]
-    """
-    dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(diagram), name="t")
-    await _complete(processor, root, {"items": [{"i": 0}]})
-    arm = await _one(sm, dag_run_id, "arm")
-    await _fail(processor, arm)
-
-    notify = await _one(sm, dag_run_id, "notify")
-    assert notify.status == TaskStatus.SUBMITTED
-    assert notify.scope_id == arm.scope_id, "the handler runs inside the arm"
-    await _complete(processor, notify)
-    assert "collect" not in await _by_name(sm, dag_run_id)
-
-
-@pytest.mark.asyncio
-async def test_a_failing_top_level_leaf_fires_its_error_handler(scoped_sm):
-    sm = scoped_sm
-    processor = TaskProcessor(sm)
-    dag_run_id, (root,) = await sm.submit_dag(
-        *parse_mermaid_dag('flowchart TD\n A["load"] -.-> E["notify"]\n'), name="t"
-    )
-    await _fail(processor, root)
-    assert (await _one(sm, dag_run_id, "notify")).parent_ids == [root.id]
-
-
-# ── an error handler firing more than once ────────────────────────────────────
-
-JOIN_ON_ERROR_PATH = """
-flowchart TD
-    A["load"] --> B["finish"]
-    A -.-> E["notify"]
-    E --> E1["side"]
-    E --> E2["side_step"]
-    E1 --> K["rejoin"]
-    E2 --> K
-"""
-
-
-@pytest.mark.asyncio
-async def test_a_join_on_an_error_path_fires_each_time_the_path_does(scoped_sm):
-    """
-    The join is initialised when the error path fires, so a second failure fires it again.
-
-    Before, nothing initialised a join inside an error path at all: `submit_dag` does not
-    walk error subtrees, so the join's closes were no-ops and it never ran. And on SQL a
-    re-initialised set kept the first firing's completed rows.
-    """
-    sm = scoped_sm
-    processor = TaskProcessor(sm)
-    dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(JOIN_ON_ERROR_PATH), name="t")
-
-    for attempt in (1, 2):
-        if attempt == 2:
-            await sm.resume_dag_run(dag_run_id)
-            root = await _one(sm, dag_run_id, "load")
-        await _fail(processor, root)
-        await _complete(processor, await _one(sm, dag_run_id, "notify"))
-        await _complete(processor, await _one(sm, dag_run_id, "side"))
-        waiting = (await _by_name(sm, dag_run_id)).get("rejoin", [])
-        assert all(t.status != TaskStatus.SUBMITTED for t in waiting), "fired before both branches"
-        await _complete(processor, await _one(sm, dag_run_id, "side_step"))
-        rejoin = await _one(sm, dag_run_id, "rejoin")
-        assert rejoin.status == TaskStatus.SUBMITTED, f"attempt {attempt}: the join fires"
-        await _complete(processor, rejoin)
-
-
 # ── what the run views rely on ────────────────────────────────────────────────
 #
 # frontend/src/utils/dagViews.js places an arm instance's tasks by walking the arm template
@@ -677,7 +650,7 @@ def _callbacks_shape(callbacks: list[dict[str, Any]]) -> tuple[Any, ...]:
     """Reduce callbacks to their shape, without ids or order (the runtime need not keep the order)."""
 
     def one(cb: dict[str, Any]) -> tuple[Any, ...]:
-        specs = [cb.get(k) for k in ("task", "error_callback", "degraded_callback", "arm_root", "collector")]
+        specs = [cb.get(k) for k in ("task", "arm_root", "collector")]
         routers = [cb.get(k) for k in ("router", "arm_router") if cb.get(k)]
         return (
             cb["type"],
@@ -724,8 +697,7 @@ async def test_an_arm_instance_stores_its_template_under_new_ids(scoped_sm):
 
     sm = scoped_sm
     processor = TaskProcessor(sm)
-    diagram = ROUTER_IN_ARM + '    X -.->|ops| N["notify"]\n'
-    dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(diagram), name="t")
+    dag_run_id, (root,) = await sm.submit_dag(*parse_mermaid_dag(ROUTER_IN_ARM), name="t")
     template = _arm_template(root)["arm_root"]
     await _complete(processor, root, {"items": [{"i": 0}, {"i": 1}]})
 

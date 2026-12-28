@@ -16,19 +16,15 @@ const runId = () => `09RUN${String(++runSeq).padStart(21, '0')}`
 function spec(name, { queue = 'default', version = 0, parameters = {}, callbacks = [] } = {}) {
   return { id: planId(), name, queue, version, parameters, dag_callbacks: callbacks }
 }
-const simple = (task, error = null) => ({ type: 'simple', task, error_callback: error })
-const onError = (handler) => ({ type: 'error', error_callback: handler })
+const simple = (task) => ({ type: 'simple', task })
 const routerSpec = (name, candidates) => ({ id: planId(), router: name, version: 0, parameters: {}, candidates })
-const routed = (name, candidates, { degraded = null, error = null } = {}) => ({
-  type: 'router', router: routerSpec(name, candidates), error_callback: error, degraded_callback: degraded,
-})
-const fanout = ({ arm = null, perItem = null, collector, error = null }) => ({
+const routed = (name, candidates) => ({ type: 'router', router: routerSpec(name, candidates) })
+const fanout = ({ arm = null, perItem = null, collector }) => ({
   type: 'dynamic_fanout',
   arm_root: arm,
   arm_router: perItem ? routerSpec(perItem.name, perItem.candidates) : null,
   collector,
   fan_in_ttl: 86400,
-  error_callback: error,
 })
 
 // What `DAGTaskSpec.fresh_copy` does to an arm template when a fan-out dispatches: the same
@@ -45,23 +41,15 @@ function freshCopy(s, ids = new Map()) {
     switch (cb.type) {
       case 'simple':
       case 'fan_in':
-        return { ...cb, task: copySpec(cb.task), error_callback: copySpec(cb.error_callback) }
-      case 'error':
-        return { ...cb, error_callback: copySpec(cb.error_callback) }
+        return { ...cb, task: copySpec(cb.task) }
       case 'router':
-        return {
-          ...cb,
-          router: copyRouter(cb.router),
-          error_callback: copySpec(cb.error_callback),
-          degraded_callback: copySpec(cb.degraded_callback),
-        }
+        return { ...cb, router: copyRouter(cb.router) }
       default:
         return {
           ...cb,
           arm_root: copySpec(cb.arm_root),
           arm_router: copyRouter(cb.arm_router),
           collector: copySpec(cb.collector),
-          error_callback: copySpec(cb.error_callback),
         }
     }
   })
@@ -128,17 +116,14 @@ async function expectValidMermaid(diagram) {
 
 // ── fixtures ─────────────────────────────────────────────────────────────────
 
-// fetch --> pick{small | -->|heavy| large};  pick -.-> fallback;  fetch -.->|ops| on_fail;
-// small --> report
+// fetch --> pick{small | -->|heavy| large};  small --> report
 function routerDag() {
   const report = spec('report')
   const small = spec('small', { callbacks: [simple(report)] })
   const large = spec('large', { queue: 'heavy' })
-  const fallback = spec('fallback')
-  const onFail = spec('on_fail', { queue: 'ops' })
-  const cb = routed('pick', [small, large], { degraded: fallback, error: onFail })
+  const cb = routed('pick', [small, large])
   const fetch = spec('fetch', { callbacks: [cb] })
-  return { fetch, pick: cb.router, small, large, fallback, onFail, report }
+  return { fetch, pick: cb.router, small, large, report }
 }
 
 // split ==> process --> step2 --o collect --> notify
@@ -177,14 +162,12 @@ describe('buildPlan', () => {
   it('reads nodes, router shapes, queues and every edge kind', () => {
     const d = routerDag()
     const plan = buildPlan(d.fetch)
-    expect(plan.nodes.size).toBe(7)
+    expect(plan.nodes.size).toBe(5)
     expect(plan.nodes.get(d.pick.id).kind).toBe('router')
     expect(plan.nodes.get(d.large.id)).toMatchObject({ name: 'large', queue: 'heavy', version: 0 })
     const kinds = Object.fromEntries(plan.edges.map((e) => [`${e.src}>${e.dst}`, e.kind]))
     expect(kinds[`${d.fetch.id}>${d.pick.id}`]).toBe('router')
     expect(kinds[`${d.pick.id}>${d.small.id}`]).toBe('router_choice')
-    expect(kinds[`${d.fetch.id}>${d.onFail.id}`]).toBe('error')
-    expect(kinds[`${d.pick.id}>${d.fallback.id}`]).toBe('degraded')
     expect(kinds[`${d.small.id}>${d.report.id}`]).toBe('chain')
     expect(plan.roots).toEqual([d.fetch.id])
   })
@@ -225,7 +208,7 @@ describe('buildPlan', () => {
     const a = routerDag()
     const b = fanoutDag()
     const plan = buildPlan(a.fetch, b.split)
-    expect(plan.nodes.size).toBe(12)
+    expect(plan.nodes.size).toBe(10)
     expect(plan.roots).toEqual([a.fetch.id, b.split.id])
   })
 })
@@ -233,13 +216,11 @@ describe('buildPlan', () => {
 // ── plan view ────────────────────────────────────────────────────────────────
 
 describe('plan view', () => {
-  it('draws every branch and error path, with queues on edges and no statuses', async () => {
+  it('draws every branch, with queues on edges and no statuses', async () => {
     const d = routerDag()
     const diagram = renderView(buildPlan(d.fetch), [task(d.fetch, 'completed')], VIEWS.PLAN)
-    for (const s of [d.fetch, d.small, d.large, d.fallback, d.onFail, d.report]) expect(nodeLine(diagram, s.id)).toBeTruthy()
+    for (const s of [d.fetch, d.small, d.large, d.report]) expect(nodeLine(diagram, s.id)).toBeTruthy()
     expect(hasEdge(diagram, d.pick.id, '-->|heavy|', d.large.id)).toBe(true)
-    expect(hasEdge(diagram, d.fetch.id, '-.->|ops|', d.onFail.id)).toBe(true)
-    expect(hasEdge(diagram, d.pick.id, '-.->', d.fallback.id)).toBe(true)
     expect(diagram).not.toMatch(/:::status_/)
     expect(nodeLine(diagram, d.pick.id)).toMatch(/:::router$/)
     await expectValidMermaid(diagram)
@@ -259,9 +240,9 @@ describe('plan view', () => {
   })
 })
 
-// ── routers, error paths, pending nodes ──────────────────────────────────────
+// ── routers, pending nodes ───────────────────────────────────────────────────
 
-describe('routers and error paths', () => {
+describe('routers', () => {
   const d = routerDag()
   const plan = buildPlan(d.fetch)
 
@@ -271,21 +252,11 @@ describe('routers and error paths', () => {
       const diagram = renderView(plan, tasks, view)
       expect(nodeLine(diagram, d.small.id)).toMatch(/\{STARTED\}"\]:::status_active$/)
       expect(nodeLine(diagram, d.large.id)).toBeUndefined()
-      expect(nodeLine(diagram, d.fallback.id)).toBeUndefined()
-      expect(nodeLine(diagram, d.onFail.id)).toBeUndefined()
       expect(nodeLine(diagram, d.report.id)).toBe(`    ${d.report.id}["report"]`)
       expect(hasEdge(diagram, d.small.id, '-->', d.report.id)).toBe(true)
       expect(nodeLine(diagram, d.pick.id)).toMatch(/:::router$/)
       await expectValidMermaid(diagram)
     }
-  })
-
-  it('shows an error path only once it fires', () => {
-    const tasks = [task(d.fetch, 'failed'), task(d.onFail, 'completed', { parents: [d.fetch.id] })]
-    const diagram = renderView(plan, tasks, VIEWS.SUMMARY)
-    expect(nodeLine(diagram, d.onFail.id)).toMatch(/:::status_done$/)
-    expect(hasEdge(diagram, d.fetch.id, '-.->|ops|', d.onFail.id)).toBe(true)
-    expect(nodeLine(diagram, d.small.id)).toBeUndefined()
   })
 
   it('colours a halted router from its placeholder', () => {
@@ -295,15 +266,15 @@ describe('routers and error paths', () => {
     expect(nodeLine(diagram, d.small.id)).toBeUndefined()
   })
 
-  it('shows a taken degraded path, and the rhombus as degraded rather than green', () => {
+  it('returns a resumed routing that succeeded to router purple, its choice green', () => {
     const tasks = [
       task(d.fetch, 'completed'),
       placeholderFor(d.pick, 'completed', { parents: [d.fetch.id] }),
-      task(d.fallback, 'completed', { parents: [d.fetch.id] }),
+      task(d.small, 'completed', { parents: [d.pick.id] }),
     ]
     const diagram = renderView(plan, tasks, VIEWS.EXECUTION)
-    expect(nodeLine(diagram, d.pick.id)).toMatch(/:::status_degraded$/)
-    expect(hasEdge(diagram, d.pick.id, '-.->', d.fallback.id)).toBe(true)
+    expect(nodeLine(diagram, d.pick.id)).toMatch(/:::router$/)
+    expect(nodeLine(diagram, d.small.id)).toMatch(/:::status_done$/)
   })
 })
 
@@ -466,25 +437,6 @@ describe('router inside an arm', () => {
     expect(nodeLine(summary, triageCb.router.id)).toMatch(/:::status_error$/)
     expect(nodeLine(summary, fix.id)).toBeTruthy()
     expect(nodeLine(summary, skip.id)).toBeUndefined()
-  })
-
-  it('pairs an instance’s error handler with the template’s, whatever the callback order', () => {
-    // inspect --> fix, with inspect -.->|ops| alert riding on that edge, plus a second,
-    // leaf-style handler: the copy holds them in the opposite order.
-    const fix2 = spec('fix')
-    const alert = spec('alert', { queue: 'ops' })
-    const other = spec('page_oncall')
-    const arm = spec('inspect', { callbacks: [simple(fix2, alert), onError(other)] })
-    const sp = spec('split', { callbacks: [fanout({ arm, collector: spec('collect') })] })
-    const p = buildPlan(sp)
-    const st = task(sp, 'completed')
-    const inst = instanceOf(st, arm, 'failed', (copy, scope, root) => [
-      task(cbOf(copy, 'simple').error_callback, 'completed', { parents: [root.id], scope }),
-      task(cbOf(copy, 'error').error_callback, 'completed', { parents: [root.id], scope }),
-    ])
-    const { nodeOf } = mapTasks(p, [st, ...inst.tasks])
-    expect(nodeOf.get(inst.tasks[1].id)).toBe(alert.id)
-    expect(nodeOf.get(inst.tasks[2].id)).toBe(other.id)
   })
 })
 

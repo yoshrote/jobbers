@@ -30,8 +30,8 @@ class RouterMode(StrEnum):
     Fixed by the incoming diagram edge, not by the router function -- the same
     ``@register_router`` function can be used either way. It decides what the router is
     handed (the parent's whole ``results`` vs. one item of a list), and what a failure
-    costs: ``SIMPLE`` can fall back to a declared degraded node, ``PER_ITEM`` is
-    all-or-nothing and abandons the fan-out.
+    costs: ``SIMPLE`` halts that one routing, ``PER_ITEM`` is all-or-nothing and
+    abandons the fan-out.
 
     Travels further than a function argument: it is a ``router_decisions`` /
     ``router_failures`` metric tag, and it is stored on a router placeholder so a resume

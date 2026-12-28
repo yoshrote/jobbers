@@ -10,7 +10,6 @@ from jobbers.models.dag import (
     DAGTaskSpec,
     DynamicFanOut,
     DynamicFanOutCallback,
-    ErrorCallback,
     FanInCallback,
     FanInCardinalityError,
     FromParent,
@@ -395,126 +394,6 @@ def test_dag_node_fan_in_predecessors_chain_before_merge():
     assert preds[expected_key] == {b1.id, b2.id}
 
 
-# ── error callbacks ───────────────────────────────────────────────────────────
-
-
-def test_simple_callback_error_callback_defaults_none():
-    """SimpleCallback.error_callback is None by default."""
-    spec = make_spec("child")
-    cb = SimpleCallback(task=spec)
-    assert cb.error_callback is None
-
-
-def test_fan_in_callback_error_callback_defaults_none():
-    """FanInCallback.error_callback is None by default."""
-    collector = make_spec("collector")
-    cb = FanInCallback(task=collector, fan_in_key=f"dag:fan-in:{collector.id}")
-    assert cb.error_callback is None
-
-
-def test_dag_node_then_on_error_embeds_error_spec():
-    """then(on_error=...) stores the error callback spec in the SimpleCallback."""
-    child = DAGNode("child")
-    err = DAGNode("on_error")
-    root = DAGNode("root")
-    root.then(child, on_error=err)
-
-    task = root.to_task()
-    assert len(task.dag_callbacks) == 1
-    cb = task.dag_callbacks[0]
-    assert isinstance(cb, SimpleCallback)
-    assert cb.error_callback is not None
-    assert cb.error_callback.id == err.id
-    assert cb.error_callback.name == "on_error"
-
-
-def test_dag_node_then_without_on_error_has_no_error_callback():
-    """then() with no on_error leaves error_callback as None."""
-    child = DAGNode("child")
-    root = DAGNode("root")
-    root.then(child)
-
-    task = root.to_task()
-    assert task.dag_callbacks[0].error_callback is None
-
-
-def test_dag_node_merge_on_error_embeds_error_spec():
-    """merge(on_error=...) stores the error callback spec in each FanInCallback."""
-    collector = DAGNode("collector")
-    b1 = DAGNode("branch1")
-    b2 = DAGNode("branch2")
-    err = DAGNode("on_error")
-    DAGNode.merge(b1, b2, into=collector, on_error=err)
-
-    task_b1 = b1.to_task()
-    task_b2 = b2.to_task()
-
-    assert isinstance(task_b1.dag_callbacks[0], FanInCallback)
-    assert task_b1.dag_callbacks[0].error_callback is not None
-    assert task_b1.dag_callbacks[0].error_callback.id == err.id
-
-    assert isinstance(task_b2.dag_callbacks[0], FanInCallback)
-    assert task_b2.dag_callbacks[0].error_callback is not None
-    assert task_b2.dag_callbacks[0].error_callback.id == err.id
-
-
-def test_dag_node_merge_without_on_error_has_no_error_callback():
-    """merge() with no on_error leaves error_callback as None."""
-    collector = DAGNode("collector")
-    branch = DAGNode("branch")
-    DAGNode.merge(branch, into=collector)
-
-    task = branch.to_task()
-    assert task.dag_callbacks[0].error_callback is None
-
-
-def test_fresh_copy_remaps_error_callback_id():
-    """_remap remaps the error_callback ULID so cron runs never share keys."""
-    err_spec = make_spec("err_handler")
-    child_spec = make_spec("child")
-    root = DAGTaskSpec(
-        name="root",
-        dag_callbacks=[SimpleCallback(task=child_spec, error_callback=err_spec)],
-    )
-    fresh, id_map = root.fresh_copy()
-
-    cb = fresh.dag_callbacks[0]
-    assert isinstance(cb, SimpleCallback)
-    assert cb.error_callback is not None
-    assert cb.error_callback.id != err_spec.id
-    assert id_map[err_spec.id] == cb.error_callback.id
-
-
-def test_fresh_copy_fan_in_remaps_error_callback_id():
-    """_remap also remaps error_callback inside FanInCallback."""
-    err_spec = make_spec("err_handler")
-    collector = make_spec("collector")
-    fan_key = f"dag:fan-in:{collector.id}"
-    branch = DAGTaskSpec(
-        name="branch",
-        dag_callbacks=[FanInCallback(task=collector, fan_in_key=fan_key, error_callback=err_spec)],
-    )
-    root = DAGTaskSpec(name="root", dag_callbacks=[SimpleCallback(task=branch)])
-    fresh, id_map = root.fresh_copy()
-
-    fresh_branch = fresh.dag_callbacks[0].task
-    fan_in_cb = fresh_branch.dag_callbacks[0]
-    assert isinstance(fan_in_cb, FanInCallback)
-    assert fan_in_cb.error_callback is not None
-    assert fan_in_cb.error_callback.id != err_spec.id
-    assert id_map[err_spec.id] == fan_in_cb.error_callback.id
-
-
-def test_fresh_copy_none_error_callback_stays_none():
-    """_remap leaves error_callback as None when not set."""
-    child_spec = make_spec("child")
-    root = DAGTaskSpec(name="root", dag_callbacks=[SimpleCallback(task=child_spec)])
-    fresh, _ = root.fresh_copy()
-
-    cb = fresh.dag_callbacks[0]
-    assert cb.error_callback is None
-
-
 # ── FromParent ────────────────────────────────────────────────────────────────
 
 
@@ -613,36 +492,3 @@ def test_merge_single_predecessor_never_raises(register_collector):
 
     merged = DAGNode.merge(branch, into=collector)
     assert merged is collector
-
-
-# ── ErrorCallback (error handlers on leaf nodes) ──────────────────────────────
-
-
-def test_on_error_gives_a_leaf_an_error_callback():
-    leaf = DAGNode("leaf")
-    handler = DAGNode("handler")
-    leaf.on_error(handler)
-    (cb,) = leaf.to_spec().dag_callbacks
-    assert isinstance(cb, ErrorCallback)
-    assert cb.error_callback.id == handler.id
-
-
-def test_a_fresh_copy_remaps_an_error_callback():
-    leaf = DAGNode("leaf").on_error(DAGNode("handler"))
-    spec = leaf.to_spec()
-    copied, id_map = spec.fresh_copy()
-    (cb,) = copied.dag_callbacks
-    assert isinstance(cb, ErrorCallback)
-    assert cb.error_callback.id == id_map[spec.dag_callbacks[0].error_callback.id]
-    assert cb.error_callback.id != spec.dag_callbacks[0].error_callback.id
-
-
-def test_rebuilding_a_spec_keeps_its_error_callback():
-    """`_spec_to_dag_node` rebuilds fan-out arms and collectors; their leaf handlers must survive."""
-    from jobbers.task_processor import _spec_to_dag_node
-
-    spec = DAGNode("leaf").on_error(DAGNode("handler")).to_spec()
-    rebuilt = _spec_to_dag_node(spec).to_spec()
-    (cb,) = rebuilt.dag_callbacks
-    assert isinstance(cb, ErrorCallback)
-    assert cb.error_callback.name == "handler"

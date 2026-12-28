@@ -496,7 +496,7 @@
       },
       "post": {
         "summary": "Create Queue",
-        "description": "Create a new queue with its configuration. Returns 409 if the queue already exists.",
+        "description": "Create a new queue with its configuration. Returns 409 if the queue already exists.\n\nThe response carries a ``warning`` when no role holds the queue yet: until one does,\nnothing polls it.",
         "operationId": "create_queue_queues_post",
         "requestBody": {
           "content": {
@@ -579,7 +579,7 @@
     "/queues/{queue_name}": {
       "put": {
         "summary": "Update Queue",
-        "description": "Create or update the configuration for a queue.\n\nThe path name is the one that is saved, but the body's ``name`` is still validated\nagainst QUEUE_NAME_PATTERN by ``QueueConfig`` -- an unparseable name in the body is a\n422 even though the value is then discarded.",
+        "description": "Create or update the configuration for a queue.\n\nThe path name is the one that is saved, but the body's ``name`` is still validated\nagainst QUEUE_NAME_PATTERN by ``QueueConfig`` -- an unparseable name in the body is a\n422 even though the value is then discarded. The response carries a ``warning`` when\nno role holds the queue.",
         "operationId": "update_queue_queues__queue_name__put",
         "parameters": [
           {
@@ -630,7 +630,7 @@
       },
       "delete": {
         "summary": "Delete Queue",
-        "description": "Delete a queue and remove it from all roles. Returns 404 if the queue does not exist.",
+        "description": "Delete a queue and remove it from all roles. Returns 404 if the queue does not exist.\n\nReturns 409 while the queue still has queued, running or scheduled tasks, which the\ndelete would strand; ``?force=true`` deletes anyway. Dead-lettered tasks are not\nchecked. The check and the delete are separate steps, so work arriving in between\nis not caught: stop submitting to the queue first.",
         "operationId": "delete_queue_queues__queue_name__delete",
         "parameters": [
           {
@@ -640,6 +640,16 @@
             "schema": {
               "type": "string",
               "title": "Queue Name"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Force"
             }
           }
         ],
@@ -1329,7 +1339,7 @@
     "/submit-dag": {
       "post": {
         "summary": "Submit Dag",
-        "description": "Submit an ad-hoc DAG defined as a mermaid flowchart.\n\nParses the diagram, assigns ULIDs to each node, initialises fan-in Redis\nsets, and enqueues all root tasks.  Returns the IDs of the submitted root\ntasks.\n\nReturns 400 for a DAG with several roots when any root's queue is rate-limited\n(the limit could admit some roots and reject the rest), and 429 when a single\nroot is rejected by its queue's rate limit; nothing is submitted in either case.",
+        "description": "Submit an ad-hoc DAG defined as a mermaid flowchart.\n\nParses the diagram, assigns ULIDs to each node, initialises fan-in Redis\nsets, and enqueues all root tasks.  Returns the IDs of the submitted root\ntasks.\n\nReturns 400 for a DAG naming a queue that does not exist, and for a DAG with\nseveral roots when any root's queue is rate-limited\n(the limit could admit some roots and reject the rest), and 429 when a single\nroot is rejected by its queue's rate limit; nothing is submitted in either case.",
         "operationId": "submit_dag_submit_dag_post",
         "requestBody": {
           "content": {
@@ -1370,7 +1380,7 @@
     "/cron-dags": {
       "post": {
         "summary": "Create Cron Dag",
-        "description": "Create a new cron-scheduled DAG entry.",
+        "description": "Create a new cron-scheduled DAG entry. Returns 400 if the diagram names a queue that does not exist.",
         "operationId": "create_cron_dag_cron_dags_post",
         "requestBody": {
           "required": true,
@@ -1957,16 +1967,12 @@
                 },
                 {
                   "$ref": "#/components/schemas/RouterCallback"
-                },
-                {
-                  "$ref": "#/components/schemas/ErrorCallback"
                 }
               ],
               "discriminator": {
                 "propertyName": "type",
                 "mapping": {
                   "dynamic_fanout": "#/components/schemas/DynamicFanOutCallback",
-                  "error": "#/components/schemas/ErrorCallback",
                   "fan_in": "#/components/schemas/FanInCallback",
                   "router": "#/components/schemas/RouterCallback",
                   "simple": "#/components/schemas/SimpleCallback"
@@ -2125,16 +2131,6 @@
               }
             ],
             "title": "Fan In Ttl"
-          },
-          "error_callback": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DAGTaskSpec"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "type": "object",
@@ -2143,25 +2139,6 @@
         ],
         "title": "DynamicFanOutCallback",
         "description": "Declarative dynamic fan-out driven by the dispatcher task's result data.\n\nThe processor reads arm parameters from the dispatcher task's results and\nspawns one arm instance per entry.\n\n``arm_root`` is a template ``DAGTaskSpec`` for the root of each arm chain.\nEach entry in ``dispatcher.results[\"items\"]`` (a list of dicts) is\nshallow-merged into the arm root's parameters (entry values take precedence\nover the template's static parameters).\n\n``collector`` is submitted once every arm instance has finished: each instance\nis tracked as a scope (``Task.scope_id``) that closes when it has no pending\nwork left. The collector keeps its spec id; it is also the fan-out's id.\n\nThis callback type is produced by the mermaid parser when it encounters a\n``==>`` fan-out edge.  Task functions that need runtime control over arm\nstructure should continue to use ``DynamicFanOut`` / ``TaskResult`` instead."
-      },
-      "ErrorCallback": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "const": "error",
-            "title": "Type",
-            "default": "error"
-          },
-          "error_callback": {
-            "$ref": "#/components/schemas/DAGTaskSpec"
-          }
-        },
-        "type": "object",
-        "required": [
-          "error_callback"
-        ],
-        "title": "ErrorCallback",
-        "description": "Submit ``error_callback`` when the parent task fails permanently; nothing on success.\n\nEvery other callback carries an optional ``error_callback`` alongside its success\npath, so a node's ``-.->`` edge normally rides on one of them. A node with no\nsuccess path -- a leaf, an arm's last step, a collector with nothing after it -- has\nnothing to carry one, and this callback is how its error handler is recorded.\n``generate_error_callbacks`` treats it like any other (deduplicating by spec id), and\n``generate_callbacks`` ignores it."
       },
       "FanInCallback": {
         "properties": {
@@ -2177,16 +2154,6 @@
           "fan_in_key": {
             "type": "string",
             "title": "Fan In Key"
-          },
-          "error_callback": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DAGTaskSpec"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "type": "object",
@@ -2242,7 +2209,8 @@
           "rate_numerator": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "integer",
+                "minimum": 1.0
               },
               {
                 "type": "null"
@@ -2253,7 +2221,8 @@
           "rate_denominator": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "integer",
+                "minimum": 1.0
               },
               {
                 "type": "null"
@@ -2275,6 +2244,11 @@
             "type": "boolean",
             "title": "Paused",
             "default": false
+          },
+          "priority": {
+            "type": "integer",
+            "title": "Priority",
+            "default": 0
           }
         },
         "type": "object",
@@ -2363,26 +2337,6 @@
           },
           "router": {
             "$ref": "#/components/schemas/RouterSpec"
-          },
-          "error_callback": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DAGTaskSpec"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "degraded_callback": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DAGTaskSpec"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "type": "object",
@@ -2390,7 +2344,7 @@
           "router"
         ],
         "title": "RouterCallback",
-        "description": "Run a router when the parent task completes and submit the candidate it picks.\n\nProduced by the mermaid parser for a ``parent --> R`` edge into a rhombus\nnode. The router runs synchronously during callback handling; see\n``TaskProcessor._handle_router``."
+        "description": "Run a router when the parent task completes and submit the candidate it picks.\n\nProduced by the mermaid parser for a ``parent --> R`` edge into a rhombus\nnode. The router runs synchronously during callback handling; see\n``TaskProcessor._handle_router``. A routing that fails (the router raises, or matches\nno or several candidates) halts: a FAILED placeholder stands in for the router."
       },
       "RouterSpec": {
         "properties": {
@@ -2472,16 +2426,6 @@
           },
           "task": {
             "$ref": "#/components/schemas/DAGTaskSpec"
-          },
-          "error_callback": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DAGTaskSpec"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "type": "object",
@@ -2712,16 +2656,12 @@
                 },
                 {
                   "$ref": "#/components/schemas/RouterCallback"
-                },
-                {
-                  "$ref": "#/components/schemas/ErrorCallback"
                 }
               ],
               "discriminator": {
                 "propertyName": "type",
                 "mapping": {
                   "dynamic_fanout": "#/components/schemas/DynamicFanOutCallback",
-                  "error": "#/components/schemas/ErrorCallback",
                   "fan_in": "#/components/schemas/FanInCallback",
                   "router": "#/components/schemas/RouterCallback",
                   "simple": "#/components/schemas/SimpleCallback"

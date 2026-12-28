@@ -60,11 +60,14 @@ fetch_data(limit=100, ids=~WzEsMiwzXQ==, config=~eyJyZXRyaWVzIjozfQ==)
 | Arrow | Meaning |
 | ----- | ------- |
 | `-->` | **Success callback** — fires when the source task completes successfully. Automatically promoted to a `FanInCallback` when the destination has ≥ 2 incoming `-->` edges. |
-| `-.->` | **Error callback** — fires only when the source reaches `FAILED` status (retries exhausted or unexpected exception). `CANCELLED`, `STALLED`, and `DROPPED` outcomes do **not** trigger this, nor do tasks that are still retrying. Each source node may have **at most one** `-.->` target. Diagrams with more than one `-.->` from the same source are rejected with a parse error. |
 | `==>` | **Dynamic fan-out** — the source task's results drive a runtime fan-out. The destination is the arm-chain root template. See the Dynamic fan-out section below. |
 | `--o` | **Fan-in boundary** — marks the arm terminal. The destination is the collector task submitted once all arm instances have completed. |
 
 Every arrow is valid mermaid, so a jobbers diagram renders in any mermaid viewer. A fan-out always reads `results["items"]`.
+
+Any other arrow (`---`, `->`, `-.-`, `==o`, `A & B --> C`, ...) is a parse error naming the line, so a typo can't silently drop an edge and turn its ends into separate roots. Fan-out was once written `-->>`; it is now `==>`, and the error for `-->>` says so.
+
+**There are no error edges.** `-.->` used to declare a task to run when its source failed; it is now a parse error, with a message saying why. A task that fails permanently halts its path: it holds its run (and, inside a fan-out, its arm) stuck and resumable, so an operator can fix the cause and `POST /dags/{dag_run_id}/resume`. A task that wants a fallback catches its own error and returns a result that says what happened, and its successor decides what that means. See [Handling failures](task-design-guide.md#handling-failures).
 
 ### Queues
 
@@ -75,16 +78,15 @@ flowchart TD
     start((start)) -->|heavy| A["fetch"]
     A -->|bulk| B["transform"]
     B --> C["publish"]
-    A -.->|ops| E["on_fetch_failed"]
 ```
 
-`A` runs on `heavy`, `B` on `bulk`, `E` on `ops`, and `C` on `default`: an unlabelled edge means the default queue, never "the same queue as before".
+`A` runs on `heavy`, `B` on `bulk`, and `C` on `default`: an unlabelled edge means the default queue, never "the same queue as before".
 
 - **Roots.** A root has no incoming edge, so it is labelled from a **start marker**, a circle node (`start((start))`, any id and text) that is not a task. A start marker's edges must be labelled `-->` edges, each to a node with no other predecessor.
 - **Joins and collectors.** A node with several incoming edges takes its labelled edges' queue, and they must agree; unlabelled ones defer to them. A diagram that gives one node two queues is a parse error.
 - **Fan-outs.** `A ==>|heavy| B` runs every arm instance's `B` on `heavy`. To spread a fan-out across queues, route each item: `A ==> R` and then `R -->|us| US["process"]`, `R -->|eu| EU["process"]`. The router's `RouteTo("process", queue="eu")` selects between the two.
 - **Routers.** A router does not run on a queue, so a label on the edge *into* a router is a parse error. Label its candidates' edges instead.
-- Labels follow the queue-name rule (`[a-zA-Z_][a-zA-Z0-9_]*`), and the queue must exist — see [queue-operations.md](queue-operations.md).
+- Labels follow the queue-name rule (`[a-zA-Z_][a-zA-Z0-9_]*`), and the queue must exist. Every queue the diagram names is checked at submit, router candidates and fan-out arms included, since any of them may run: one missing queue rejects the DAG with a 400 and nothing is written. See [queue-operations.md](queue-operations.md).
 
 The generator writes the queue on every edge into a node, and draws a `start((start))` marker for a root on a non-default queue, so its output parses back to the same spec.
 
@@ -95,7 +97,6 @@ Edges involving a **router node** (`R{"..."}`) mean something different — see 
 | `A --> R` | The router runs **once** over `A`'s results and submits the one candidate it picks. A router takes exactly one incoming edge. |
 | `A ==> R` | The router runs **once per item** in `A.results["items"]`; each item is routed independently. |
 | `R --> B` | `B` is a **candidate** the router may select. A router needs at least one. |
-| `R -.-> err` | The router's **degraded** path — fires when the router raises or resolves to no/several candidates. Distinct from the parent's own `A -.-> err`, which fires when `A` itself fails; one diagram may declare both, and `A --> R; A -.-> E` runs `E` on a failure of `A`. Not allowed on a per-item (`==>`) router. |
 
 ---
 
@@ -167,14 +168,12 @@ flowchart TD
     C["process_chunk_b"]
     D["merge_results"]
     E["notify_slack(channel=ops)"]
-    err["notify_failure(channel=alerts)"]
 
     A --> B
     A --> C
     B --> D
     C --> D
     D --> E
-    A -.-> err
 ```
 
 What this describes:
@@ -183,7 +182,7 @@ What this describes:
 2. `A` fans out to `B` and `C` in parallel.
 3. `B` and `C` fan in to `D` — `D` runs only once both complete.
 4. `D` chains to `E` (`notify_slack`).
-5. If `A` fails permanently, `err` (`notify_failure`) is submitted instead.
+5. If `A` fails permanently, nothing after it runs: the run is stuck and resumable.
 
 ---
 
@@ -354,16 +353,14 @@ In system-generated diagrams (task detail view), arm nodes are expanded with the
 - Each dispatcher node may have **at most one** `==>` edge.  Multiple fan-out edges from the same source are rejected with a parse error.
 - Each arm terminal may have **at most one** `--o` edge.
 - `--o` cannot be used as a generic Mermaid circle-head arrow in Jobbers diagrams; it always means "fan-in boundary".
-- An arm is its own scope: everything reachable from the `==>` target through `-->` and `-.->`
-  edges, up to the `--o` edges. The arm is entered only by its `==>` and left only by `--o`. Any
+- An arm is its own scope: everything reachable from the `==>` target through `-->` edges, up to
+  the `--o` edges. The arm is entered only by its `==>` and left only by `--o`. Any
   other edge across that boundary is a parse error, for example `Z --> Y` from outside into the arm,
   or `X --> C` from an arm node to the collector. Each arm is cloned once per item, so an edge
   between it and an outside node has no meaning.
 - Every `--o` leaving one arm must reach the same collector. A node belongs to at most one arm, so
   two fan-outs cannot share arm nodes. `--o` outside an arm is a parse error.
-- Error callbacks (`-.->`) work on any node: the dispatcher, any node inside an arm (including its
-  last step), and a collector. Inside an arm, the error handler runs inside that arm instance. As for
-  any failure in an arm, the arm stays open until the failed task is resumed; see
+- A task that fails inside an arm holds the arm open until it is resumed; see
   [When an arm fails](dag-composition.md#when-an-arm-fails).
 
 ---
@@ -379,14 +376,12 @@ flowchart TD
     B["fast_path"]
     C["slow_path"]
     D["report"]
-    err["notify_bad_route"]
 
     A --> R
     R --> B
     R -->|heavy| C
     B --> D
     C --> D
-    R -.-> err
 ```
 
 When `A` completes, `route_by_size` runs and selects `fast_path` or `slow_path`. Only the selected branch is ever submitted.
@@ -503,8 +498,6 @@ Outside an arm, a router and a fan-out compose freely:
 | ----- | ------- |
 | Route after a fan-out completes | `A ==> X; X --o C; C --> R; R --> D` |
 | Fan out from a router's choice | `A --> R; R --> B; B ==> X; X --o C` |
-| Route on a fan-out's error node | `A ==> X; X --o C; A -.-> E; E --> R` |
-| Fan out from a degraded node | `R -.-> D; D ==> X; X --o C` |
 | Route after a nested fan-out's outer collector | `A ==> B; B ==> X; X --o IC; IC --o OC; OC --> R` |
 
 Edge declaration order does not matter. **Inside an arm**, routers work too:
@@ -530,23 +523,16 @@ parent task stays `COMPLETED` (it did its own work correctly) with its own `erro
 unrelated callbacks still fire. Returning `None` is *not* a failure: it is a deliberate decline, and
 how you drop an item in per-item mode.
 
-Which of two shapes you get depends on whether the router declares a `-.->` edge **off the rhombus**
-(`R -.-> D`). An error edge off the *parent* (`A -.-> E`) is a different thing entirely — it fires when
-`A` fails, in which case the routing never ran at all — and does not make a router fall back. There is
-no separate policy to set:
-
-| | no `R -.->` (**halt**) | `R -.->` declared (**fall back**) |
-| --- | --- | --- |
-| Placeholder status | `FAILED` | `COMPLETED`, with the error in `errors` |
-| Branch | not run | the `-.->` node runs instead |
-| Inherits the parent's fan-in | yes — the collector waits on the placeholder | no — the `-.->` node does |
-| DAG run status | stuck; resumable | `degraded` |
-| In the DLQ | yes (`DeadLetterPolicy.SAVE`) | no |
+A router failure always **halts**. The placeholder is `FAILED`, lands in the DLQ
+(`DeadLetterPolicy.SAVE`), and makes the run stuck and resumable; inside a fan-out arm it is pending
+in the arm's scope, which holds the arm (and its collector) until the resume. The candidate is not
+run. A router that wants a fallback writes it itself: it catches the problem and returns its fallback
+candidate. See [Handling failures](task-design-guide.md#handling-failures).
 
 The placeholder runs on the parent's queue and shares the router node's id, so the rhombus in a
-rendered diagram carries its state: red when halted, amber (`degraded`) when the fallback was taken,
-and the usual purple when the router resolved normally — purple means "decision point", and the node
-that went green is the candidate it picked.
+rendered diagram carries its state: red when halted, and the usual purple when the router resolved,
+whether the first time or after a resume. Purple means "decision point"; the node that went green is
+the candidate it picked.
 
 **Resuming a halted router.** Deploy a fix, then `POST /dags/{dag_run_id}/resume`. The placeholder is
 `FAILED`, so it is already a stuck task; resuming re-runs the router against the parent's *stored*
@@ -557,8 +543,7 @@ resumable — the run's whole task history has to be intact, which is the same r
 has.
 
 Metrics: `router_failures` (tagged `router`, and `reason` — `unregistered` / `raised` /
-`no_candidate` / `ambiguous` / `invalid_return`) and `router_fallbacks` (tagged `router`).
-`halted = router_failures - router_fallbacks`. An unregistered router is the one transient reason — a
+`no_candidate` / `ambiguous` / `invalid_return`, and `mode`). An unregistered router is the one transient reason — a
 rolling deploy where some workers lack it — and is recorded as `retryable` on the placeholder.
 
 **Per-item mode** is all-or-nothing: the first item the router cannot route abandons the *whole*
@@ -566,9 +551,7 @@ fan-out — no arm, no collector, no fan-in set — and leaves a `FAILED` placeh
 shape above does. Partial dispatch would be worse than none: the collector's fan-in set would be sized
 for arms that exist alongside arms that never will. Because nothing was submitted, a resume simply
 re-drives the entire `DynamicFanOutCallback` (which the placeholder carries) with freshly minted arm
-and collector ids; there is no half-built fan-out to reconcile against. There is no fall-back shape,
-which is why `R -.->` on a per-item router is a parse error — a degraded node would have to stand in
-for some items and not others.
+and collector ids; there is no half-built fan-out to reconcile against.
 
 ### Constraints
 
@@ -577,20 +560,13 @@ for some items and not others.
   at parse time, so a second parent would submit the same candidate task ids a second time. Give each
   parent its own router node.
 - A candidate's only incoming edge is its router's. Another path into it (`A --> B`, `A ==> B`,
-  `X --o B`, `X -.-> B` where `B` is a candidate) is a parse error for the same reason.
-- A degraded node's only incoming edge is its router's `-.->`. Two routers cannot share one
-  (`R1 -.-> D; R2 -.-> D`), and neither can a router and a task (`R -.-> D; X --> D` or `X -.-> D`):
-  `D`'s id is pre-assigned, so two failures would submit it twice, and making that safe would need an
-  implicit fan-in. Draw one degraded node per router. Together with the candidate rule, this means no
-  task is reachable from two routers, whether as a choice or as a fallback.
+  `X --o B` where `B` is a candidate) is a parse error for the same reason. So no task is reachable
+  from two routers.
 - Candidates must be tasks: router chaining (`R1 --> R2`) is not supported. A candidate may itself
   feed a router (`R1 --> B; B --> R2`) — that is a task between the two, not chaining, and nests to
   any depth.
 - Candidates must be distinguishable — no two may share the same `(name, version, queue)`.
-- A router cannot be a dispatcher (`R ==>`), an arm terminal (`R --o`), a collector (`X --o R`), or the
-  target of an error edge (`X -.-> R`).
-- A **per-item** router (reached by `==>`) cannot declare a degraded edge (`R -.-> D`); the fan-out is
-  all-or-nothing. Put the `-.->` on the dispatcher to handle the dispatcher's own failure.
+- A router cannot be a dispatcher (`R ==>`), an arm terminal (`R --o`) or a collector (`X --o R`).
 - A queue label on the edge into a router is a parse error; routers do not run on a queue.
 - A router selects at most one candidate. Conditional broadcast is not expressible.
 
@@ -600,17 +576,15 @@ for some items and not others.
 
 | Feature | Status |
 | ------- | ------ |
-| Multiple `-.->` error edges from the same source node | **Parse error.** The parser rejects diagrams with more than one error edge per source. |
+| An arrow other than `-->`, `==>` or `--o` (including the retired `-->>` and `-.->`) | **Parse error.** The edge is never silently dropped. |
+| An error callback (`-.->`) | **Not supported.** A failed task halts its path and the run is resumed; a task that wants a fallback handles its own error. |
 | An edge crossing a fan-out arm boundary, other than `==>` in and `--o` out | **Parse error.** An arm is cloned per item. |
 | Multiple arm template chains from one dispatcher | **Not supported.** Each dispatcher has a single arm template. |
 | Router chaining (`R1 --> R2`) | **Parse error.** Candidates must be task nodes. |
 | A router selecting several candidates | **Not supported.** One candidate, or none. |
 | A router with two incoming edges | **Parse error.** Exactly one parent; one router node per parent. |
 | A candidate with an incoming edge besides its router's | **Parse error.** It would be submitted twice. |
-| A degraded node shared by two routers, or with any other incoming edge | **Parse error.** It would be submitted twice; give each router its own degraded node. |
 | A node fed by both a router branch and an unconditional edge | **Parse error.** The fan-in set cannot be sized. |
-| A join mixing an error path with any other predecessor (`A --> B; A -.-> E; E --> C; B --> C`) | **Parse error.** An error path runs only if its source fails, so the join's set cannot be sized. A join wholly inside one error path is fine. |
-| A degraded edge on a per-item router (`A ==> R; R -.-> D`) | **Parse error.** The fan-out is all-or-nothing; see Failure handling. |
 
 ---
 

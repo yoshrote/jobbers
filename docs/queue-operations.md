@@ -21,6 +21,7 @@ this describes how to turn them on a system that is already running.
 | --- | --- | --- | --- |
 | `max_concurrent` | Yes | `config:version` + role refresh tag | One `CONFIG_POLL_INTERVAL` (default 5s); workers, one fetch cycle |
 | Rate limit fields | Yes | `config:version` | One `CONFIG_POLL_INTERVAL` per Manager replica |
+| `priority`, `paused` | Yes | `config:version` | Workers, one fetch cycle |
 | Role membership (`PUT /roles/{name}`) | Yes | Refresh tag + `queue-config-refresh:{role}` pub/sub | Effectively immediate; one fetch cycle if pub/sub is missed |
 | Creating a queue | Yes | `config:version` | One `CONFIG_POLL_INTERVAL` |
 | Deleting a queue | Yes, **destructive** | `config:version` + refresh tags | See §5 |
@@ -44,7 +45,11 @@ usually why.
 ## 2. The two ordering rules
 
 **Create the queue before anything submits to it.** `validate_task` rejects a task
-whose queue does not exist, and `get_queue_config` caches negative lookups. Queue
+whose queue does not exist, and `submit_dag` rejects a DAG naming one anywhere in it
+(router candidates and fan-out arms included) with nothing written. A cron entry is
+checked when it is saved and again at every run; a run whose queue was deleted is
+skipped with an error logged, and the entry moves on to its next time.
+`get_queue_config` caches negative lookups. Queue
 creation bumps `config:version`, which expires that cache, so a too-early probe
 recovers within one `CONFIG_POLL_INTERVAL` rather than sticking forever — but
 submissions in that window still fail.
@@ -53,8 +58,10 @@ submissions in that window still fail.
 consumption. A queue that exists but belongs to no role accepts submissions and has
 no consumer; worse, the Scheduler promotes due tasks only for **its own role's
 queues** ([scheduler_proc.py](../jobbers/runners/scheduler_proc.py)), so retry-delayed
-and scheduled tasks for an unpolled queue are never dispatched at all. Nothing warns
-you.
+and scheduled tasks for an unpolled queue are never dispatched at all.
+`POST /queues` and `PUT /queues/{name}` return a `warning` in the response, and the
+admin UI shows it, while no role holds the queue. It is only a warning, since a new
+queue is normally created first and added to a role next.
 
 ---
 
@@ -151,6 +158,27 @@ POST /roles   { "name": "ml_role", "queues": ["heavy_ml"] }
 Give a queue its own role the moment you want a separate worker pool, a separate
 failure domain, or to scale or pause it independently.
 
+### 4.6 Rank a worker's queues
+
+```bash
+PUT /queues/urgent  { "name": "urgent", "max_concurrent": 10, "priority": 10 }
+```
+
+A worker tries its queues in `priority` order, highest first (default `0`; negative
+values are allowed). It takes from a lower queue only when every higher one is
+empty, paused or at its `max_concurrent`. Queues of equal priority take turns, one
+fetch each, so two busy queues at the same priority are drained alternately. Within a
+queue the oldest task always goes first.
+
+Priority is **strict**: a high-priority queue that never empties starves the queues
+below it on every worker whose role holds both. If a low queue must keep moving, cap
+the high one with `max_concurrent`, which leaves the rest of the worker's slots to
+the lower queues, or give the low queue its own role (§4.5).
+
+Priority only ranks the queues of one worker's role against each other. It does not
+make a queue's tasks go ahead of another role's, and it does not reorder tasks
+already inside a queue.
+
 ---
 
 ## 5. Destructive changes
@@ -203,17 +231,31 @@ left is invisible rather than merely stranded.
 | Dead letter | `GET /dead-letter-queue?queue=X` | Resubmitting these later re-enqueues to the deleted queue |
 
 ```bash
-DELETE /queues/X   # 404 if it does not exist; no other guard
+DELETE /queues/X              # 404 if it does not exist; 409 while work is left
+DELETE /queues/X?force=true   # delete anyway
 ```
 
-`DELETE /queues/{name}` returns 404 for an unknown queue and otherwise always
-succeeds. **It does not check any of the four.** A delete guard (409 unless
-`?force=true`) is a known gap — see
-[.claude/plans/lane-as-primitive.md](../.claude/plans/lane-as-primitive.md) §6.3.
+`DELETE /queues/{name}` returns 409, naming what is left, while the queue has
+**queued, running or scheduled** tasks, and deletes only with `?force=true`. It
+does not check the dead letter queue: those tasks wait for a decision rather than
+running on their own, so check them yourself. The check and the delete are two
+steps, so stop submitting to the queue (and pause it) before you delete it.
+
+If scheduled work was stranded anyway, by a forced delete or one that raced a
+retry, the Cleaner's `--report-stranded-scheduled` logs a warning for every
+deleted queue that still holds scheduled tasks. Recreating the queue and putting it
+in a role releases them.
 
 Scheduled tasks are the ones that catch people out, because they can be hours in the
 future under exponential backoff. A queue whose active set is empty can still have a
 schedule set full of retries.
+
+**The `default` queue comes back.** On a dynamic routing backend the Manager and
+Worker create the `default` queue and the `default` role at startup when either is
+missing. Deleting either works until the next start, then it reappears with default
+settings (the role polling only `default`). It is the queue an unlabelled DAG edge
+and a bare `submit()` use, so keep it, and change its limits or the role's queues
+instead of deleting them.
 
 ### 5.3 Do not rename a queue
 
@@ -260,14 +302,16 @@ harmless: the config never changes, so workers get back what they already had.
 
 ## 7. Known sharp edges
 
-Stated plainly, because each one is a way to lose work and none is currently guarded:
+Stated plainly, because each one is a way to lose work:
 
 - **Pause holds, it does not refuse.** Nothing stops submissions to an existing queue; a paused queue keeps accepting work (§5.1).
-- **No delete guard.** `DELETE /queues/{name}` does not check for queued, scheduled,
-  in-flight or dead-lettered work (§5.2).
+- **The delete guard skips the dead letter queue**, and a forced delete strands
+  whatever is left (§5.2).
 - **A queue in no role is a black hole**, and its scheduled tasks never dispatch at
-  all (§2).
+  all. Saving such a queue warns, but nothing refuses it (§2).
 - **`max_concurrent` is per worker**, so the global ceiling is `cap × workers` (§4.2).
+- **Priority is strict.** A busy high-priority queue starves lower queues in the same
+  role (§4.6).
 - **Rate limits gate admissions, not throughput** — retries and DLQ resubmits bypass
   them (§4.3).
 - **A task's queue is frozen at first submit.** Changing configuration never moves
