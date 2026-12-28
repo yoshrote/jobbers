@@ -63,6 +63,15 @@ async def rerun_router(**params: Any) -> dict[str, Any]:
     when the routing halted), so whatever it submits is registered as *its* successor and
     keeps the arm open. If the router declines, its parent -- not this task -- is recorded
     as the arm's terminal (``TaskProcessor._close_in_scope``).
+
+    Running it again is safe, which matters because it can be stopped part way (a SIGTERM
+    after the choice was submitted leaves it ``STALLED``, and a resume runs it again). The
+    router picks the same candidate, under the same pre-assigned id, and the choice is
+    submitted ``only_new``: if the earlier run already submitted it, it is left alone,
+    whatever it has done since. A per-item re-drive is skipped if the earlier run already
+    dispatched the fan-out. The resume clears this task's registrant mark in its arm, as
+    for any retried task, but that costs nothing: this task never reports itself as one
+    of the arm's terminals (``TaskProcessor._close_in_scope``).
     """
     stored = RouterPlaceholderParams.model_validate(params)
     spec = stored.router_spec
@@ -87,7 +96,7 @@ async def rerun_router(**params: Any) -> dict[str, Any]:
         return {"routed": None}
 
     submitted = await submit_router_choice(
-        state_manager, parent, spec, chosen, registrant=get_current_task().id
+        state_manager, parent, spec, chosen, registrant=get_current_task().id, only_new=True
     )
     logger.info(
         "Router '%s' re-run on task %s routed to %s (%s).",
@@ -120,13 +129,26 @@ async def _rerun_per_item_router(
     deploy behaves like the first. It must not write a fresh placeholder instead: the
     placeholder's id is this task's id, so the worker would overwrite it as COMPLETED
     when this task returned, and the arm would close with nothing in it.
+
+    If the fan-out's collector already has a record, an earlier run of this task dispatched
+    the fan-out (dispatch writes the collector in the same transaction as the arms, and the
+    abandoned first attempt wrote nothing), so there is nothing left to do. Dispatching it
+    again would submit a second set of arms.
     """
     cb = stored.fanout_callback
     assert cb is not None  # noqa: S101 -- guaranteed by RouterPlaceholderParams' validator
+    router_name = stored.router_spec.router
+    (collector,) = await state_manager.task_state.get_tasks_bulk([cb.collector.id])
+    if collector is not None:
+        logger.info(
+            "Per-item router '%s' on task %s: its fan-out was already dispatched by an earlier run.",
+            router_name,
+            parent.id,
+        )
+        return {"routed": None, "mode": RouterMode.PER_ITEM.value}
     await TaskProcessor(state_manager)._handle_declarative_fanout(
         parent, cb, registrant=get_current_task().id, raise_router_errors=True
     )
-    router_name = stored.router_spec.router
     logger.info("Per-item router '%s' re-run on task %s re-drove its fan-out.", router_name, parent.id)
     # ``routed`` is a task id in simple mode; there is no single task here, so this
     # reports the mode instead and leaves ``routed`` for what the simple path means by it.

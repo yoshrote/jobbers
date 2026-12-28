@@ -1313,6 +1313,29 @@ async def test_clean_dag_runs_deletes_the_runs_task_records(task_adapter):
 
 
 @pytest.mark.asyncio
+async def test_clean_dag_runs_deletes_an_unreleased_collectors_record(task_adapter):
+    """
+    A collector saved when its fan-out dispatched, but never submitted, goes with its run.
+
+    It is in neither of the run's task sets until it is submitted; the sweep finds it
+    through the run's fan-outs, whose ids are their collectors' ids.
+    """
+    state, submit = task_adapter
+    arm = await _submit_old(submit, ULID1)
+    await state.init_fanout(RUN, _fanout(ULID2, (ULID(), 0, ULID1)))
+    collector = make_task(ULID2, status=TaskStatus.UNSUBMITTED)
+    collector.dag_run_id = RUN
+    await state.save_task(collector)
+    await _settle(state, arm, TaskStatus.FAILED)  # the arm never closes; the collector never runs
+
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+
+    assert await _run_count(state) == 0
+    assert await state.get_task(ULID1) is None
+    assert await state.get_task(ULID2) is None
+
+
+@pytest.mark.asyncio
 async def test_clean_terminal_tasks_skips_dag_tasks(task_adapter):
     """
     clean_terminal_tasks leaves DAG tasks to clean_dag_runs.

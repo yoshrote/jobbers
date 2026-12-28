@@ -642,7 +642,6 @@ class StateManager:
                 run_tasks,
                 note="resubmitted from the dead letter queue",
                 reset_retry_count=reset_retry_count,
-                remove_from_dlq=True,
             )
             resubmitted.extend(run_tasks)
         return resubmitted
@@ -1310,7 +1309,6 @@ class StateManager:
         *,
         note: str,
         reset_retry_count: bool = True,
-        remove_from_dlq: bool = False,
     ) -> None:
         """
         Put stuck tasks of one DAG run back on their queues: the one retry path for DAG tasks.
@@ -1327,7 +1325,11 @@ class StateManager:
           registered and so must keep the mark;
         - the requeue drops the task's recorded failure from the run in the same
           transaction (``stage_requeue``), so a retried task that succeeds lets the run
-          complete. A saga backend does that step after the requeue.
+          complete. A saga backend does that step after the requeue;
+        - the task's DLQ entry, if it has one, is removed with the requeue: the task is
+          no longer a permanent failure, and a failed retry writes a fresh entry. Left
+          behind, the entry would read as a failure of a task that may since have
+          succeeded.
         """
         if not stuck_tasks:
             return
@@ -1339,7 +1341,9 @@ class StateManager:
         # pending there and needs nothing re-registered. Its registrant mark goes: if the
         # retry spawns nothing, it is one of the arm's terminals. Not for a continuation
         # failure: what its post-processing already registered stays registered, because
-        # the redo skips what is already done, so the mark must stay too.
+        # the redo skips what is already done, so the mark must stay too. (A
+        # jobbers__rerun_router task never reports itself as a terminal, so clearing its
+        # mark is harmless; see TaskProcessor._close_in_scope.)
         await asyncio.gather(
             *(
                 self.reopen_scope_task(dag_run_id, t.scope_id, t.id)
@@ -1355,13 +1359,14 @@ class StateManager:
                 task.retry_attempt = 0
             task.set_status(TaskStatus.SUBMITTED)
 
-        if self._atomic_state is not None and (self._atomic_dlq is not None or not remove_from_dlq):
+        dlq_staged = False
+        if self._atomic_state is not None:
             pipe = self._atomic_state.pipeline(transaction=True)
             for task in stuck_tasks:
                 self._atomic_state.stage_requeue(pipe, task)
-                if remove_from_dlq:
-                    assert self._atomic_dlq is not None  # noqa: S101
+                if self._atomic_dlq is not None:
                     self._atomic_dlq.stage_remove(pipe, task.id, task.queue, task.name)
+            dlq_staged = self._atomic_dlq is not None
             await pipe.execute()
         else:
             # Saga: blob is the source of truth, write it before the queue pointer
@@ -1369,9 +1374,11 @@ class StateManager:
             await asyncio.gather(*(self.task_state.save_task(t) for t in stuck_tasks))
             await asyncio.gather(*(self.task_submit.enqueue(t) for t in stuck_tasks))
             await self.task_state.forget_dag_run_task_outcomes(dag_run_id, [t.id for t in stuck_tasks])
-            if remove_from_dlq:
-                for task in stuck_tasks:
-                    await self.dead_queue.remove_from_dlq(task.id, task.queue, task.name)
+        if not dlq_staged:
+            # The DLQ is on another backend: remove the entries after the requeue, so a
+            # crash in between leaves an entry for a requeued task, never the reverse.
+            for task in stuck_tasks:
+                await self.dead_queue.remove_from_dlq(task.id, task.queue, task.name)
 
     async def monitor_task_cancellation(self, task_id: ULID) -> None:
         """Wait for a cancel signal for this task and raise the matching error when it arrives."""

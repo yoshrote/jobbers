@@ -23,7 +23,11 @@ Run the migration tool before starting any process for the first time:
 jobbers_migrate
 ```
 
-This creates the SQL tables for whichever of `ROUTING_BACKEND` / `TASK_BACKEND` / `DLQ_BACKEND` / `TASK_SCHEDULER_BACKEND` / `CRON_DAG_SCHEDULER_BACKEND` are actually set to `sql` (an all-non-SQL deployment creates nothing) — same selective logic every process already applies to itself at startup. When `ROUTING_BACKEND=redis_json`, it also creates the RediSearch routing indexes ahead of time instead of waiting for the first process to start.
+This creates the SQL tables for whichever of `ROUTING_BACKEND` / `TASK_BACKEND` / `DLQ_BACKEND` / `TASK_SCHEDULER_BACKEND` / `CRON_DAG_SCHEDULER_BACKEND` are actually set to `sql` (an all-non-SQL deployment creates nothing) — same selective logic every process already applies to itself at startup.
+
+Run it again after upgrading. It brings an existing database up to date in place: it adds the tables, columns and indexes a release introduced, and existing rows get each new column's default. If it finds something it can't fix by adding (a missing column with no default, or a leftover column that is required but no longer written), it stops with an error naming it and changes nothing; recreate the database, or fix that column by hand. It never drops anything, and doesn't compare column types.
+
+When `ROUTING_BACKEND=redis_json`, it also creates the RediSearch routing indexes ahead of time instead of waiting for the first process to start.
 
 ### Frontend
 

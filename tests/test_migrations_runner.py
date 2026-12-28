@@ -133,3 +133,97 @@ async def test_ensure_redis_json_routing_indexes_creates_indexes_and_closes_clie
 
     assert ensure_indexes_called is True
     fake_client.close.assert_awaited_once()
+
+
+# ── upgrading an existing database in place ─────────────────────────────────
+
+
+async def _columns_and_indexes(engine, table: str) -> tuple[set[str], set[str]]:
+    async with engine.connect() as conn:
+        return await conn.run_sync(
+            lambda c: (
+                {col["name"] for col in inspect(c).get_columns(table)},
+                {idx["name"] for idx in inspect(c).get_indexes(table)},
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_adds_a_missing_column_with_a_server_default_to_existing_rows(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'jobbers.db'}")
+    try:
+        await runner.run_migrations(engine)
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("INSERT INTO queues (name, max_concurrent) VALUES ('q', 1)")
+            await conn.exec_driver_sql("ALTER TABLE queues DROP COLUMN priority")
+
+        await runner.run_migrations(engine)
+
+        async with engine.connect() as conn:
+            rows = (await conn.exec_driver_sql("SELECT name, priority FROM queues")).all()
+        assert rows == [("q", 0)]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_adds_a_missing_index_to_an_existing_table(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'jobbers.db'}")
+    try:
+        await runner.run_migrations(engine)
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("DROP INDEX idx_task_fan_in_dag_run")
+
+        await runner.run_migrations(engine)
+
+        _, indexes = await _columns_and_indexes(engine, "task_fan_in")
+        assert "idx_task_fan_in_dag_run" in indexes
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_refuses_a_missing_not_null_column_without_a_default(tmp_path):
+    """Existing rows would have no value for it; nothing is changed, including other fixable gaps."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'jobbers.db'}")
+    try:
+        await runner.run_migrations(engine)
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("ALTER TABLE queues DROP COLUMN priority")  # fixable
+            await conn.exec_driver_sql("DROP TABLE dag_run_outcomes")
+            await conn.exec_driver_sql(
+                "CREATE TABLE dag_run_outcomes (dag_run_id VARCHAR(26) NOT NULL, task_id VARCHAR(26) NOT NULL,"
+                " PRIMARY KEY (dag_run_id, task_id))"
+            )  # missing the NOT NULL `outcome`
+
+        with pytest.raises(runner.SchemaMismatchError, match=r"dag_run_outcomes\.outcome"):
+            await runner.run_migrations(engine)
+
+        columns, _ = await _columns_and_indexes(engine, "queues")
+        assert "priority" not in columns
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_refuses_a_dropped_not_null_column_without_a_default(tmp_path):
+    """Every insert, which no longer names it, would fail."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'jobbers.db'}")
+    try:
+        await runner.run_migrations(engine)
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("ALTER TABLE queues ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0")
+            await conn.exec_driver_sql("ALTER TABLE roles ADD COLUMN legacy_optional INTEGER")
+        await runner.run_migrations(engine)  # a nullable or defaulted leftover is left alone
+
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("DROP TABLE role_queues")
+            await conn.exec_driver_sql("DROP TABLE roles")
+            await conn.exec_driver_sql(
+                "CREATE TABLE roles (name VARCHAR PRIMARY KEY, refresh_tag VARCHAR, legacy INTEGER NOT NULL)"
+            )
+
+        with pytest.raises(runner.SchemaMismatchError, match=r"roles\.legacy is no longer in the schema"):
+            await runner.run_migrations(engine)
+    finally:
+        await engine.dispose()

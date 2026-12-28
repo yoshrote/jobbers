@@ -348,7 +348,7 @@ Known limit: a run whose task hangs with no `max_heartbeat_interval` stays `runn
 swept. Heartbeats are the documented remedy: a stalled task records a failure, so the run then
 ages out normally.
 
-## Review follow-up: per-task run outcomes (findings 2, 3, 6) -- done
+## Review follow-up: findings 1-6 -- done
 
 A code review of the branch found six problems, each reproduced in
 [tests/test_review_repros.py](../../tests/test_review_repros.py) on Redis and SQL. Findings 2, 3
@@ -368,12 +368,20 @@ compare-and-set on `STARTED`; forgets a task's outcome when it is requeued; and 
 DLQ resubmit one retry path (`_retry_stuck_dag_tasks`). `reconcile_dag_run_task_retry` is gone.
 See "DAG run outcomes" in CLAUDE.md.
 
-Still open, their reproductions still `xfail(strict=True)`:
+Findings 1, 4 and 5 were fixed separately:
 
-- **1.** Re-running a `jobbers__rerun_router` placeholder (simple or per-item) is not safe to
-  repeat, and resume leaves a resumed task's DLQ entry behind.
-- **4.** Redis's `clean_dag_runs` never deletes an unreleased collector's record.
-- **5.** `run_migrations` never adds a new column to an existing SQL table.
+- **1.** A `jobbers__rerun_router` task is safe to run again (a SIGTERM after it acted leaves
+  it `STALLED` for another resume): a simple rerun submits its choice `only_new`, and a
+  per-item rerun skips the dispatch if the fan-out's collector already has a record. Resume
+  now removes a requeued task's DLQ entry in the requeue's transaction, so a resumed task no
+  longer reads as a permanent failure. Clearing a rerun task's registrant mark on resume was
+  checked and is harmless: a rerun task never reports itself as a terminal.
+- **4.** Redis's `clean_dag_runs` also reads `DAG_RUN_FANOUTS` and deletes each fan-out's
+  collector record; a collector saved at dispatch joins the run's sets only when submitted.
+- **5.** `run_migrations` brings an existing table up to date in place
+  (`_upgrade_existing_tables`): adds missing columns (each new column must be nullable or have
+  a server default) and indexes, and raises `SchemaMismatchError`, changing nothing, for what
+  it cannot fix by adding.
 
 ## Decisions
 

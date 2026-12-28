@@ -517,7 +517,12 @@ class SharedTaskAdapterMixin(ABC):
         Delete each idle DAG run whose last task finished more than ``max_age`` ago, whole.
 
         A run goes as a unit: its index entry, metadata, fan-in and scope tracking, and
-        every member task's record (blob, heartbeat, type-index and queue entries).
+        every member task's record (blob, heartbeat, type-index and queue entries). The
+        members are the run's pending and closed tasks plus every fan-out's collector,
+        read from the fan-out hash (a fan-out's id is its collector's id): a collector is
+        saved ``UNSUBMITTED`` when its fan-out dispatches and joins the run's sets only
+        when it is submitted, so a run that ages out with an arm still failed would
+        otherwise leave that record behind for good.
         ``clean_terminal_tasks`` leaves DAG tasks alone for exactly this reason, so a
         parent's results outlive the joins that read them and a stuck task outlives the
         resume that needs it.
@@ -547,11 +552,18 @@ class SharedTaskAdapterMixin(ABC):
             for _, dag_run_id in run_ids:
                 read.smembers(self.DAG_RUN_PENDING(dag_run_id=dag_run_id))
                 read.smembers(self.DAG_RUN_CLOSED(dag_run_id=dag_run_id))
-            sets = cast("list[set[bytes]]", await read.execute())
+                read.hkeys(self.DAG_RUN_FANOUTS(dag_run_id=dag_run_id))
+            sets = await read.execute()
             members: list[tuple[ULID, ULID, bool]] = []  # (run, task, pending)
             for n, (_, dag_run_id) in enumerate(run_ids):
-                members.extend((dag_run_id, ULID.from_bytes(b), True) for b in sets[2 * n])
-                members.extend((dag_run_id, ULID.from_bytes(b), False) for b in sets[2 * n + 1])
+                pending_ids = {ULID.from_bytes(b) for b in sets[3 * n]}
+                closed_ids = {ULID.from_bytes(b) for b in sets[3 * n + 1]}
+                # An unreleased collector is in neither set; it counts as not pending.
+                collector_ids = {
+                    ULID.from_str(k.decode() if isinstance(k, bytes) else k) for k in sets[3 * n + 2]
+                }
+                members.extend((dag_run_id, t, True) for t in pending_ids)
+                members.extend((dag_run_id, t, False) for t in (closed_ids | collector_ids) - pending_ids)
             raws = await self._fetch_task_data_bulk([task_id for _, task_id, _ in members]) if members else []
             by_run: dict[ULID, list[tuple[Task | None, bool]]] = {}
             for (dag_run_id, task_id, pending), raw in zip(members, raws, strict=True):

@@ -4,9 +4,8 @@ Reproductions of the code-review findings on ``decision-nodes`` (findings 1-6).
 Each test drives the failure scenario the review describes through the worker's own entry
 point (``TaskProcessor.process``/``run``) against real backends (``state_manager_real_ta``:
 RedisTaskState over FakeRedis; ``state_manager_sql``: the SQL adapters over SQLite), and
-asserts the behaviour that should hold. They are expected to fail until the matching fix
-lands; each is marked ``xfail(strict=True)`` so the suite stays green and a fix shows up as
-an unexpected pass.
+asserts the behaviour that should hold. All six are fixed; the tests stay as regression
+tests. See "Review follow-up" in ``.claude/plans/decision-nodes-review-fixes.md``.
 """
 
 from __future__ import annotations
@@ -40,10 +39,6 @@ RESULTS: dict[str, dict[str, Any]] = {}
 SM: list[Any] = []
 # What each misbehaving task does on its first call; later calls succeed.
 FIRST_CALL: dict[str, str] = {}
-
-
-def _xfail(finding: int, why: str) -> pytest.MarkDecorator:
-    return pytest.mark.xfail(strict=True, reason=f"review finding {finding}: {why}")
 
 
 async def _cleaner_stalls(sm, task_id: ULID) -> None:
@@ -153,7 +148,7 @@ def _sigterm_after(obj: Any, method: str) -> Iterator[None]:
         delattr(obj, method)
 
 
-# ── finding 1: re-running jobbers__rerun_router duplicates its work ──────────────────
+# ── finding 1: re-running jobbers__rerun_router must not duplicate its work ──────────
 
 
 SIMPLE_ROUTER = """
@@ -179,7 +174,6 @@ async def _halt_then_resume(sm, diagram: str, router: str, choice: str) -> tuple
     return dag_run_id, placeholder_id
 
 
-@_xfail(1, "the simple rerun submits its choice without only_new")
 @pytest.mark.asyncio
 async def test_rerunning_a_simple_router_twice_does_not_resubmit_its_choice(sm):
     dag_run_id, placeholder_id = await _halt_then_resume(sm, SIMPLE_ROUTER, "route_it", "fast")
@@ -197,7 +191,6 @@ async def test_rerunning_a_simple_router_twice_does_not_resubmit_its_choice(sm):
     assert (await _get(sm, fast.id)).status == TaskStatus.COMPLETED, "fast was submitted to run again"
 
 
-@_xfail(1, "the per-item rerun re-dispatches its fan-out without redo")
 @pytest.mark.asyncio
 async def test_rerunning_a_per_item_router_twice_does_not_dispatch_its_fanout_again(sm):
     RESULTS["split"] = {"items": [{"i": 0}, {"i": 1}]}
@@ -216,7 +209,46 @@ async def test_rerunning_a_per_item_router_twice_does_not_dispatch_its_fanout_ag
     assert len((await _by_name(sm, dag_run_id))["leaf"]) == 2, "the fan-out was dispatched twice"
 
 
-@_xfail(1, "resume_dag_run leaves a resumed task's DLQ entry behind")
+NESTED_PER_ITEM = """
+flowchart TD
+    A["split"] ==> L["leaf"]
+    L ==> R{"route_each"}
+    R --> F["fast"]
+    F --o C["collect"]
+    C --o D["first"]
+"""
+
+
+@pytest.mark.asyncio
+async def test_rerunning_a_nested_per_item_router_twice_keeps_its_fanout_as_its_successor(sm):
+    """
+    A per-item rerun stopped after dispatching, then resumed, does not make its parent a terminal.
+
+    The second run skips the dispatch, so nothing re-marks the rerun task as having a
+    successor in the outer arm: the resume must not have cleared that mark.
+    """
+    RESULTS["split"] = {"items": [{"i": 0}]}
+    RESULTS["leaf"] = {"items": [{"j": 0}]}
+    dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(NESTED_PER_ITEM), name="t")
+    await _run(sm, a.id)
+    (leaf,) = (await _by_name(sm, dag_run_id))["leaf"]
+    await _run(sm, leaf.id)  # route_each is not registered yet: the fan-out is abandoned
+    register_router(name="route_each", version=0)(lambda results: "fast")
+    (placeholder_id,) = (await sm.resume_dag_run(dag_run_id)).resumed_task_ids
+
+    with _sigterm_after(sm, "dispatch_fanout"), pytest.raises(asyncio.CancelledError):
+        await _run(sm, placeholder_id)
+    (fast,) = (await _by_name(sm, dag_run_id))["fast"]
+    assert (await _run(sm, fast.id)).status == TaskStatus.COMPLETED
+    (collect,) = (await _by_name(sm, dag_run_id))["collect"]
+    assert (await _run(sm, collect.id)).status == TaskStatus.COMPLETED
+    assert (await sm.resume_dag_run(dag_run_id)).resumed_task_ids == [placeholder_id]
+    assert (await _run(sm, placeholder_id)).status == TaskStatus.COMPLETED
+
+    (outer,) = (await _by_name(sm, dag_run_id))["first"]
+    assert outer.parent_ids == [collect.id]
+
+
 @pytest.mark.asyncio
 async def test_a_resumed_placeholder_leaves_the_dlq(sm):
     _, placeholder_id = await _halt_then_resume(sm, SIMPLE_ROUTER, "route_it", "fast")
@@ -225,7 +257,7 @@ async def test_a_resumed_placeholder_leaves_the_dlq(sm):
     assert await sm.dead_queue.get_by_ids([str(placeholder_id)]) == []
 
 
-# ── finding 2: a worker outcome that loses to the Cleaner's STALLED is still recorded ─
+# ── finding 2: a worker outcome that loses to the Cleaner's STALLED is not recorded ──
 
 
 ONE = 'flowchart TD\n    A["first"] --> B["second"]\n'
@@ -269,7 +301,7 @@ async def test_a_retry_after_the_cleaner_stalled_the_task_does_not_overwrite_sta
     assert (await _run(sm, a.id)).status == TaskStatus.STALLED
 
 
-# ── finding 3: a redo that loses to the Cleaner's STALLED is still recorded ─────────
+# ── finding 3: a redo that loses to the Cleaner's STALLED is not recorded ───────────
 
 
 @pytest.mark.asyncio
@@ -299,7 +331,7 @@ async def test_a_redo_failing_after_the_cleaner_stalled_it_is_not_counted_twice(
     assert CALLS["first"] == 1
 
 
-# ── finding 4: Redis never deletes an unreleased collector's record ───────────────────
+# ── finding 4: aging out a run deletes an unreleased collector's record ───────────────
 
 
 FANOUT = """
@@ -310,9 +342,7 @@ flowchart TD
 
 
 @pytest.mark.asyncio
-async def test_aging_out_a_run_deletes_its_unreleased_collector(sm, request):
-    if request.node.callspec.params["sm"] == "redis":
-        request.applymarker(_xfail(4, "clean_dag_runs only deletes the run's pending/closed members"))
+async def test_aging_out_a_run_deletes_its_unreleased_collector(sm):
     RESULTS["split"] = {"items": [{"i": 0}]}
     FIRST_CALL["leaf"] = "fail"
     dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(FANOUT), name="t")
@@ -330,10 +360,9 @@ async def test_aging_out_a_run_deletes_its_unreleased_collector(sm, request):
     assert await sm.task_state.get_task(collector_id) is None, "the collector's record leaked"
 
 
-# ── finding 5: an existing SQL database is not upgraded ───────────────────────────────
+# ── finding 5: an existing SQL database is upgraded in place ─────────────────────────
 
 
-@_xfail(5, "run_migrations uses create_all, which never adds a column to an existing table")
 @pytest.mark.asyncio
 async def test_migrating_an_existing_database_adds_new_columns(tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'jobbers.db'}")
@@ -355,7 +384,7 @@ async def test_migrating_an_existing_database_adds_new_columns(tmp_path):
         await engine.dispose()
 
 
-# ── finding 6: a DLQ resubmit of a DAG task leaves its run failed ─────────────────────
+# ── finding 6: a DLQ resubmit of a DAG task lets its run complete ───────────────────
 
 
 @pytest.mark.asyncio
