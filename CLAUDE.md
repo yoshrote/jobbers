@@ -301,7 +301,7 @@ Task storage is split across three independent protocols so each concern can use
 | `DeadQueueProtocol` | Dead letter queue | `RedisDeadQueue`, `RedisJSONDeadQueue`, `SQLDeadQueue` |
 | `CronDAGSchedulerProtocol` | Recurring cron-scheduled DAG entries | `RedisCronDAGScheduler`, `SQLCronDAGScheduler`, `StaticCronDAGScheduler` |
 
-Each protocol has an **Atomic sub-protocol** that extends it with pipeline-staging methods (`stage_*`) and a `pipeline()` factory. `StateManager` checks whether the task adapter, scheduler, and DLQ all implement their Atomic sub-protocols at construction time and selects between **atomic pipeline mode** (MULTI/EXEC across all stores) and **saga mode** (sequential writes with Cleaner compensation):
+Each protocol has an **Atomic sub-protocol** that extends it with pipeline-staging methods (`stage_*`) and a `pipeline()` factory. `StateManager` decides at construction time, per store, between **atomic pipeline mode** (the store's writes staged into the task state's transaction) and **saga mode** (written separately, after it, with Cleaner compensation). A scheduler, DLQ or cron scheduler joins the task state's transaction only if it implements its Atomic sub-protocol **and** its `backend_key` equals the task state's, i.e. it shares the datastore connection: a Redis MULTI covers one server, and a Redis pipeline and a SQL transaction cannot hold each other's writes. `_atomic_scheduler`/`_atomic_dlq`/`_atomic_cron` are `None` otherwise, and every write path falls back to its saga branch for that store; `_save_if_status`'s `saga_extra` runs after an atomic save too, for exactly that case. `force_saga=True` makes every store a saga store:
 
 | Atomic sub-protocol | Adds over base |
 | --- | --- |

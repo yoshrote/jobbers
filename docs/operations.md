@@ -106,7 +106,7 @@ Run one or more Manager instances. Because all state lives in Redis and SQL, any
 | `ROUTING_BACKEND` | `sql` | Where queue/role config is stored: `sql`, `redis`, `redis_json`, or `static`. See [routing-backend-feature-matrix.md](routing-backend-feature-matrix.md). |
 | `REDIS_URL` | `redis://localhost:6379` | Redis connection URL |
 | `SQL_PATH` | `sqlite+aiosqlite:///jobbers.db` | SQLAlchemy URL; used when any backend is set to `sql`. Use `postgresql+asyncpg://...` for multi-worker deployments — SQLite does not support `SELECT FOR UPDATE` and is unsafe when multiple workers share the same SQL task state. |
-| `FORCE_SAGA_MODE` | `false` | Set to `true` to disable atomic pipeline mode and force saga coordination across all adapters. Useful for debugging cross-backend state issues. |
+| `FORCE_SAGA_MODE` | `false` | Set to `true` to write the scheduler, DLQ and cron scheduler separately from the task state (saga coordination) even when they share its datastore. Not needed for mixed backends: a store on a different datastore is always written that way. Useful for debugging cross-store state issues. |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | `http://localhost:4317` | OTLP gRPC endpoint for metrics |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | `http://localhost:4317` | OTLP gRPC endpoint for traces |
 | `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | `http://localhost:4317` | OTLP gRPC endpoint for logs |

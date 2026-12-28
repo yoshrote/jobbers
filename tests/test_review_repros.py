@@ -4,8 +4,10 @@ Reproductions of the code-review findings on ``decision-nodes`` (findings 1-6).
 Each test drives the failure scenario the review describes through the worker's own entry
 point (``TaskProcessor.process``/``run``) against real backends (``state_manager_real_ta``:
 RedisTaskState over FakeRedis; ``state_manager_sql``: the SQL adapters over SQLite), and
-asserts the behaviour that should hold. All six are fixed; the tests stay as regression
-tests. See "Review follow-up" in ``.claude/plans/decision-nodes-review-fixes.md``.
+asserts the behaviour that should hold. Findings 1-6 and 8 are fixed; their tests stay
+as regression tests. See "Review follow-up" in ``.claude/plans/decision-nodes-review-fixes.md``.
+Finding 7 is not fixed yet: its test is marked ``xfail(strict=True)``, so the suite stays
+green and a fix shows up as an unexpected pass.
 """
 
 from __future__ import annotations
@@ -18,27 +20,42 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import create_async_engine
+from ulid import ULID
 
 from jobbers import db
+from jobbers.adapters.redis import (
+    RedisCancellationBus,
+    RedisCronDAGScheduler,
+    RedisDeadQueue,
+    RedisRoutingNotifications,
+    RedisTaskScheduler,
+    RedisTaskState,
+    RedisTaskSubmit,
+)
+from jobbers.adapters.sql import SQLDeadQueue, SQLTaskState, SQLTaskSubmit
 from jobbers.context import get_current_task
 from jobbers.migrations.runner import run_migrations
 from jobbers.models.dag import DagRunStatus
+from jobbers.models.queue_config import QueueConfig
 from jobbers.models.task import Task, TaskStatus
 from jobbers.models.task_config import DeadLetterPolicy
-from jobbers.registry import register_router, register_task, reset_registry
+from jobbers.registry import get_task_config, register_router, register_task, reset_registry
+from jobbers.state_manager import StateManager
 from jobbers.task_processor import TaskProcessor
 from jobbers.utils.mermaid_dag import parse_mermaid_dag
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from ulid import ULID
-
 CALLS: dict[str, int] = {}
 RESULTS: dict[str, dict[str, Any]] = {}
 SM: list[Any] = []
 # What each misbehaving task does on its first call; later calls succeed.
 FIRST_CALL: dict[str, str] = {}
+
+
+def _xfail(finding: int, why: str) -> pytest.MarkDecorator:
+    return pytest.mark.xfail(strict=True, reason=f"review finding {finding}: {why}")
 
 
 async def _cleaner_stalls(sm, task_id: ULID) -> None:
@@ -416,3 +433,145 @@ async def test_a_dlq_resubmit_after_a_resume_does_not_run_the_task_again(sm):
             pass
 
     assert (await _get(sm, a.id)).status == TaskStatus.COMPLETED, "the completed task was queued to run again"
+
+
+# ── finding 7: a SIGTERM during a completed task's follow-on work loses that work ──────
+
+
+@_xfail(7, "the CancelledError escapes post_process; the task stays COMPLETED, never closed, never stuck")
+@pytest.mark.asyncio
+async def test_a_sigterm_during_post_processing_leaves_the_run_resumable(sm):
+    """
+    The worker is told to stop while submitting a completed task's successor.
+
+    The function's work is done and saved COMPLETED, but its successor was never
+    submitted. Whatever the worker does on the way out, the run must not be left
+    claiming to be running with nothing able to finish it: the task should be stuck
+    (resumable), and a resume should submit the successor without calling the function.
+    """
+    dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(ONE), name="t")
+
+    async def _sigterm(*args: Any, **kwargs: Any) -> Any:
+        raise asyncio.CancelledError  # the SIGTERM lands while the successor is being submitted
+
+    sm.submit_in_scope = _sigterm
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _run(sm, a.id)
+    finally:
+        del sm.submit_in_scope
+
+    assert "second" not in await _by_name(sm, dag_run_id)  # the follow-on work was lost
+    stored = await _get(sm, a.id)
+    assert stored.status in TaskStatus.stuck_statuses(), f"stored {stored.status}: nothing can resume it"
+    assert (await sm.can_resume_dag_run(dag_run_id)).resumable
+
+    assert await _resume_and_finish(sm, dag_run_id, a.id) == DagRunStatus.COMPLETE
+    assert CALLS["first"] == 1
+
+
+# ── finding 8: atomic mode only joins stores that share a datastore ─────────────────────
+
+
+@pytest.fixture(params=["sql-state+redis-dlq", "redis-state+sql-dlq"])
+def mixed_sm(request, redis, dummy_routing_backend, session_factory):
+    """
+    Build a StateManager whose task state and DLQ are on different backends, as env vars allow.
+
+    E.g. ``TASK_BACKEND=sql`` with the default ``DLQ_BACKEND=redis``. Both adapters
+    implement their Atomic sub-protocol, but they do not share a datastore, so the DLQ
+    must not be staged into the task state's transaction.
+    """
+    if request.param == "sql-state+redis-dlq":
+        task_state: Any = SQLTaskState(session_factory)
+        task_submit: Any = SQLTaskSubmit(session_factory)
+        dead_queue: Any = RedisDeadQueue(redis, task_state)
+    else:
+        task_state = RedisTaskState(redis)
+        task_submit = RedisTaskSubmit(redis, task_state)
+        dead_queue = SQLDeadQueue(session_factory)
+    state_manager = StateManager(
+        dummy_routing_backend,
+        task_state=task_state,
+        task_submit=task_submit,
+        dead_queue=dead_queue,
+        task_scheduler=RedisTaskScheduler(redis, task_state, dummy_routing_backend.get_all_queues),
+        cron_dag_scheduler=RedisCronDAGScheduler(redis),
+        cancellation_bus=RedisCancellationBus(redis),
+        routing_notifications=RedisRoutingNotifications(redis),
+    )
+    assert state_manager._atomic_dlq is None  # different datastores: no shared transaction
+    return state_manager
+
+
+@pytest.mark.asyncio
+async def test_failing_a_task_with_task_state_and_dlq_on_different_backends(mixed_sm):
+    task = Task(id=ULID(), name="first", version=0, queue="default", status=TaskStatus.STARTED)
+    task.attach_config(_registered("first"))
+    await mixed_sm.task_state.save_task(task.model_copy())
+    task.set_status(TaskStatus.FAILED)
+
+    assert await mixed_sm.fail_task(task)
+
+    assert (await mixed_sm.task_state.get_task(task.id)).status == TaskStatus.FAILED
+    assert [t.id for t in await mixed_sm.dead_queue.get_by_ids([str(task.id)])] == [task.id]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_task_can_be_resubmitted_from_a_dlq_on_another_backend(mixed_sm):
+    task = Task(id=ULID(), name="first", version=0, queue="default", status=TaskStatus.FAILED)
+    task.attach_config(_registered("first"))
+    await mixed_sm.task_state.save_task(task)
+    await mixed_sm.dead_queue.add_to_dlq(task, dt.datetime.now(dt.UTC))
+
+    (resubmitted,) = await mixed_sm.resubmit_dead_tasks([task])
+
+    assert resubmitted.status == TaskStatus.SUBMITTED
+    assert await mixed_sm.dead_queue.get_by_ids([str(task.id)]) == []
+
+
+@pytest.mark.asyncio
+async def test_the_cleaner_stalls_a_task_into_a_dlq_on_another_backend(mixed_sm):
+    two_hours_ago = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)
+    task = Task(
+        id=ULID(),
+        name="first",
+        version=0,
+        queue="default",
+        status=TaskStatus.STARTED,
+        submitted_at=two_hours_ago,
+    )
+    task.max_heartbeat_interval = dt.timedelta(minutes=5)
+    task.dead_letter_policy = DeadLetterPolicy.SAVE
+    await mixed_sm.task_state.save_task(task)
+    task.heartbeat_at = two_hours_ago
+    await mixed_sm.task_state.update_task_heartbeat(task)
+    await mixed_sm.routing.save_queue_config(QueueConfig(name="default"))
+
+    await mixed_sm.clean(stale_time=dt.timedelta(minutes=30))
+
+    assert (await mixed_sm.task_state.get_task(task.id)).status == TaskStatus.STALLED
+    assert [t.id for t in await mixed_sm.dead_queue.get_by_ids([str(task.id)])] == [task.id]
+
+
+@pytest.mark.asyncio
+async def test_scheduling_a_retry_with_task_state_and_scheduler_on_different_backends(mixed_sm, request):
+    """The fixture's scheduler is Redis, so only the SQL task state is mixed here."""
+    shares_redis = request.node.callspec.params["mixed_sm"] == "redis-state+sql-dlq"
+    assert (mixed_sm._atomic_scheduler is not None) == shares_redis
+    task = Task(id=ULID(), name="first", version=0, queue="default", status=TaskStatus.STARTED)
+    await mixed_sm.task_state.save_task(task.model_copy())
+    task.set_status(TaskStatus.SCHEDULED)
+
+    assert await mixed_sm.schedule_retry_task(task, dt.datetime.now(dt.UTC) - dt.timedelta(seconds=1))
+
+    assert (await mixed_sm.task_state.get_task(task.id)).status == TaskStatus.SCHEDULED
+    due = await mixed_sm.task_scheduler.next_due(["default"])
+    assert due is not None
+    assert due.id == task.id
+
+
+def _registered(name: str) -> Any:
+    config = get_task_config(name, 0)
+    assert config is not None
+    return config

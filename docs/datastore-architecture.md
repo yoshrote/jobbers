@@ -35,7 +35,9 @@ Three operations require the task blob store and the queue to be co-located beca
 
 ## Same-backend detection and consistency mode selection
 
-`StateManager.__init__` checks whether the task adapter, task scheduler, and dead letter queue all implement the corresponding **Atomic sub-protocols** (`AtomicTaskStateProtocol`, `AtomicTaskSchedulerProtocol`, `AtomicDeadQueueProtocol`). If all three qualify, `StateManager` operates in **atomic pipeline mode**. If any one does not, or if `force_saga=True` is passed, it falls back to **saga mode**.
+`StateManager.__init__` decides, store by store, whether the task scheduler's and the dead letter queue's writes can join the task-state adapter's transaction. A store qualifies only if it implements its **Atomic sub-protocol** (`AtomicTaskSchedulerProtocol`, `AtomicDeadQueueProtocol`) **and** shares the task state's datastore connection: its `backend_key` equals the task state's. A Redis adapter's key is its client object, so two Redis stores match only on the same client (one server; a MULTI covers nothing else), and a SQL adapter's key is its database URL. A Redis pipeline and a SQL transaction never match, since they cannot hold each other's writes. A store that qualifies is written in the same transaction (**atomic pipeline mode** for it); one that doesn't is written separately, after the task state (**saga mode** for it). `force_saga=True` makes every store a saga store. The cron DAG scheduler is matched the same way.
+
+A mixed deployment, such as `TASK_BACKEND=sql` with the default Redis DLQ and scheduler, therefore runs task-state writes in SQL transactions and the DLQ and scheduler writes as saga steps after them.
 
 The Atomic sub-protocols extend their base protocols with pipeline staging methods:
 

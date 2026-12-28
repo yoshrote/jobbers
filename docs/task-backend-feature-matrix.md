@@ -90,7 +90,7 @@ The critical difference in `get_all_tasks`: `redis` does **N+1 round-trips** (on
 
 ### Atomic pipeline mode
 
-**Condition:** all three adapters — `TaskStateProtocol`, `TaskSchedulerProtocol`, and `DeadQueueProtocol` — implement their `Atomic*` sub-protocols *and* `force_saga=False`.
+**Condition:** all three adapters — `TaskStateProtocol`, `TaskSchedulerProtocol`, and `DeadQueueProtocol` — implement their `Atomic*` sub-protocols, *share one datastore connection* (equal `backend_key`: the same Redis client, or the same SQL database), and `force_saga=False`. The check is made per store: a scheduler or DLQ on another datastore is written as a saga step after the task state, while the stores that do share it keep their shared transaction.
 
 In practice this means all adapters belong to the same backend:
 
@@ -99,14 +99,14 @@ In practice this means all adapters belong to the same backend:
 | `redis` task state + `redis` scheduler + `redis` DLQ | ✅ | WATCH / MULTI / EXEC; retries on `WatchError` |
 | `redis_json` task state + `redis` scheduler + `redis_json` DLQ | ✅ | same Redis client; WATCH / MULTI / EXEC |
 | `sql` task state + `sql` scheduler + `sql` DLQ | ✅ | `SELECT FOR UPDATE` inside a single transaction; no retry needed |
-| any mixed combination | ❌ saga | — |
+| any mixed combination | ❌ saga for the stores not on the task state's datastore | e.g. `sql` task state + `redis` DLQ: the DLQ add runs after the SQL commit |
 | `force_saga=True` | ❌ saga | explicit override for testing |
 
 Each multi-step operation builds a `pipeline(transaction=True)`, stages all writes with `stage_*` methods, then calls `pipe.execute()` once. The pipeline either commits entirely or not at all — no partial state is possible.
 
 ### Saga mode
 
-**Condition:** any adapter does not implement its `Atomic*` sub-protocol, or `force_saga=True`.
+**Condition:** any adapter does not implement its `Atomic*` sub-protocol or is on a different datastore from the task state, or `force_saga=True`.
 
 Operations are split into sequential `await` calls ordered so the most durable write comes first. Partial failures leave the system in an intermediate state that the Cleaner process detects and compensates.
 

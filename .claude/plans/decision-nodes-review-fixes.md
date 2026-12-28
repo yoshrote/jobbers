@@ -383,6 +383,24 @@ Findings 1, 4 and 5 were fixed separately:
   a server default) and indexes, and raises `SchemaMismatchError`, changing nothing, for what
   it cannot fix by adding.
 
+Two older problems found while fixing these, reproduced in the same file:
+
+- **7.** (Not fixed; still `xfail(strict=True)`.) A SIGTERM while a completed task's
+  post-processing runs: the `CancelledError` escapes `post_process`, which only catches
+  `Exception`. The task stays stored `COMPLETED`, pending in its run, never closed; its
+  successors are never submitted. The run reports `running`, `resume-check` says
+  `no_stuck_tasks`, and the sweep eventually deletes it, since a `COMPLETED` pending task is
+  not active.
+- **8.** (Fixed.) Mixed backends in atomic mode. `StateManager` staged a scheduler's or DLQ's
+  writes into the task state's transaction whenever the store implemented its Atomic
+  sub-protocol, without checking they shared a datastore, so with SQL task state and a Redis
+  DLQ or scheduler (or the reverse) `fail_task`, DLQ resubmit and `schedule_retry_task`
+  raised. `FORCE_SAGA_MODE` did not help: it only cleared the unused `_atomic_mode` flag. Now
+  `_atomic_scheduler`/`_atomic_dlq` are set only when their `backend_key` equals the task
+  state's (as `_atomic_cron` already was) and `force_saga` is off; otherwise each write path
+  takes its saga branch for that store, and `_save_if_status` runs `saga_extra` after an
+  atomic save too.
+
 ## Decisions
 
 - Failure handling is the task author's; error callbacks and the router fallback are removed.

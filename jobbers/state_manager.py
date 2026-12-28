@@ -242,9 +242,13 @@ class StateManager:
         self.task_scheduler = task_scheduler
         self.cron_dag_scheduler = cron_dag_scheduler
 
-        # Same-backend detection: if the task adapter, scheduler, and DLQ all implement the
-        # Atomic sub-protocols, StateManager uses atomic pipelines.  When stores differ, or
-        # when force_saga=True, it falls back to saga coordination.
+        # Same-backend detection. A store's writes are staged into the task-state
+        # adapter's transaction only if the store supports staging (its Atomic
+        # sub-protocol) AND shares the task state's datastore connection (equal
+        # backend_key): a Redis MULTI covers only the server its client talks to, and a
+        # Redis pipeline and a SQL transaction cannot hold each other's writes at all.
+        # Otherwise that store is written separately, after the task state (saga
+        # coordination), as it is for every store when force_saga=True.
         from jobbers.protocols import (  # local import avoids circular at module level
             AtomicCronDAGSchedulerProtocol,
             AtomicDagRunProtocol,
@@ -257,17 +261,26 @@ class StateManager:
         self._atomic_state: AtomicTaskStateProtocol | None = (
             task_state if isinstance(task_state, AtomicTaskStateProtocol) else None
         )
+        state_key = (
+            self._atomic_state.backend_key if self._atomic_state is not None and not force_saga else None
+        )
         self._atomic_scheduler: AtomicTaskSchedulerProtocol | None = (
-            self.task_scheduler if isinstance(self.task_scheduler, AtomicTaskSchedulerProtocol) else None
+            self.task_scheduler
+            if isinstance(self.task_scheduler, AtomicTaskSchedulerProtocol)
+            and state_key is not None
+            and self.task_scheduler.backend_key == state_key
+            else None
         )
         self._atomic_dlq: AtomicDeadQueueProtocol | None = (
-            self.dead_queue if isinstance(self.dead_queue, AtomicDeadQueueProtocol) else None
+            self.dead_queue
+            if isinstance(self.dead_queue, AtomicDeadQueueProtocol)
+            and state_key is not None
+            and self.dead_queue.backend_key == state_key
+            else None
         )
-        self._atomic_mode: bool = (
-            False
-            if force_saga
-            else all(x is not None for x in (self._atomic_state, self._atomic_scheduler, self._atomic_dlq))
-        )
+        # Atomic pipeline mode in full: the scheduler and DLQ both share the task state's
+        # transaction. Informational; each write path checks the store it needs.
+        self._atomic_mode: bool = self._atomic_scheduler is not None and self._atomic_dlq is not None
         # Cron-specific same-backend detection: True when the cron scheduler shares a
         # backend with the task-state adapter, enabling cron ops to be folded into the
         # same atomic pipeline as task-state ops.
@@ -385,7 +398,9 @@ class StateManager:
         it in saga mode. A write that loses its compare-and-set records nothing, so a task
         the Cleaner marked STALLED is never counted a second time by its worker's late
         failure or cancel. *stage_extra* adds ops to the transaction; *saga_extra* runs
-        after an applied saga-mode save. Returns whether the write applied.
+        after the save applies, for a write that cannot join it (saga mode, or a store on
+        another datastore, such as a DLQ that does not share the task state's
+        connection). Returns whether the write applied.
         """
         if self._atomic_state is not None:
             staged = False
@@ -397,8 +412,11 @@ class StateManager:
                 staged = self._stage_outcome(pipe, task)
 
             applied = await self._atomic_state.atomic_save_if_status(task, expected, _stage)
-            if applied and not staged:
-                await self._record_outcome(task)
+            if applied:
+                if saga_extra is not None:
+                    await saga_extra()
+                if not staged:
+                    await self._record_outcome(task)
             return applied
         applied = await self.task_state.save_task_if_status(task, expected)
         if applied:
