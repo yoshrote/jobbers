@@ -3284,3 +3284,91 @@ async def test_clean_cancel_queued_tasks_uses_every_known_queue(state_manager_re
     saved = await sm.task_state.get_task(task.id)
     assert saved is not None
     assert saved.status == TaskStatus.CANCELLED
+
+
+# ── clear_scheduled_and_dlq (the Cleaner's --clear-scheduled-and-dlq) ─────────
+
+
+@pytest.mark.asyncio
+async def test_clear_scheduled_and_dlq_cancels_scheduled_and_empties_dlq(reset_sm):
+    """
+    Scheduled tasks are taken off the scheduler and saved CANCELLED; the DLQ is emptied.
+
+    A scheduled DAG task is recorded against its run like any other cancellation. A task
+    whose DLQ entry is removed keeps its FAILED record, so its run stays resumable.
+    """
+    sm = reset_sm
+    dag_run_id = ULID()
+    later = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
+    retry = Task(id=ULID(), name="my_task", queue="default", dag_run_id=dag_run_id, dag_run_name="run")
+    retry.set_status(TaskStatus.SUBMITTED)
+    await sm.task_submit.submit_task(retry)
+    retry.set_status(TaskStatus.SCHEDULED)
+    await sm.schedule_retry_task(retry, later)
+
+    failed = Task(id=ULID(), name="my_task", queue="default")
+    failed.set_status(TaskStatus.FAILED)
+    await sm.task_state.save_task(failed)
+    await sm.dead_queue.add_to_dlq(failed, dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1))
+
+    assert await sm.clear_scheduled_and_dlq({"default"}, dt.datetime.now(dt.UTC)) == 1
+
+    saved = await sm.task_state.get_task(retry.id)
+    assert saved is not None
+    assert saved.status == TaskStatus.CANCELLED
+    assert await sm.task_scheduler.get_by_filter("default", None, None, 100, None) == []
+    run = await sm.get_dag_run(dag_run_id)
+    assert run is not None
+    assert run.status != DagRunStatus.RUNNING
+    assert await sm.dead_queue.get_by_ids([str(failed.id)]) == []
+    still_failed = await sm.task_state.get_task(failed.id)
+    assert still_failed is not None
+    assert still_failed.status == TaskStatus.FAILED
+
+
+# ── paused queues (QueueConfig.paused) ────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_paused_queue_holds_work_until_unpaused(state_manager_real_ta):
+    """
+    A paused queue still accepts work but hands none out; unpausing releases it.
+
+    Pause is pop-side only, so a submission (or a fan-out arm, retry or scheduler
+    dispatch) into a paused queue succeeds and waits rather than being rejected.
+    """
+    sm = state_manager_real_ta
+    await sm.routing.save_queue_config(QueueConfig(name="default", paused=True))
+    sm.invalidate_queue_config("default")
+    task = Task(id=ULID(), name="my_task", queue="default")
+    task.set_status(TaskStatus.SUBMITTED)
+    await sm.task_submit.submit_task(task)
+
+    assert await sm.get_next_task({"default"}, pop_timeout=1) is None
+    held = await sm.task_state.get_task(task.id)
+    assert held is not None
+    assert held.status == TaskStatus.SUBMITTED
+
+    await sm.routing.save_queue_config(QueueConfig(name="default", paused=False))
+    sm.invalidate_queue_config("default")
+    popped = await sm.get_next_task({"default"}, pop_timeout=1)
+    assert popped is not None
+    assert popped.id == task.id
+
+
+@pytest.mark.asyncio
+async def test_paused_queue_does_not_block_other_queues(state_manager_real_ta):
+    """Pausing one queue leaves the worker's other queues served."""
+    sm = state_manager_real_ta
+    await sm.routing.save_queue_config(QueueConfig(name="default", paused=True))
+    await sm.routing.save_queue_config(QueueConfig(name="other"))
+    sm.invalidate_queue_config("default")
+    sm.invalidate_queue_config("other")
+    for queue in ("default", "other"):
+        task = Task(id=ULID(), name="my_task", queue=queue)
+        task.set_status(TaskStatus.SUBMITTED)
+        await sm.task_submit.submit_task(task)
+
+    popped = await sm.get_next_task({"default", "other"}, pop_timeout=1)
+    assert popped is not None
+    assert popped.queue == "other"

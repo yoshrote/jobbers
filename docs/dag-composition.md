@@ -394,8 +394,8 @@ Each arm instance runs `B → E`.  The `--o` edge on `E` marks it as the termina
 
 #### When an arm fails
 
-If any task in an arm fails permanently (`FAILED`, `STALLED`, `CANCELLED` or `DROPPED`,
-after its retries), the collector **does not run**. It keeps waiting for that arm, the
+If any task in an arm fails permanently (`FAILED`, `STALLED`, `CANCELLED`, `DROPPED` or
+`CONTINUATION_FAILED`, after its retries), the collector **does not run**. It keeps waiting for that arm, the
 run reports `failed` or `partial_failure`, and the run stays
 [resumable](interacting-with-dags.md#4-resuming-dag-runs). Fix the cause, resume the run,
 and the failed task runs again. When it completes, the arm finishes as normal and the
@@ -513,7 +513,7 @@ The graph must be a **DAG** — no cycles. Jobbers does not detect cycles at bui
 
 ### Fan-In Key Lifetime
 
-Fan-in and fan-out-scope tracking is stored per DAG run (a fixed set of `dag-run:{id}:*` keys on Redis, or rows carrying `dag_run_id` on SQL). It has no expiry of its own. The Cleaner's `clean_dag_runs` (`--completed-task-age`) removes it together with the run, and never removes a run that still has a task `submitted`, `started` or `scheduled`, whatever the run's own status. A predecessor that hangs therefore holds its collector indefinitely instead of silently losing the join. Use heartbeat monitoring (`max_heartbeat_interval` + the Cleaner's `--stale-time`) to turn a hung task into a resumable `STALLED` one.
+Fan-in and fan-out-scope tracking is stored per DAG run (a fixed set of `dag-run:{id}:*` keys on Redis, or rows carrying `dag_run_id` on SQL). It has no expiry of its own. The Cleaner's `clean_dag_runs` (`--completed-task-age`) removes it together with the run and the run's task records, once the run's last task finished longer ago than that age. It never removes a run that still has a task `submitted`, `started` or `scheduled`, whatever the run's own status, and terminal-task pruning never deletes a DAG task on its own. A predecessor that hangs therefore holds its collector indefinitely instead of silently losing the join. Use heartbeat monitoring (`max_heartbeat_interval` + the Cleaner's `--stale-time`) to turn a hung task into a resumable `STALLED` one.
 
 `fan_in_ttl` (on `DynamicFanOut` or a `==>` callback) is an opt-in upper bound, `None` by default. A run that sets it loses its tracking after that many seconds, and an unfilled join then never fires. See [interacting-with-dags.md](interacting-with-dags.md#fan-in-tracking-lives-as-long-as-the-run).
 

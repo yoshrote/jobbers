@@ -153,7 +153,7 @@ PUT /roles/default  { "queues": ["other_queue"] }
 # In-flight tasks on "draining_queue" finish normally (not cancelled)
 ```
 
-This does **not** stop submissions — the queue still exists, so `validate_task` accepts it and new work piles up unconsumed. There is no way to pause a queue. Draining is one half of retiring one: see [queue-operations.md § 5](queue-operations.md#5-destructive-changes) for the full sequence and the four places work hides before it is safe to delete.
+This does **not** stop submissions — the queue still exists, so `validate_task` accepts it and new work piles up unconsumed. To stop consumption without touching roles, pause the queue (`"paused": true`), which holds new work in the queue until unpaused. Draining is one half of retiring one: see [queue-operations.md § 5](queue-operations.md#5-destructive-changes) for the full sequence and the four places work hides before it is safe to delete.
 
 #### Shift capacity to a hot queue
 

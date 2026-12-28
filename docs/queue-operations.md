@@ -163,10 +163,16 @@ to completion and are not cancelled.
 
 **Submissions keep arriving and keep succeeding.** The queue still exists, so
 `validate_task` accepts it, and anything naming that queue — a diagram label, a cron
-entry, a retry already scheduled — piles up unconsumed. There is currently **no way
-to pause a queue**: `max_concurrent: 0` means unlimited, and the rate-limit fields
-are truthy-checked so `0` reads as "no limit". To stop work arriving you have to stop
-the producers, or change what they name, which is a deploy.
+entry, a retry already scheduled — piles up unconsumed. To stop work arriving you
+have to stop the producers, or change what they name, which is a deploy.
+
+**Pausing holds work; it does not refuse it.** `PUT /queues/{name}` with
+`"paused": true` stops every worker taking tasks from the queue on its next fetch,
+whatever its role. Submissions, retries, scheduler dispatch and fan-out arms still
+land in the queue and wait, so nothing is rejected and no DAG is broken mid-dispatch.
+Running tasks finish normally. `"paused": false` lets workers drain the backlog. A
+pause is the reversible alternative to removing a queue from its roles, and it
+doesn't affect anything else sharing the role.
 
 So a drain is one half of a retirement, and the order matters:
 
@@ -250,7 +256,7 @@ harmless: the config never changes, so workers get back what they already had.
 
 Stated plainly, because each one is a way to lose work and none is currently guarded:
 
-- **No pause.** Nothing stops submissions to an existing queue (§5.1).
+- **Pause holds, it does not refuse.** Nothing stops submissions to an existing queue; a paused queue keeps accepting work (§5.1).
 - **No delete guard.** `DELETE /queues/{name}` does not check for queued, scheduled,
   in-flight or dead-lettered work (§5.2).
 - **A queue in no role is a black hole**, and its scheduled tasks never dispatch at

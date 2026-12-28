@@ -846,7 +846,11 @@ async def check_dag_resumable(dag_run_id: str) -> dict[str, Any]:
 @app.post("/dags/{dag_run_id}/resume")
 async def resume_dag(dag_run_id: str) -> dict[str, Any]:
     """
-    Retry every FAILED/STALLED/CANCELLED/DROPPED task in a DAG run from its stored parameters.
+    Retry every stuck task in a DAG run from its stored parameters.
+
+    Stuck means FAILED, STALLED, CANCELLED, DROPPED or CONTINUATION_FAILED. A
+    CONTINUATION_FAILED task's function is not run again: the worker redoes only its
+    post-processing, from its stored results.
 
     Requires the run's task history, DAG run index, and (if the run uses fan-in)
     fan-in tracking to not have been expunged by Cleaner age-based cleanup or fan-in

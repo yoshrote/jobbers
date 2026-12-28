@@ -151,6 +151,9 @@ class DummyTaskState:
     async def get_fan_in_members(self, dag_run_id: ULID, fan_in_key: str) -> list[ULID]:
         raise NotImplementedError("DummyTaskState.get_fan_in_members")
 
+    async def get_fan_in_remaining(self, dag_run_id: ULID, fan_in_key: str) -> int | None:
+        raise NotImplementedError("DummyTaskState.get_fan_in_remaining")
+
     async def get_dag_runs(self, pagination: object) -> object:
         raise NotImplementedError("DummyTaskState.get_dag_runs")
 
@@ -231,6 +234,9 @@ class DummyTaskState:
 
     async def get_fanout_terminals(self, dag_run_id: ULID, fanout_id: ULID) -> list[ULID]:
         return []
+
+    async def get_scope_fanout(self, dag_run_id: ULID, scope_id: ULID) -> tuple[ULID, int] | None:
+        return None
 
     async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
         self.scope_calls.append(("reopen", scope_id, task_id))
@@ -330,6 +336,22 @@ class AtomicDummyTaskState(DummyTaskState):
         self, pipe: object, dag_run_id: ULID, fan_in_key: str, predecessor_ids: object, ttl: int | None = None
     ) -> None:
         pass
+
+    async def stage_init_fanout(
+        self, pipe: object, dag_run_id: ULID, fanout: object, ttl: int | None = None
+    ) -> None:
+        self.scope_calls.append(("init_fanout", dag_run_id, fanout))
+
+    async def submit_tasks_if_new(self, tasks: list[Task]) -> list[Task]:
+        fresh = [
+            t for t in tasks if (cur := self._store.get(t.id)) is None or cur.status == TaskStatus.UNSUBMITTED
+        ]
+        pipe = self._data_store.pipeline(transaction=True)  # type: ignore[union-attr]
+        for t in fresh:
+            t.set_status(TaskStatus.SUBMITTED)
+            self.stage_submit_task(pipe, t)
+        await pipe.execute()
+        return fresh
 
     def stage_register_dag_run_task(
         self, pipe: object, dag_run_id: ULID, task_id: ULID, *, closed: bool

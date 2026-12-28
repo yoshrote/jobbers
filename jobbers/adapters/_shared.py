@@ -89,6 +89,8 @@ class SharedTaskAdapterMixin(ABC):
     QUEUE_RATE_LIMITER = "rate-limiter:{queue}".format
     DLQ_MISSING_DATA = "dlq-missing-data"
     # Per-DAG-run structures — flat key count regardless of task count or fan-out nesting depth.
+    DAG_RUNS = "dag-runs"
+    DAG_RUN_META = "dag-run:{dag_run_id}:meta".format
     DAG_RUN_PENDING = "dag-run:{dag_run_id}:pending".format  # Set: task IDs submitted, not yet closed.
     DAG_RUN_CLOSED = "dag-run:{dag_run_id}:closed".format  # Set: task IDs that have closed.
     # Hash: "remaining:{fan_in_key}" -> int countdown,
@@ -280,12 +282,6 @@ class SharedTaskAdapterMixin(ABC):
         """Return details for a DAG run, or None if not registered."""
 
     @abstractmethod
-    async def clean_dag_runs(
-        self, now: dt.datetime, max_age: dt.timedelta, *, include_in_progress: bool = False
-    ) -> None:
-        """Remove DAG run index entries and all their per-run structures older than ``max_age``."""
-
-    @abstractmethod
     async def record_dag_run_task_terminal(self, dag_run_id: ULID, outcome: DagRunOutcome) -> None:
         """Atomically increment the run's completed/failed counters and recompute+persist status."""
 
@@ -447,6 +443,37 @@ class SharedTaskAdapterMixin(ABC):
             except WatchError:
                 continue
 
+    async def submit_tasks_if_new(self, tasks: list[Task]) -> list[Task]:
+        """
+        Submit each task whose stored record is absent or UNSUBMITTED, in one MULTI/EXEC.
+
+        The records are WATCHed while they are read, so a task another client submits in
+        between makes the transaction retry rather than submit it a second time.
+        """
+        if not tasks:
+            return []
+        keys = [self.TASK_DETAILS(task_id=t.id) for t in tasks]
+        while True:
+            pipe = self.data_store.pipeline()
+            await pipe.watch(*keys)
+            fresh: list[Task] = []
+            for t in tasks:
+                current = await self.read_for_watch(pipe, t.id)
+                if current is None or current.status == TaskStatus.UNSUBMITTED:
+                    fresh.append(t)
+            if not fresh:
+                await pipe.unwatch()  # type: ignore[no-untyped-call]
+                return []
+            pipe.multi()  # type: ignore[no-untyped-call]
+            for t in fresh:
+                t.set_status(TaskStatus.SUBMITTED)
+                self.stage_submit_task(pipe, t)
+            try:
+                await pipe.execute()
+                return fresh
+            except WatchError:
+                continue
+
     async def _fetch_task_data_bulk(self, task_ids: list[ULID]) -> list[Any]:
         pipe = self.data_store.pipeline(transaction=False)
         for task_id in task_ids:
@@ -456,35 +483,95 @@ class SharedTaskAdapterMixin(ABC):
     def _decode_task(self, task_id: ULID, raw: Any) -> Task:
         return self.unpack(task_id, raw)
 
-    async def _dag_runs_in_progress(self, dag_run_ids: list[ULID]) -> set[ULID]:
+    async def clean_dag_runs(
+        self, now: dt.datetime, max_age: dt.timedelta, *, include_in_progress: bool = False
+    ) -> None:
         """
-        Return the runs among *dag_run_ids* that still have a task in flight.
+        Delete each idle DAG run whose last task finished more than ``max_age`` ago, whole.
 
-        Reads each run's pending set, then the status of every pending task, and applies
-        ``dag_run_in_progress``. Two batched round trips, whatever the number of runs.
+        A run goes as a unit: its index entry, metadata, fan-in and scope tracking, and
+        every member task's record (blob, heartbeat, type-index and queue entries).
+        ``clean_terminal_tasks`` leaves DAG tasks alone for exactly this reason, so a
+        parent's results outlive the joins that read them and a stuck task outlives the
+        resume that needs it.
+
+        A run is kept, however old, while a pending task is in flight (see
+        ``dag_run_in_progress``), and until ``max_age`` has passed since its last task
+        finished, so a long run is not deleted the moment it goes idle and a failed run's
+        resume window starts at the failure. ``include_in_progress`` drops both checks and
+        goes by submission age alone, for developer environments.
         """
-        if not dag_run_ids:
-            return set()
-        read = self.data_store.pipeline(transaction=False)
-        for dag_run_id in dag_run_ids:
-            read.smembers(self.DAG_RUN_PENDING(dag_run_id=dag_run_id))
-        pending_sets = cast("list[set[bytes]]", await read.execute())
-        members = [
-            (dag_run_id, ULID.from_bytes(raw))
-            for dag_run_id, pending in zip(dag_run_ids, pending_sets, strict=True)
-            for raw in pending
-        ]
-        if not members:
-            return set()
-        raws = await self._fetch_task_data_bulk([task_id for _, task_id in members])
-        statuses: dict[ULID, list[TaskStatus | None]] = {}
-        for (dag_run_id, task_id), raw in zip(members, raws, strict=True):
-            status = self._decode_task(task_id, raw).status if raw else None
-            statuses.setdefault(dag_run_id, []).append(status)
-        return {dag_run_id for dag_run_id, sts in statuses.items() if dag_run_in_progress(sts)}
+        cutoff = now - max_age
+        aged = cast(
+            "list[bytes]",
+            await self.data_store.zrange(self.DAG_RUNS, "-inf", cutoff.timestamp(), byscore=True),
+        )
+        run_ids: list[tuple[bytes, ULID]] = []
+        malformed: list[bytes] = []
+        for raw in aged:
+            try:
+                run_ids.append((raw, ULID.from_bytes(raw)))
+            except ValueError:
+                malformed.append(raw)
+
+        stale: list[tuple[bytes, ULID, list[Task]]] = []
+        if run_ids:
+            read = self.data_store.pipeline(transaction=False)
+            for _, dag_run_id in run_ids:
+                read.smembers(self.DAG_RUN_PENDING(dag_run_id=dag_run_id))
+                read.smembers(self.DAG_RUN_CLOSED(dag_run_id=dag_run_id))
+            sets = cast("list[set[bytes]]", await read.execute())
+            members: list[tuple[ULID, ULID, bool]] = []  # (run, task, pending)
+            for n, (_, dag_run_id) in enumerate(run_ids):
+                members.extend((dag_run_id, ULID.from_bytes(b), True) for b in sets[2 * n])
+                members.extend((dag_run_id, ULID.from_bytes(b), False) for b in sets[2 * n + 1])
+            raws = await self._fetch_task_data_bulk([task_id for _, task_id, _ in members]) if members else []
+            by_run: dict[ULID, list[tuple[Task | None, bool]]] = {}
+            for (dag_run_id, task_id, pending), raw in zip(members, raws, strict=True):
+                by_run.setdefault(dag_run_id, []).append(
+                    (self._decode_task(task_id, raw) if raw else None, pending)
+                )
+            for raw_id, dag_run_id in run_ids:
+                entries = by_run.get(dag_run_id, [])
+                tasks = [t for t, _ in entries if t is not None]
+                if not include_in_progress:
+                    if dag_run_in_progress(t.status if t else None for t, pending in entries if pending):
+                        continue
+                    if any(t.completed_at is not None and t.completed_at >= cutoff for t in tasks):
+                        continue
+                stale.append((raw_id, dag_run_id, tasks))
+
+        if not stale and not malformed:
+            return
+        if malformed:
+            await self.data_store.zrem(self.DAG_RUNS, *malformed)
+        for raw_id, dag_run_id, tasks in stale:
+            # One transaction per run: a run is either still all there or all gone.
+            pipe = self.data_store.pipeline(transaction=True)
+            pipe.zrem(self.DAG_RUNS, raw_id)
+            pipe.delete(
+                self.DAG_RUN_PENDING(dag_run_id=dag_run_id),
+                self.DAG_RUN_CLOSED(dag_run_id=dag_run_id),
+                self.DAG_RUN_FANIN(dag_run_id=dag_run_id),
+                self.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id),
+                *self._scope_keys(dag_run_id),
+                self.DAG_RUN_META(dag_run_id=dag_run_id),
+            )
+            for task in tasks:
+                pipe.delete(self.TASK_DETAILS(task_id=task.id))
+                pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
+                pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
+                # Only reachable with include_in_progress: a still-queued task whose
+                # record is gone must not be popped.
+                pipe.zrem(self.TASKS_BY_QUEUE(queue=task.queue), bytes(task.id))
+            await pipe.execute()
 
     async def clean_terminal_tasks(self, now: dt.datetime, max_age: dt.timedelta) -> None:
-        """Delete blobs, heartbeat entries, and type-index members for old terminal tasks."""
+        """
+        Delete blobs, heartbeat entries, and type-index members for old terminal tasks.
+
+        DAG tasks are skipped: they are deleted with their run by ``clean_dag_runs``.
+        """
         terminal_statuses = TaskStatus.terminal_statuses()
         cutoff = now - max_age
         async for raw_key in self.data_store.scan_iter("task:*"):
@@ -500,6 +587,8 @@ class SharedTaskAdapterMixin(ABC):
             task = self.unpack(task_id, task_data)
             if task.status not in terminal_statuses:
                 continue
+            if task.dag_run_id is not None:
+                continue  # deleted with its run by clean_dag_runs
             if task.completed_at is None or task.completed_at >= cutoff:
                 continue
             pipe = self.data_store.pipeline(transaction=True)
@@ -657,6 +746,11 @@ class SharedTaskAdapterMixin(ABC):
         )
         return int(results[1])
 
+    async def get_fan_in_remaining(self, dag_run_id: ULID, fan_in_key: str) -> int | None:
+        """Read the join's countdown without changing it (see TaskStateProtocol)."""
+        raw = await self.data_store.hget(self.DAG_RUN_FANIN(dag_run_id=dag_run_id), f"remaining:{fan_in_key}")
+        return None if raw is None else int(raw)
+
     async def get_fan_in_members(self, dag_run_id: ULID, fan_in_key: str) -> list[ULID]:
         """Return the permanent list of predecessor IDs for a fan-in collector."""
         raw = await self.data_store.hget(self.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id), fan_in_key)
@@ -730,10 +824,18 @@ class SharedTaskAdapterMixin(ABC):
     async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None) -> None:
         """Record a dispatching fan-out and its instance scopes in one transaction (see TaskStateProtocol)."""
         pipe: Any = self.data_store.pipeline(transaction=True)
+        await self.stage_init_fanout(pipe, dag_run_id, fanout, ttl)
+        await pipe.execute()
+
+    async def stage_init_fanout(
+        self, pipe: TransactionHandle, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None
+    ) -> None:
+        """Stage ``init_fanout``'s writes onto *pipe* (see AtomicTaskStateProtocol)."""
+        p: Any = pipe
         fanout_id = str(fanout.fanout_id)
         if fanout.instances:
-            pipe.hset(self.DAG_RUN_FANOUTS(dag_run_id=dag_run_id), fanout_id, len(fanout.instances))
-            pipe.hset(
+            p.hset(self.DAG_RUN_FANOUTS(dag_run_id=dag_run_id), fanout_id, len(fanout.instances))
+            p.hset(
                 self.DAG_RUN_SCOPE_META(dag_run_id=dag_run_id),
                 mapping={str(i.scope_id): f"{fanout_id}|{i.item_index:010d}" for i in fanout.instances},
             )
@@ -741,17 +843,16 @@ class SharedTaskAdapterMixin(ABC):
             await self._register_scope_tasks_script(
                 keys=self._register_keys(dag_run_id),
                 args=[str(inst.scope_id), "", "", str(inst.root_task_id)],
-                client=pipe,
+                client=p,
             )
         if fanout.parent_scope_id is not None:
             await self._register_scope_tasks_script(
                 keys=self._register_keys(dag_run_id),
                 args=[str(fanout.parent_scope_id), str(fanout.registrant), "", fanout_id],
-                client=pipe,
+                client=p,
             )
         # Extend-only, as for fan-in: a later fan-out's shorter ttl cannot cut short an earlier one's.
-        _stage_extend_expiry(pipe, self._scope_keys(dag_run_id), ttl, first_set=True)
-        await pipe.execute()
+        _stage_extend_expiry(p, self._scope_keys(dag_run_id), ttl, first_set=True)
 
     async def register_scope_tasks(
         self,
@@ -804,6 +905,15 @@ class SharedTaskAdapterMixin(ABC):
         prefix = f"{fanout_id}|"
         entries = sorted(m.decode() for m in raw if m.decode().startswith(prefix))
         return [ULID.from_str(e.split("|")[2]) for e in entries]
+
+    async def get_scope_fanout(self, dag_run_id: ULID, scope_id: ULID) -> tuple[ULID, int] | None:
+        """Return the scope's fan-out and its open-instance count (see TaskStateProtocol)."""
+        meta = await self.data_store.hget(self.DAG_RUN_SCOPE_META(dag_run_id=dag_run_id), str(scope_id))
+        if meta is None:
+            return None
+        fanout = (meta.decode() if isinstance(meta, bytes) else meta).split("|", 1)[0]
+        count = await self.data_store.hget(self.DAG_RUN_FANOUTS(dag_run_id=dag_run_id), fanout)
+        return ULID.from_str(fanout), int(count) if count is not None else 0
 
     async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
         """Drop the stuck task's error-handler terminals and registrant mark ahead of a resume."""

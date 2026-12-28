@@ -55,6 +55,7 @@ const STATUS_CLASS = {
   failed:      'status_error',
   dropped:     'status_error',
   stalled:     'status_error',
+  continuation_failed: 'status_error',
   completed:   'status_done',
   scheduled:   'status_scheduled',
   submitted:   'status_scheduled',
@@ -69,7 +70,7 @@ const CLASS_SEVERITY = [
 
 // Status order inside an aggregate label: the ones worth noticing first.
 const STATUS_ORDER = [
-  'failed', 'dropped', 'stalled', 'cancelled', 'started', 'submitted', 'scheduled', 'unsubmitted', 'completed',
+  'failed', 'continuation_failed', 'dropped', 'stalled', 'cancelled', 'started', 'submitted', 'scheduled', 'unsubmitted', 'completed',
 ]
 
 export const CLASS_DEFS = [

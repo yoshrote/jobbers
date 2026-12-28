@@ -56,6 +56,16 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--clear-scheduled-and-dlq",
+    action="store_true",
+    default=False,
+    help=(
+        "Cancel every scheduled task (delayed retries and delayed submissions) and empty the "
+        "dead letter queue, for resetting in development. DAG runs record the cancellations; "
+        "failed tasks stay failed and resumable."
+    ),
+)
+parser.add_argument(
     "--sweep-in-progress-dag-runs",
     action="store_true",
     default=False,
@@ -99,6 +109,7 @@ async def cleaner(args: argparse.Namespace) -> None:
         clean_orphaned_dlq=args.clean_orphaned_dlq,
         sweep_in_progress_dag_runs=args.sweep_in_progress_dag_runs,
         cancel_queued_tasks=args.cancel_queued_tasks,
+        clear_scheduled_and_dlq=args.clear_scheduled_and_dlq,
     )
 
 

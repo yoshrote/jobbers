@@ -23,6 +23,7 @@ from jobbers.models.dag import (
     RouterPlaceholderParams,
     RouterSpec,
     SimpleCallback,
+    StoredFanOut,
     TaskResult,
     collect_fan_in_keys,
     validate_fan_in_cardinality,
@@ -51,6 +52,17 @@ logger = logging.getLogger(__name__)
 class _FanInPred(NamedTuple):
     node: DAGNode
     err_node: DAGNode | None
+
+
+def _stored_to_fanout(stored: StoredFanOut | None) -> DynamicFanOut | None:
+    """Rebuild the fan-out a task function returned from its stored form (``Task.pending_fanout``)."""
+    if stored is None:
+        return None
+    return DynamicFanOut(
+        arms=[_spec_to_dag_node(arm) for arm in stored.arms],
+        collector=_spec_to_dag_node(stored.collector),
+        fan_in_ttl=stored.fan_in_ttl,
+    )
 
 
 def _spec_to_dag_node(root: DAGTaskSpec) -> DAGNode:
@@ -263,6 +275,7 @@ async def submit_router_choice(
     chosen: DAGTaskSpec,
     *,
     registrant: ULID,
+    only_new: bool = False,
 ) -> Task:
     """
     Submit the candidate a router picked, initialising any fan-ins inside that branch.
@@ -274,8 +287,15 @@ async def submit_router_choice(
     Shared by the inline path (``TaskProcessor._handle_router``) and the
     ``jobbers__rerun_router`` system task. *registrant* is the task the choice counts as a
     successor of in its arm scope: the parent inline, the re-running task on a resume.
+
+    *only_new* is for redone post-processing: a choice the first attempt already submitted
+    is left alone, and so are the joins inside its branch, which re-initialising would
+    reset under tasks already running.
     """
     task = parent._build_callback_task(chosen, [parent.id])
+    if only_new and not await state_manager.unsubmitted([task]):
+        await state_manager.submit_in_scope([task], registrant=registrant, only_new=True)
+        return task
     # Fan-in sets inside the chosen branch are initialised now rather than at
     # submit time: the unchosen branches never run, so pre-populating their
     # sets would leave collectors waiting forever.
@@ -289,7 +309,7 @@ async def submit_router_choice(
         await asyncio.gather(
             *(state_manager.init_fan_in(task.dag_run_id, key, ids) for key, ids in fan_ins.items())
         )
-    await state_manager.submit_in_scope([task], registrant=registrant)
+    await state_manager.submit_in_scope([task], registrant=registrant, only_new=only_new)
     return task
 
 
@@ -412,6 +432,8 @@ class TaskProcessor:
         """Process the task and return the result."""
         logger.debug("Task %s details: %s", task.id, task)
         task.attach_config(get_task_config(task.name, task.version))
+        if task.continuation_pending:
+            return await self._redo_continuation(task)
         ex: BaseException | None = None
 
         dynamic_fanout: DynamicFanOut | None = None
@@ -528,7 +550,9 @@ class TaskProcessor:
             try:
                 await self.post_process(task, dynamic_fanout)
             except Exception as exc:
-                await self._handle_post_process_failure(task, exc)
+                await self._handle_continuation_failure(
+                    task, exc, dynamic_fanout, expected=TaskStatus.COMPLETED
+                )
         else:
             # Only FAILED triggers error callbacks. CANCELLED means the user
             # deliberately stopped the task; STALLED and DROPPED are system-level
@@ -594,7 +618,19 @@ class TaskProcessor:
         task.set_status(TaskStatus.STARTED)
         logger.info("Task %s started (attempt %d).", task.id, task.retry_attempt + 1)
 
-    async def post_process(self, task: Task, dynamic_fanout: DynamicFanOut | None = None) -> None:
+    async def post_process(
+        self, task: Task, dynamic_fanout: DynamicFanOut | None = None, *, redo: bool = False
+    ) -> None:
+        """
+        Run a completed task's continuation: fan-outs, routers, successors and joins, then its scope close.
+
+        *redo* is set when the continuation is being redone after a CONTINUATION_FAILED
+        (``_redo_continuation``). Every step then skips what the failed attempt already
+        did: a successor, router choice or collector already submitted is not submitted
+        again, a fan-out already dispatched is not dispatched again, a router that
+        already failed into a placeholder is left to that placeholder, and a join or
+        collector whose submission was lost is submitted if it is due.
+        """
         if task.dag_run_id and await self.state_manager.is_dag_run_cancelling(task.dag_run_id):
             # Run is being cancelled; don't spawn new descendants (fan-out arms,
             # fan-in collectors, SimpleCallback chains). The task's own terminal
@@ -607,28 +643,28 @@ class TaskProcessor:
         # an edge out of a dispatcher means "after the dispatcher", like any other edge.
         for cb in task.dag_callbacks:
             if isinstance(cb, DynamicFanOutCallback):
-                await self._handle_declarative_fanout(task, cb)
+                await self._handle_declarative_fanout(task, cb, redo=redo)
 
         if dynamic_fanout is not None:
-            await self._handle_dynamic_fanout(task, dynamic_fanout)
+            await self._handle_dynamic_fanout(task, dynamic_fanout, redo=redo)
 
         # Router callbacks: run the router and submit whichever candidate it picks, or a
         # placeholder / degraded node if it fails. Each is just more work in this task's
         # scope; none of them takes over anything from this task.
         for cb in task.dag_callbacks:
             if isinstance(cb, RouterCallback):
-                await self._handle_router(task, cb)
+                await self._handle_router(task, cb, redo=redo)
 
         if task.has_callbacks():
-            callbacks = await task.generate_callbacks(self.state_manager.task_state)
-            await self.state_manager.submit_in_scope(callbacks, registrant=task.id)
+            callbacks = await task.generate_callbacks(self.state_manager.task_state, redo=redo)
+            await self.state_manager.submit_in_scope(callbacks, registrant=task.id, only_new=redo)
 
         # Last, once everything this task spawned is registered: close it in its arm
         # scope. Here rather than in finalize_dag_run_task, because closing the last open
         # instance submits the fan-out's collector, and the collector must be pending in
         # the run before this task closes out of it -- or the run could see zero pending
         # tasks and be marked complete and swept with the collector still to come.
-        await self._close_in_scope(task)
+        await self._close_in_scope(task, redo=redo)
 
     async def post_process_error(self, task: Task) -> None:
         """
@@ -656,7 +692,7 @@ class TaskProcessor:
             )
         await self.state_manager.submit_in_scope(error_callbacks, registrant=None, fired_by=task.id)
 
-    async def _close_in_scope(self, task: Task) -> None:
+    async def _close_in_scope(self, task: Task, *, redo: bool = False) -> None:
         """
         Close a completed task in its fan-out arm scope, and submit the collector it finishes.
 
@@ -680,9 +716,17 @@ class TaskProcessor:
             task.dag_run_id, task.scope_id, task.id, terminal_id=terminal_id
         )
         if result.completed_fanout is not None:
-            await self._submit_collector(task.dag_run_id, result.completed_fanout)
+            await self._submit_collector(task.dag_run_id, result.completed_fanout, only_new=redo)
+        elif redo and result.remaining == -1:
+            # Already closed: the failed attempt got this far, so what may have been lost
+            # is the collector this close was due to submit. Closing again reports nothing,
+            # so ask whether the fan-out is finished; if it is, the collector is due, and
+            # only_new leaves it alone if another arm's close submitted it.
+            fanout = await self.state_manager.get_scope_fanout(task.dag_run_id, task.scope_id)
+            if fanout is not None and fanout[1] == 0:
+                await self._submit_collector(task.dag_run_id, fanout[0], only_new=True)
 
-    async def _submit_collector(self, dag_run_id: ULID, fanout_id: ULID) -> None:
+    async def _submit_collector(self, dag_run_id: ULID, fanout_id: ULID, *, only_new: bool = False) -> None:
         """
         Submit a fan-out's collector now that every arm instance has finished.
 
@@ -700,18 +744,76 @@ class TaskProcessor:
             )
             return
         collector.parent_ids = await self.state_manager.get_fanout_terminals(dag_run_id, fanout_id)
-        await self.state_manager.submit_tasks_batch([collector])
+        await self.state_manager.submit_tasks_batch([collector], only_new=only_new)
+
+    async def _handle_continuation_failure(
+        self,
+        task: Task,
+        exc: Exception,
+        dynamic_fanout: DynamicFanOut | None,
+        *,
+        expected: TaskStatus,
+    ) -> None:
+        """
+        Mark a task whose function succeeded but whose post-processing raised CONTINUATION_FAILED.
+
+        The results are kept, and ``continuation_pending`` (with the returned fan-out, if
+        any) is stored so a resume or DLQ resubmit redoes only the post-processing. The
+        status is stuck, so the task holds its run and its arm open, shows the run as
+        failed, and goes to the DLQ per its stored policy. *expected* is the status this
+        write replaces: COMPLETED on a first attempt, STARTED on a redo.
+        """
+        logger.exception("Post-processing failed for task %s: %s", task.id, exc)
+        task.errors.append(f"post_process failed: {exc}")
+        post_process_failures.add(1, {"queue": task.queue, "task": task.name, "status": TaskStatus.COMPLETED})
+        task.continuation_pending = True
+        if dynamic_fanout is not None:
+            task.pending_fanout = StoredFanOut.from_fanout(dynamic_fanout)
+        task.set_status(TaskStatus.CONTINUATION_FAILED)
+        await self.state_manager.fail_continuation(task, expected=expected)
+
+    async def _redo_continuation(self, task: Task) -> Task:
+        """
+        Redo the post-processing of a task that ended CONTINUATION_FAILED, without its function.
+
+        Reached when a resume or DLQ resubmit hands the worker a task with
+        ``continuation_pending`` set. The task's code is not needed: it is not called, and
+        the stored results (and stored fan-out) are what post-processing works from. The
+        task is STARTED while the redo runs, with a heartbeat, so a worker that dies
+        midway leaves a task the Cleaner can mark stalled and a resume can retry. It ends
+        COMPLETED with the marker cleared, or CONTINUATION_FAILED again.
+        """
+        logger.info("Task %s: redoing its post-processing; its function already succeeded.", task.id)
+        fanout = _stored_to_fanout(task.pending_fanout)
+        self.mark_task_as_started(task)
+        await self.state_manager.save_task(task)
+        await self.state_manager.update_task_heartbeat(task)
+        try:
+            try:
+                await self.post_process(task, fanout, redo=True)
+            except Exception as exc:
+                await self._handle_continuation_failure(task, exc, fanout, expected=TaskStatus.STARTED)
+            else:
+                task.continuation_pending = False
+                task.pending_fanout = None
+                task.set_status(TaskStatus.COMPLETED)
+                if not await self.state_manager.task_state.save_task_if_status(task, TaskStatus.STARTED):
+                    logger.warning("Task %s finished its redo after being marked stale; discarding.", task.id)
+                    return task
+        finally:
+            await self.state_manager.remove_task_heartbeat(task)
+        tasks_processed.add(1, {"queue": task.queue, "task": task.name, "status": task.status})
+        await self._maybe_cleanup(task)
+        return task
 
     async def _handle_post_process_failure(self, task: Task, exc: Exception) -> None:
         """
-        Record a failure from post_process/post_process_error without disturbing status.
+        Record a failure from post_process_error without disturbing the FAILED status.
 
-        The task's terminal status (COMPLETED/FAILED) is already correctly persisted, so
-        this must not change it. Without this handler, an exception here (a transient
-        store error, or generate_callbacks()'s ValueError for a FanInCallback missing
-        dag_run_id) would propagate out of process() uncaught, leaving a task record that
-        looks COMPLETED/FAILED with no indication its DAG continuation (fan-out arms,
-        callbacks) never actually got wired up.
+        The task's terminal status is already correctly persisted, so this must not
+        change it. Without this handler, an exception here (a transient store error)
+        would propagate out of process() uncaught. A failure in a *completed* task's
+        post-processing is handled by ``_handle_continuation_failure`` instead.
         """
         logger.exception("Post-processing failed for task %s (status=%s): %s", task.id, task.status, exc)
         task.errors.append(f"post_process failed: {exc}")
@@ -728,27 +830,38 @@ class TaskProcessor:
         """Thin instance wrapper over :func:`select_candidate` (kept for call-site brevity)."""
         return select_candidate(router, results, parent, mode)
 
-    async def _handle_router(self, parent: Task, cb: RouterCallback) -> None:
+    async def _handle_router(self, parent: Task, cb: RouterCallback, *, redo: bool = False) -> None:
         """
         Run a router declared in a ``RouterCallback`` and submit the task it picks.
 
         A ``RouterError`` is contained here rather than allowed to escape
         ``post_process``: the parent's own unrelated callbacks are none of this router's
         business, and letting the exception through would silently drop them.
+
+        On a *redo*, a placeholder already written under the router's id means the
+        routing failed the first time: that is the placeholder's to retry, not this
+        task's. Otherwise the router runs again; it is pure, so on the same stored results
+        it picks the same candidate, and an already-submitted choice is left alone.
         """
+        if redo and await self.state_manager.task_state.get_task(cb.router.id) is not None:
+            return
         try:
             chosen = select_candidate(cb.router, parent.results, parent, mode=RouterMode.SIMPLE)
         except RouterError as exc:
-            await self._handle_router_failure(parent, cb, exc)
+            await self._handle_router_failure(parent, cb, exc, redo=redo)
             return
         if chosen is None:
             return
         try:
-            await submit_router_choice(self.state_manager, parent, cb.router, chosen, registrant=parent.id)
+            await submit_router_choice(
+                self.state_manager, parent, cb.router, chosen, registrant=parent.id, only_new=redo
+            )
         except RouterError as exc:
-            await self._handle_router_failure(parent, cb, exc)
+            await self._handle_router_failure(parent, cb, exc, redo=redo)
 
-    async def _handle_router_failure(self, parent: Task, cb: RouterCallback, exc: RouterError) -> None:
+    async def _handle_router_failure(
+        self, parent: Task, cb: RouterCallback, exc: RouterError, *, redo: bool = False
+    ) -> None:
         """
         Turn a router failure into a placeholder task, and optionally a degraded path.
 
@@ -787,7 +900,7 @@ class TaskProcessor:
         # Submit the degraded path *before* closing the placeholder: closing it can drive
         # the run's pending count to zero, and a zero there marks the run complete and
         # sweeps it. The fallback must already be pending when that check happens.
-        await self.state_manager.submit_in_scope([fallback], registrant=parent.id)
+        await self.state_manager.submit_in_scope([fallback], registrant=parent.id, only_new=redo)
         await self.state_manager.record_terminal_task(placeholder, outcome="degraded")
 
     async def _record_halt_placeholder(self, parent: Task, placeholder: Task) -> None:
@@ -810,6 +923,7 @@ class TaskProcessor:
         *,
         registrant: ULID | None = None,
         raise_router_errors: bool = False,
+        redo: bool = False,
     ) -> None:
         """
         Drive a declarative fan-out declared in a ``DynamicFanOutCallback``.
@@ -831,7 +945,15 @@ class TaskProcessor:
         re-driving an abandoned fan-out: the collector counts as *its* successor, and a
         second routing failure fails that task (stuck, resumable again) rather than
         writing a placeholder over the task that is running.
+
+        On a *redo*, nothing happens if the fan-out was already dispatched (its
+        collector's record exists: dispatch writes it in the same transaction as the arms)
+        or already abandoned (a placeholder exists under the per-item router's id).
         """
+        if redo:
+            done_ids = [cb.collector.id] + ([cb.arm_router.id] if cb.arm_router is not None else [])
+            if any(t is not None for t in await self.state_manager.task_state.get_tasks_bulk(done_ids)):
+                return
         items = parent.results.get(FANOUT_ITEMS_KEY)
         if not isinstance(items, list):
             logger.warning(
@@ -877,7 +999,9 @@ class TaskProcessor:
         # (`collect_fan_in_keys`), so a re-minted collector closed a set that was never
         # initialised, and the join never fired.
         collector_node = _spec_to_dag_node(cb.collector)
-        await self._dispatch_fanout(parent, arms, collector_node, cb.fan_in_ttl, registrant=registrant)
+        await self._dispatch_fanout(
+            parent, arms, collector_node, cb.fan_in_ttl, registrant=registrant, redo=redo
+        )
 
     async def _handle_per_item_router_failure(
         self, parent: Task, cb: DynamicFanOutCallback, exc: RouterError
@@ -917,7 +1041,9 @@ class TaskProcessor:
         )
         await self._record_halt_placeholder(parent, placeholder)
 
-    async def _handle_dynamic_fanout(self, parent: Task, fanout: DynamicFanOut) -> None:
+    async def _handle_dynamic_fanout(
+        self, parent: Task, fanout: DynamicFanOut, *, redo: bool = False
+    ) -> None:
         """
         Wire and submit a runtime fan-out produced by a task function.
 
@@ -925,9 +1051,19 @@ class TaskProcessor:
         Once a DAG is executing there is no safe recourse if a submission is
         rejected — the fan-out would be recorded but never complete.
         Rate limits on arm queues are bypassed with a warning logged.
+
+        On a *redo*, nothing happens if the collector's record exists: the fan-out was
+        already dispatched.
         """
+        if redo and await self.state_manager.task_state.get_task(fanout.collector.id) is not None:
+            return
         await self._dispatch_fanout(
-            parent, list(enumerate(fanout.arms)), fanout.collector, fanout.fan_in_ttl, registrant=None
+            parent,
+            list(enumerate(fanout.arms)),
+            fanout.collector,
+            fanout.fan_in_ttl,
+            registrant=None,
+            redo=redo,
         )
 
     async def _dispatch_fanout(
@@ -938,6 +1074,7 @@ class TaskProcessor:
         ttl: int | None,
         *,
         registrant: ULID | None,
+        redo: bool = False,
     ) -> None:
         """
         Dispatch a fan-out: one arm instance (scope) per arm, and the collector waiting on them.
@@ -967,7 +1104,7 @@ class TaskProcessor:
         if not arms:
             # Degenerate case: no arms -- submit the collector immediately, as a plain
             # successor of the dispatcher.
-            await self.state_manager.submit_in_scope([collector_task], registrant=registrant)
+            await self.state_manager.submit_in_scope([collector_task], registrant=registrant, only_new=redo)
             return
 
         arm_tasks: list[Task] = []
@@ -984,23 +1121,6 @@ class TaskProcessor:
                 FanoutInstance(scope_id=arm_task.scope_id, item_index=item_index, root_task_id=arm_task.id)
             )
 
-        await asyncio.gather(
-            *(self.state_manager.init_fan_in(dag_run_id, k, ids, ttl=ttl) for k, ids in arm_fan_ins.items())
-        )
-        # Pre-save the collector: _submit_collector reads it back when the fan-out finishes.
-        await self.state_manager.save_task(collector_task)
-        await self.state_manager.init_fanout(
-            dag_run_id,
-            FanoutInit(
-                fanout_id=collector_task.id,
-                parent_scope_id=parent.scope_id,
-                registrant=registrant,
-                instances=tuple(instances),
-            ),
-            ttl=ttl,
-            new_run=parent.dag_run_id is None,
-        )
-
         # Warn if any arm queue has rate limiting — we bypass it below.
         arm_queues = list({at.queue for at in arm_tasks})
         configs = await asyncio.gather(*(self.state_manager.get_queue_config(q) for q in arm_queues))
@@ -1012,7 +1132,24 @@ class TaskProcessor:
                     queue,
                 )
 
-        await self.state_manager.submit_tasks_batch(arm_tasks)
+        # One transaction on an atomic backend: arm joins, the pre-saved collector (read
+        # back by _submit_collector when the fan-out finishes), the fan-out's record and
+        # the arms. All or nothing is what lets a redo take the collector's record as
+        # proof that the whole fan-out was dispatched.
+        await self.state_manager.dispatch_fanout(
+            dag_run_id,
+            fan_ins=arm_fan_ins,
+            collector=collector_task,
+            fanout=FanoutInit(
+                fanout_id=collector_task.id,
+                parent_scope_id=parent.scope_id,
+                registrant=registrant,
+                instances=tuple(instances),
+            ),
+            arms=arm_tasks,
+            ttl=ttl,
+            new_run=parent.dag_run_id is None,
+        )
 
     async def handle_dropped_task(self, task: Task) -> None:
         logger.error("Dropping unknown task %s v%s id=%s.", task.name, task.version, task.id)

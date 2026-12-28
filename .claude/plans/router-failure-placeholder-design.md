@@ -644,7 +644,9 @@ Nothing here blocks starting implementation.
    document the `completed_task_age` relationship and move on? Independent of this feature
    and can be decided separately.
 
-   Still open.
+   **Decided and implemented:** `clean_terminal_tasks` skips DAG tasks, and `clean_dag_runs`
+   deletes a run's task records with the run, once its last task finished before the
+   cutoff.
 
 ## 8. Implementation order
 

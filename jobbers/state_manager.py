@@ -354,6 +354,7 @@ class StateManager:
         clean_orphaned_dlq: bool = False,
         sweep_in_progress_dag_runs: bool = False,
         cancel_queued_tasks: bool = False,
+        clear_scheduled_and_dlq: bool = False,
     ) -> None:
         """
         Clean up the state manager.
@@ -365,12 +366,16 @@ class StateManager:
         ``cancel_queued_tasks`` empties every queue through ``cancel_queued_tasks``, for
         developer environments. It runs before the other operations, so a later
         ``completed_task_age`` sweep in the same call sees the cancellations.
+        ``clear_scheduled_and_dlq`` does the same for scheduled tasks, through
+        ``clear_scheduled_and_dlq``, and also empties the dead letter queue.
         """
         now = dt.datetime.now(dt.UTC)
         queues = set(await self.get_all_queues())
 
         if cancel_queued_tasks:
             await self.cancel_queued_tasks(queues)
+        if clear_scheduled_and_dlq:
+            await self.clear_scheduled_and_dlq(queues, now)
 
         clean_ops = []
 
@@ -480,6 +485,10 @@ class StateManager:
             return None
 
         queues = await self.submission_limiter.concurrency_limits(queues, self.current_tasks_by_queue)
+        if not queues:
+            # Every queue is paused or at capacity. The caller backs off and retries; a
+            # multi-key pop with no keys would be an error on Redis.
+            return None
 
         return await self.task_submit.get_next_task(queues, pop_timeout)
 
@@ -516,8 +525,24 @@ class StateManager:
         marked this task STALLED, the write (and any DLQ add) is dropped rather than
         clobbering that verdict.
         """
-        now = dt.datetime.now(dt.UTC)
         needs_dlq = bool(task.task_config and task.task_config.dead_letter_policy == DeadLetterPolicy.SAVE)
+        await self._save_failure(task, TaskStatus.STARTED, needs_dlq=needs_dlq)
+        return task
+
+    async def fail_continuation(self, task: Task, *, expected: TaskStatus) -> bool:
+        """
+        Persist a CONTINUATION_FAILED task, and its DLQ entry per its stored policy, atomically.
+
+        Guarded against the stored status still being *expected*: COMPLETED, the save
+        made just before a first attempt's post-processing, or STARTED during a redo.
+        Reads the task's stored ``dead_letter_policy`` rather than its config, because a
+        redo runs without the task's code. Returns whether the write applied.
+        """
+        needs_dlq = task.dead_letter_policy == DeadLetterPolicy.SAVE
+        return await self._save_failure(task, expected, needs_dlq=needs_dlq)
+
+    async def _save_failure(self, task: Task, expected: TaskStatus, *, needs_dlq: bool) -> bool:
+        now = dt.datetime.now(dt.UTC)
         if self._atomic_state is not None and self._atomic_dlq is not None:
             atomic_dlq = self._atomic_dlq
 
@@ -525,15 +550,19 @@ class StateManager:
                 if needs_dlq:
                     atomic_dlq.stage_add(pipe, task, now)
 
-            applied = await self._atomic_state.atomic_save_if_status(task, TaskStatus.STARTED, _stage_dlq)
+            applied = await self._atomic_state.atomic_save_if_status(task, expected, _stage_dlq)
         else:
-            applied = await self.task_state.save_task_if_status(task, TaskStatus.STARTED)
+            applied = await self.task_state.save_task_if_status(task, expected)
             if applied and needs_dlq:
                 await self.dead_queue.add_to_dlq(task, now)
         if not applied:
             logger.warning("Task %s failed after being marked stale; discarding this result.", task.id)
             tasks_completed_after_stale.add(1, {"queue": task.queue, "task": task.name})
-            return task
+            return False
+        if needs_dlq:
+            logger.info("Task %s sent to dead letter queue.", task.id)
+            tasks_dead_lettered.add(1, {"queue": task.queue, "task": task.name, "version": task.version})
+        return True
         if needs_dlq:
             logger.info("Task %s sent to dead letter queue.", task.id)
             tasks_dead_lettered.add(1, {"queue": task.queue, "task": task.name, "version": task.version})
@@ -906,6 +935,39 @@ class StateManager:
             logger.info("Cancelled %d queued tasks across %d queues", cancelled, len(queues))
         return cancelled
 
+    async def clear_scheduled_and_dlq(self, queues: set[str], now: dt.datetime) -> int:
+        """
+        Cancel every scheduled task in *queues* and empty the dead letter queue, for development.
+
+        Scheduled tasks (delayed retries and delayed submissions alike) are taken off the
+        scheduler and saved ``CANCELLED`` through ``_cancel_unstarted``, so a DAG run records
+        them like any other cancellation. A scheduler entry whose task is no longer
+        ``SCHEDULED`` is just removed. DLQ entries are removed without touching the tasks
+        they point at: a failed DAG task stays failed, and its run stays resumable.
+        Returns the number of scheduled tasks cancelled.
+        """
+        cancelled = 0
+        for queue in sorted(queues):
+            seen: set[ULID] = set()
+            while True:
+                page = await self.task_scheduler.get_by_filter(
+                    queue=queue, task_name=None, task_version=None, limit=100, start_after=None
+                )
+                fresh = [t for t, _ in page if t.id not in seen]
+                if not fresh:
+                    break
+                seen.update(t.id for t in fresh)
+                current = await self.task_state.get_tasks_bulk([t.id for t in fresh])
+                scheduled = [t for t in current if t is not None and t.status == TaskStatus.SCHEDULED]
+                scheduled_ids = {t.id for t in scheduled}
+                for entry in fresh:
+                    if entry.id not in scheduled_ids:
+                        await self.task_scheduler.remove(entry.id, queue)
+                cancelled += len(await self._cancel_unstarted(scheduled, []))
+        await self.dead_queue.clean(now)
+        logger.info("Cancelled %d scheduled tasks and cleared the dead letter queue", cancelled)
+        return cancelled
+
     async def request_dag_cancellation(self, dag_run_id: ULID) -> DAGCancelResult | None:
         """
         Cancel every non-terminal task belonging to a DAG run.
@@ -1043,11 +1105,16 @@ class StateManager:
         # any error handler its failure fired stops being one of the arm's outputs: if the
         # retry succeeds, the collector should see the resumed path's results, not a stale
         # handler's. If it fails again, the handler fires again and is recorded again.
+        #
+        # Not for a continuation failure: its function succeeded and fired no handler, and
+        # whatever its post-processing already registered in the scope stays registered,
+        # because the redo skips what is already done. Its registrant mark must stay too,
+        # or the redo would record it as one of the arm's terminals though it has a successor.
         await asyncio.gather(
             *(
                 self.reopen_scope_task(dag_run_id, t.scope_id, t.id)
                 for t in stuck_tasks
-                if t.scope_id is not None
+                if t.scope_id is not None and t.status != TaskStatus.CONTINUATION_FAILED
             )
         )
 
@@ -1124,14 +1191,29 @@ class StateManager:
 
     # ── New cross-store coordination methods ─────────────────────────────────
 
-    async def submit_tasks_batch(self, tasks: list[Task]) -> None:
+    async def submit_tasks_batch(self, tasks: list[Task], *, only_new: bool = False) -> list[Task]:
         """
-        Set tasks to SUBMITTED and persist them.
+        Set tasks to SUBMITTED and persist them; return the tasks submitted.
 
         Atomic pipeline (MULTI/EXEC) when all adapters share the same Redis backend;
         sequential saga (save blob → enqueue) otherwise.  Queues must already be
         resolved on each task before calling this method.
+
+        *only_new* submits only the tasks whose stored record is absent or
+        ``UNSUBMITTED`` and leaves the rest alone: redone post-processing uses it so that
+        a successor the first attempt already submitted is not submitted again. Atomic
+        backends check and submit in one transaction (``submit_tasks_if_new``); saga
+        mode reads first, and cannot stop a concurrent submit in between.
         """
+        if not tasks:
+            return []
+        if only_new:
+            if self._atomic_state is not None:
+                return await self._atomic_state.submit_tasks_if_new(tasks)
+            tasks = await self.unsubmitted(tasks)
+            if not tasks:
+                return []
+
         for task in tasks:
             task.set_status(TaskStatus.SUBMITTED)
 
@@ -1147,6 +1229,53 @@ class StateManager:
             # written the blob.
             await asyncio.gather(*(self.task_state.save_task(t) for t in tasks))
             await asyncio.gather(*(self.task_submit.enqueue(t) for t in tasks))
+        return tasks
+
+    async def unsubmitted(self, tasks: list[Task]) -> list[Task]:
+        """Return the tasks whose stored record is absent or UNSUBMITTED: those never submitted."""
+        stored = await self.task_state.get_tasks_bulk([t.id for t in tasks])
+        return [t for t, cur in zip(tasks, stored) if cur is None or cur.status == TaskStatus.UNSUBMITTED]
+
+    async def dispatch_fanout(
+        self,
+        dag_run_id: ULID,
+        *,
+        fan_ins: dict[str, set[ULID]],
+        collector: Task,
+        fanout: FanoutInit,
+        arms: list[Task],
+        ttl: int | None,
+        new_run: bool,
+    ) -> None:
+        """
+        Record a fan-out and submit its arms: arm joins, the pre-saved collector, ``init_fanout``, the arms.
+
+        One transaction on an atomic backend, so a fan-out is either wholly dispatched or
+        not at all, and the collector's record is proof that it was: redone
+        post-processing checks for it before dispatching again. Sequential otherwise, in
+        the order that keeps a scope's registration ahead of its arms' submission.
+        """
+        if not new_run:
+            await self.require_scope_tracking(dag_run_id)
+        for arm in arms:
+            arm.set_status(TaskStatus.SUBMITTED)
+        if self._atomic_state is not None:
+            pipe = self._atomic_state.pipeline(transaction=True)
+            for key, ids in fan_ins.items():
+                self._atomic_state.stage_init_fan_in(pipe, dag_run_id, key, ids, ttl)
+            self._atomic_state.stage_save(pipe, collector)
+            await self._atomic_state.stage_init_fanout(pipe, dag_run_id, fanout, ttl)
+            for arm in arms:
+                self._atomic_state.stage_submit_task(pipe, arm)
+            await pipe.execute()
+            return
+        await asyncio.gather(
+            *(self.task_state.init_fan_in(dag_run_id, k, ids, ttl=ttl) for k, ids in fan_ins.items())
+        )
+        await self.task_state.save_task(collector)
+        await self.task_state.init_fanout(dag_run_id, fanout, ttl=ttl)
+        await asyncio.gather(*(self.task_state.save_task(t) for t in arms))
+        await asyncio.gather(*(self.task_submit.enqueue(t) for t in arms))
 
     # ── Arm-scope tracking ──────────────────────────────────────────────────
     # Every arm-scope operation goes through the methods below, and each starts with
@@ -1222,14 +1351,24 @@ class StateManager:
         await self.require_scope_tracking(dag_run_id)
         return await self.task_state.get_fanout_terminals(dag_run_id, fanout_id)
 
+    async def get_scope_fanout(self, dag_run_id: ULID, scope_id: ULID) -> tuple[ULID, int] | None:
+        """Return a scope's fan-out and its open instances (see ``TaskStateProtocol.get_scope_fanout``)."""
+        await self.require_scope_tracking(dag_run_id)
+        return await self.task_state.get_scope_fanout(dag_run_id, scope_id)
+
     async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
         """Prepare a stuck arm task for a resume (see ``TaskStateProtocol.reopen_scope_task``)."""
         await self.require_scope_tracking(dag_run_id)
         await self.task_state.reopen_scope_task(dag_run_id, scope_id, task_id)
 
     async def submit_in_scope(
-        self, tasks: list[Task], *, registrant: ULID | None, fired_by: ULID | None = None
-    ) -> None:
+        self,
+        tasks: list[Task],
+        *,
+        registrant: ULID | None,
+        fired_by: ULID | None = None,
+        only_new: bool = False,
+    ) -> list[Task]:
         """
         Submit tasks that may belong to a fan-out arm, registering them in their scope first.
 
@@ -1242,18 +1381,29 @@ class StateManager:
         is not counted as one of the arm's terminals. *fired_by* is set for error
         callbacks (see ``TaskStateProtocol.register_scope_tasks``). Tasks with no
         ``scope_id`` -- the top level of a run -- are submitted as-is.
+
+        *only_new* (redone post-processing) leaves out tasks already submitted, and does
+        not register them either: one that ran and closed would be pending again, and its
+        scope would never close. The registrant is still marked, which is idempotent.
+        Returns the tasks submitted.
         """
         if not tasks:
-            return
+            return []
+        candidates = tasks
+        if only_new:
+            tasks = await self.unsubmitted(tasks)
+        fresh_ids = {t.id for t in tasks}
         by_scope: dict[tuple[ULID, ULID], list[ULID]] = {}
-        for t in tasks:
+        for t in candidates:
             if t.scope_id is not None and t.dag_run_id is not None:
-                by_scope.setdefault((t.dag_run_id, t.scope_id), []).append(t.id)
+                ids = by_scope.setdefault((t.dag_run_id, t.scope_id), [])
+                if t.id in fresh_ids:
+                    ids.append(t.id)
         for (dag_run_id, scope_id), ids in by_scope.items():
             await self.register_scope_tasks(
                 dag_run_id, scope_id, ids, registrant=registrant, fired_by=fired_by
             )
-        await self.submit_tasks_batch(tasks)
+        return await self.submit_tasks_batch(tasks, only_new=only_new)
 
     async def requeue_task(self, task: Task) -> None:
         """
@@ -1838,6 +1988,8 @@ class SubmissionRateLimiter:
         queues = list(task_queues)
         configs = await asyncio.gather(*(self._get_queue_config(q) for q in queues))
         for queue, config in zip(queues, configs, strict=True):
+            if config and config.paused:
+                continue  # held: nothing is taken from a paused queue (QueueConfig.paused)
             # Deliberately truthy, not `is not None`: max_concurrent=0 means unlimited,
             # same as None -- see QueueConfig.max_concurrent's docstring.
             if config and config.max_concurrent:

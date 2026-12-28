@@ -77,7 +77,32 @@ Independent of everything else; do first.
 - Tests (real backend, per CLAUDE.md): one per G1 cause → `FAILED`, run `partial_failure`,
   resumable.
 
-## Phase 1b: continuation failures get their own status (G2)
+## Phase 1b: continuation failures get their own status (G2) -- done
+
+**Implemented** as planned, plus four things the plan missed, all found while making the redo safe:
+
+- **Resume must not clear the registrant mark.** `reopen_scope_task` drops it, and a
+  continuation-failed task's registrations stay in place (the redo skips them), so without the
+  mark its close would record it as an arm terminal although it has a successor. `resume_dag_run`
+  skips `reopen_scope_task` for `CONTINUATION_FAILED`; `submit_in_scope(only_new=True)` also
+  re-marks the registrant even when it submits nothing.
+- **Only-new must also skip scope registration**, not just the submit: re-registering a successor
+  that already ran and closed makes it pending again, and its scope never closes.
+- **A repeated close loses the collector.** If the failed attempt's close finished the fan-out but
+  submitting the collector failed, the redo's close reports `-1`. New
+  `TaskStateProtocol.get_scope_fanout` lets the redo ask whether the fan-out is finished. Same shape
+  for joins: `get_fan_in_remaining`.
+- **A router choice must not re-initialise its branch's joins** when the choice already exists:
+  that would reset counts under running tasks. `submit_router_choice(only_new=True)` checks first.
+
+Redo runs the task `STARTED` with a heartbeat (so a dead worker leaves something the Cleaner can
+stall), then CAS-saves `COMPLETED` with the marker cleared, or `CONTINUATION_FAILED` again. It does
+not need the task's code. Known gap: SQL cannot lock a row that does not exist, so two concurrent
+redos submitting the same brand-new id can both submit it; that needs two predecessors of one join
+redone at the same moment. The optional inline retry was not done. Tests: `tests/test_continuation_redo.py`
+(Redis and SQL, through `TaskProcessor.process`), contract tests in `test_task_state_common.py`.
+
+**Original plan:**
 
 **Decided:** a failure *after* the task function succeeded is materially different from a task
 failure, the same way `STALLED` is, so it gets its own status. Resuming redoes only the
@@ -92,7 +117,7 @@ still the halt placeholder, not a continuation failure: `RouterError` doesn't es
 
 ### Status
 
-- Add a new `TaskStatus` value, e.g. `CONTINUATION_FAILED` (name to settle). Results are kept,
+- Add a new `TaskStatus` value, `CONTINUATION_FAILED`. Results are kept,
   and the error is appended as today (`post_process failed: ...`).
 - It is in `terminal_statuses()` and `stuck_statuses()`, so it never closes out of its run or
   scope, holds the run (`failed` / `partial_failure`, counted like `STALLED`), and is resumable.
@@ -161,8 +186,7 @@ it saves an operator resume for a blip. It's not a substitute for the status.
 
   Note the costs: a caught failure doesn't reach the DLQ and shows `COMPLETED`, so report it in
   results (and logs or metrics) if it needs to be visible.
-- Optional, not required for the first cut: a `TaskResult` field (e.g. `outcome`) that the UI and
-  metrics can show, so a handled failure doesn't look like a clean success.
+- **Decided: no `TaskResult.outcome` field.** Authors report a handled failure in their results.
 
 ## Phase 3: remove error callbacks and the router fallback
 
@@ -291,6 +315,5 @@ ages out normally.
 ## Open questions
 
 1. ~~**Phase 5 (expired joins)**~~: resolved by defaulting `fan_in_ttl` to off (see phase 5).
-2. **`TaskResult.outcome` (phase 2):** recommendation is to skip it for now; authors report
-   handled failures in their results.
-3. **The new status's name**: `CONTINUATION_FAILED`, `POST_PROCESS_FAILED`, or something shorter.
+2. ~~**`TaskResult.outcome` (phase 2)**~~: decided, not added.
+3. ~~**The new status's name**~~: decided, `CONTINUATION_FAILED`.

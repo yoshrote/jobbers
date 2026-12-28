@@ -1786,7 +1786,7 @@
     "/dags/{dag_run_id}/resume": {
       "post": {
         "summary": "Resume Dag",
-        "description": "Retry every FAILED/STALLED/CANCELLED/DROPPED task in a DAG run from its stored parameters.\n\nRequires the run's task history, DAG run index, and (if the run uses fan-in)\nfan-in tracking to not have been expunged by Cleaner age-based cleanup or fan-in\nTTL expiry -- see GET /dags/{dag_run_id}/resume-check and\ndocs/interacting-with-dags.md for what each unresumable reason means.",
+        "description": "Retry every stuck task in a DAG run from its stored parameters.\n\nStuck means FAILED, STALLED, CANCELLED, DROPPED or CONTINUATION_FAILED. A\nCONTINUATION_FAILED task's function is not run again: the worker redoes only its\npost-processing, from its stored results.\n\nRequires the run's task history, DAG run index, and (if the run uses fan-in)\nfan-in tracking to not have been expunged by Cleaner age-based cleanup or fan-in\nTTL expiry -- see GET /dags/{dag_run_id}/resume-check and\ndocs/interacting-with-dags.md for what each unresumable reason means.",
         "operationId": "resume_dag_dags__dag_run_id__resume_post",
         "parameters": [
           {
@@ -2270,6 +2270,11 @@
                 "type": "null"
               }
             ]
+          },
+          "paused": {
+            "type": "boolean",
+            "title": "Paused",
+            "default": false
           }
         },
         "type": "object",
@@ -2485,6 +2490,38 @@
         ],
         "title": "SimpleCallback",
         "description": "Submit `task` immediately when the parent task completes."
+      },
+      "StoredFanOut": {
+        "properties": {
+          "arms": {
+            "items": {
+              "$ref": "#/components/schemas/DAGTaskSpec"
+            },
+            "type": "array",
+            "title": "Arms"
+          },
+          "collector": {
+            "$ref": "#/components/schemas/DAGTaskSpec"
+          },
+          "fan_in_ttl": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fan In Ttl"
+          }
+        },
+        "type": "object",
+        "required": [
+          "arms",
+          "collector"
+        ],
+        "title": "StoredFanOut",
+        "description": "A ``DynamicFanOut`` in a form that can be stored with its dispatcher (``Task.pending_fanout``).\n\nA fan-out a task function returns lives only in the worker's memory, unlike the\ndeclarative kind, which is part of the task's ``dag_callbacks``. When post-processing\nfails, the worker stores it here so a resume can dispatch it without re-running the\nfunction. Node ids survive the round trip: the collector's id is the fan-out's id,\nwhich is how a redo tells whether the fan-out was already dispatched."
       },
       "SubmitDAGRequest": {
         "properties": {
@@ -2784,6 +2821,21 @@
               }
             ],
             "title": "Scope Id"
+          },
+          "continuation_pending": {
+            "type": "boolean",
+            "title": "Continuation Pending",
+            "default": false
+          },
+          "pending_fanout": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StoredFanOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -2940,7 +2992,8 @@
           "stalled",
           "failed",
           "dropped",
-          "scheduled"
+          "scheduled",
+          "continuation_failed"
         ],
         "title": "TaskStatus",
         "description": "Enumeration of task statuses."

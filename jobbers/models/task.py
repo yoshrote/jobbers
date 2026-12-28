@@ -18,6 +18,7 @@ from .dag import (
     ErrorCallback,
     FanInCallback,
     SimpleCallback,
+    StoredFanOut,
     TaskResult,
 )
 from .task_config import DeadLetterPolicy, TaskConfig
@@ -112,6 +113,14 @@ class Task(BaseModel):
     # pending, which is what a fan-out's collector waits on (see TaskStateProtocol's scope
     # operations).
     scope_id: OptionalULIDField = Field(default=None)
+    # Set with CONTINUATION_FAILED: the function succeeded, but post-processing did not
+    # finish. It stays set when a resume or DLQ resubmit puts the task back to SUBMITTED,
+    # which is how the worker knows to skip the function and redo only the
+    # post-processing, from the stored results. Cleared once post-processing succeeds.
+    continuation_pending: bool = False
+    # The fan-out the function returned (TaskResult.fanout), stored only while
+    # continuation_pending is set, so the redo can dispatch it.
+    pending_fanout: StoredFanOut | None = None
 
     @field_serializer("id", when_used="json")
     def serialize_id(self, value: ULID) -> str:
@@ -153,6 +162,10 @@ class Task(BaseModel):
     @field_serializer("dag_callbacks")
     def serialize_dag_callbacks(self, value: list[DAGCallback]) -> list[dict[str, Any]]:
         return [cb.model_dump(mode="json") for cb in value]
+
+    @field_serializer("pending_fanout")
+    def serialize_pending_fanout(self, value: StoredFanOut | None) -> dict[str, Any] | None:
+        return None if value is None else value.model_dump(mode="json")
 
     def valid_task_params(self) -> bool:
         if not self.task_config:
@@ -276,7 +289,7 @@ class Task(BaseModel):
             callbacks.append(self._build_callback_task(cb.error_callback, [self.id]))
         return callbacks
 
-    async def generate_callbacks(self, ta: "TaskStateProtocol") -> list[Self]:
+    async def generate_callbacks(self, ta: "TaskStateProtocol", *, redo: bool = False) -> list[Self]:
         """
         Generate tasks to submit after this task completes.
 
@@ -287,7 +300,11 @@ class Task(BaseModel):
         `parent_ids` is populated from the permanent fan-in members set.
 
         Returns -1 from `fan_in_complete` when the ID was not a member (already
-        processed or key expired); in that case the collector is not submitted.
+        processed or key expired); in that case the collector is not submitted -- unless
+        *redo* is set (post-processing being redone after CONTINUATION_FAILED). Then the
+        -1 may be this task's own report from the failed attempt, whose join submission
+        was lost, so the join is returned if none of its predecessors is still pending.
+        The caller submits with ``only_new``, which leaves it alone if it was submitted.
 
         A `FanInCallback` here is always an explicit join (`A --> J; B --> J`). A fan-out's
         collector is not reached this way: it waits on the fan-out's arm instances, and
@@ -310,6 +327,9 @@ class Task(BaseModel):
                             "submit_dag()/dispatch_cron_dag() or dynamic fan-out, which assign one."
                         )
                     remaining = await ta.fan_in_complete(self.dag_run_id, cb.fan_in_key, self.id)
+                    if remaining == -1 and redo:
+                        due = await ta.get_fan_in_remaining(self.dag_run_id, cb.fan_in_key)
+                        remaining = 0 if due == 0 else -1
                     if remaining == 0:
                         # Sorted, so a collector's parents come in a stable order: ids are
                         # minted monotonically, at parse time for a static join and per
@@ -318,7 +338,7 @@ class Task(BaseModel):
                         results.append(self._build_callback_task(cb.task, member_ids))
                     elif remaining == -1:
                         logger.warning(
-                            "fan_in_complete returned -1 for key %s task %s — "
+                            "fan_in_complete returned -1 for key %s task %s -- "
                             "ID was not a member (already processed or key expired); skipping collector.",
                             cb.fan_in_key,
                             self.id,
@@ -417,6 +437,7 @@ class Task(BaseModel):
                 | TaskStatus.CANCELLED
                 | TaskStatus.STALLED
                 | TaskStatus.DROPPED
+                | TaskStatus.CONTINUATION_FAILED
             ):
                 self.completed_at = dt.datetime.now(dt.UTC)
             case TaskStatus.SCHEDULED | TaskStatus.UNSUBMITTED:

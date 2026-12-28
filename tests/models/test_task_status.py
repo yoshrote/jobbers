@@ -14,7 +14,14 @@ def test_all_values() -> None:
         TaskStatus.FAILED,
         TaskStatus.DROPPED,
         TaskStatus.SCHEDULED,
+        TaskStatus.CONTINUATION_FAILED,
     }
+
+
+def test_continuation_failed_is_terminal_and_stuck() -> None:
+    """It holds its run like any other stuck status, and is resumable."""
+    assert TaskStatus.CONTINUATION_FAILED in TaskStatus.terminal_statuses()
+    assert TaskStatus.CONTINUATION_FAILED in TaskStatus.stuck_statuses()
 
 
 @pytest.mark.parametrize("status", list(TaskStatus))
@@ -53,6 +60,7 @@ def test_terminal_statuses() -> None:
         TaskStatus.CANCELLED,
         TaskStatus.STALLED,
         TaskStatus.DROPPED,
+        TaskStatus.CONTINUATION_FAILED,
     }
 
 
@@ -70,6 +78,7 @@ def test_stuck_statuses() -> None:
         TaskStatus.STALLED,
         TaskStatus.CANCELLED,
         TaskStatus.DROPPED,
+        TaskStatus.CONTINUATION_FAILED,
     }
 
 

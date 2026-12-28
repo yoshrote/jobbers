@@ -310,43 +310,6 @@ class RedisTaskState(SharedTaskAdapterMixin):
             keys=[self.DAG_RUN_META(dag_run_id=dag_run_id)], args=[count]
         )
 
-    async def clean_dag_runs(
-        self, now: dt.datetime, max_age: dt.timedelta, *, include_in_progress: bool = False
-    ) -> None:
-        """
-        Remove DAG run index entries and all their per-run structures older than ``max_age``.
-
-        A run with a task still in flight is kept however old it is (see
-        ``dag_run_in_progress``): its tracking has no other expiry, and deleting it would
-        strand that task's joins and collector. ``include_in_progress`` drops that guard,
-        for developer environments that want abandoned runs gone on age alone.
-        """
-        cutoff = (now - max_age).timestamp()
-        aged = cast("list[bytes]", await self.data_store.zrange(self.DAG_RUNS, "-inf", cutoff, byscore=True))
-        run_ids: list[tuple[bytes, ULID]] = []
-        malformed: list[bytes] = []
-        for dag_id_bytes in aged:
-            try:
-                run_ids.append((dag_id_bytes, ULID.from_bytes(dag_id_bytes)))
-            except ValueError:
-                malformed.append(dag_id_bytes)
-        in_progress = (
-            set() if include_in_progress else await self._dag_runs_in_progress([r for _, r in run_ids])
-        )
-        stale = [(raw, dag_run_id) for raw, dag_run_id in run_ids if dag_run_id not in in_progress]
-        if not stale and not malformed:
-            return
-        pipe = self.data_store.pipeline(transaction=False)
-        pipe.zrem(self.DAG_RUNS, *malformed, *(raw for raw, _ in stale))
-        for _, dag_run_id in stale:
-            pipe.delete(self.DAG_RUN_PENDING(dag_run_id=dag_run_id))
-            pipe.delete(self.DAG_RUN_CLOSED(dag_run_id=dag_run_id))
-            pipe.delete(self.DAG_RUN_FANIN(dag_run_id=dag_run_id))
-            pipe.delete(self.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id))
-            pipe.delete(*self._scope_keys(dag_run_id))
-            pipe.delete(self.DAG_RUN_META(dag_run_id=dag_run_id))
-        await pipe.execute()
-
     async def record_dag_run_task_terminal(self, dag_run_id: ULID, outcome: DagRunOutcome) -> None:
         """Atomically increment the run's completed/failed counters and recompute+persist status."""
         await self._record_dag_run_terminal_script(

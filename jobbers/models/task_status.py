@@ -13,6 +13,10 @@ class TaskStatus(StrEnum):
     FAILED = "failed"
     DROPPED = "dropped"
     SCHEDULED = "scheduled"  # waiting in the delay queue for a future retry
+    # The function succeeded, but post-processing (submitting successors, fan-in reports,
+    # fan-out dispatch, routing) did not finish. Results are kept; a resume redoes only
+    # the post-processing, never the function.
+    CONTINUATION_FAILED = "continuation_failed"
 
     @classmethod
     def from_bytes(cls, raw_status: bytes | None) -> "TaskStatus":
@@ -29,7 +33,7 @@ class TaskStatus(StrEnum):
 
     @classmethod
     def terminal_statuses(cls) -> set["TaskStatus"]:
-        return {cls.COMPLETED, cls.FAILED, cls.CANCELLED, cls.STALLED, cls.DROPPED}
+        return {cls.COMPLETED, cls.FAILED, cls.CANCELLED, cls.STALLED, cls.DROPPED, cls.CONTINUATION_FAILED}
 
     @classmethod
     def stuck_statuses(cls) -> set["TaskStatus"]:
@@ -43,4 +47,4 @@ class TaskStatus(StrEnum):
         untouched (fan-in tracking, sibling task records) so it can be manually resumed,
         instead of being swept away as if it had completed normally.
         """
-        return {cls.FAILED, cls.STALLED, cls.CANCELLED, cls.DROPPED}
+        return {cls.FAILED, cls.STALLED, cls.CANCELLED, cls.DROPPED, cls.CONTINUATION_FAILED}

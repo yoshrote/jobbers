@@ -142,7 +142,7 @@ export const getAllQueues = () => get('/queues')
 
 /**
  * POST /queues  →  201 { message, queue }
- * @param {{ name: string, max_concurrent?: number|null, rate_numerator?: number|null, rate_denominator?: number|null, rate_period?: 'second'|'minute'|'hour'|'day'|null }} config
+ * @param {{ name: string, max_concurrent?: number|null, rate_numerator?: number|null, rate_denominator?: number|null, rate_period?: 'second'|'minute'|'hour'|'day'|null, paused?: boolean }} config
  */
 export const createQueue = (config) => post('/queues', config)
 
@@ -152,7 +152,7 @@ export const getQueueConfig = (name) => get(`/queues/${name}/config`)
 /**
  * PUT /queues/{queue_name}  →  { message, queue }
  * @param {string} name
- * @param {{ name: string, max_concurrent?: number|null, rate_numerator?: number|null, rate_denominator?: number|null, rate_period?: 'second'|'minute'|'hour'|'day'|null }} config
+ * @param {{ name: string, max_concurrent?: number|null, rate_numerator?: number|null, rate_denominator?: number|null, rate_period?: 'second'|'minute'|'hour'|'day'|null, paused?: boolean }} config
  */
 export const updateQueue = (name, config) => put(`/queues/${name}`, config)
 
@@ -292,7 +292,7 @@ export const getDagResumeCheck = (dagRunId) => get(`/dags/${dagRunId}/resume-che
 /**
  * POST /dags/{dag_run_id}/resume
  *
- * Retries every FAILED/STALLED/CANCELLED/DROPPED task in the run from its stored
+ * Retries every FAILED/STALLED/CANCELLED/DROPPED/CONTINUATION_FAILED task in the run from its stored
  * parameters and lets the DAG continue from there.
  * @param {string} dagRunId
  * @returns {{ dag_run_id: string, resumed_task_ids: string[] }}

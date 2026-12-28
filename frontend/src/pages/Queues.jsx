@@ -6,7 +6,7 @@ import {
 } from '../api/client'
 
 const RATE_PERIODS = ['', 'second', 'minute', 'hour', 'day']
-const emptyQueueForm = { name: '', max_concurrent: '10', rate_numerator: '', rate_denominator: '', rate_period: '' }
+const emptyQueueForm = { name: '', max_concurrent: '10', rate_numerator: '', rate_denominator: '', rate_period: '', paused: false }
 
 export default function Queues() {
   // ── data ──
@@ -123,6 +123,7 @@ export default function Queues() {
       rate_numerator:  cfg?.rate_numerator  ?? '',
       rate_denominator: cfg?.rate_denominator ?? '',
       rate_period:     cfg?.rate_period     ?? '',
+      paused:          cfg?.paused          ?? false,
     })
   }
 
@@ -142,6 +143,8 @@ export default function Queues() {
       rate_numerator:   queueForm.rate_numerator  !== '' ? Number(queueForm.rate_numerator)  : null,
       rate_denominator: queueForm.rate_denominator !== '' ? Number(queueForm.rate_denominator) : null,
       rate_period:      queueForm.rate_period || null,
+      // Always sent: the save replaces the whole config, so omitting it would unpause.
+      paused:           Boolean(queueForm.paused),
     }
     try {
       if (isNew) {
@@ -253,6 +256,20 @@ export default function Queues() {
               </div>
             </div>
 
+            <div className="form-row">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={Boolean(queueForm.paused)}
+                  onChange={e => updateForm('paused', e.target.checked)}
+                />{' '}
+                Paused
+              </label>
+              <small style={{ color: '#888' }}>
+                Workers take nothing from a paused queue; new work is still accepted and waits.
+              </small>
+            </div>
+
             {queueError && <p className="error-msg" style={{ marginBottom: '.5rem' }}>{queueError}</p>}
 
             <div style={{ display: 'flex', gap: '.5rem' }}>
@@ -273,6 +290,7 @@ export default function Queues() {
                 <th>Name</th>
                 <th>Max Concurrent</th>
                 <th>Rate Limit</th>
+                <th>Status</th>
                 <th></th>
               </tr>
             </thead>
@@ -292,6 +310,7 @@ export default function Queues() {
                         ? rateLabel(cfg)
                         : <span style={{ color: '#aaa' }}>— (default)</span>}
                     </td>
+                    <td>{cfg?.paused ? <strong style={{ color: '#b45309' }}>paused</strong> : 'active'}</td>
                     <td style={{ whiteSpace: 'nowrap' }}>
                       <button
                         className="btn btn-sm btn-secondary"

@@ -732,6 +732,30 @@ class DynamicFanOut:
     fan_in_ttl: int | None = None
 
 
+class StoredFanOut(BaseModel):
+    """
+    A ``DynamicFanOut`` in a form that can be stored with its dispatcher (``Task.pending_fanout``).
+
+    A fan-out a task function returns lives only in the worker's memory, unlike the
+    declarative kind, which is part of the task's ``dag_callbacks``. When post-processing
+    fails, the worker stores it here so a resume can dispatch it without re-running the
+    function. Node ids survive the round trip: the collector's id is the fan-out's id,
+    which is how a redo tells whether the fan-out was already dispatched.
+    """
+
+    arms: list[DAGTaskSpec]
+    collector: DAGTaskSpec
+    fan_in_ttl: int | None = None
+
+    @classmethod
+    def from_fanout(cls, fanout: DynamicFanOut) -> StoredFanOut:
+        return cls(
+            arms=[arm.to_spec() for arm in fanout.arms],
+            collector=fanout.collector.to_spec(),
+            fan_in_ttl=fanout.fan_in_ttl,
+        )
+
+
 @dataclass(frozen=True)
 class FanoutInstance:
     """One arm instance of a fan-out: its scope, its position among the items, and its root task."""

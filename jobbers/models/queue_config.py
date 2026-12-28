@@ -42,6 +42,11 @@ class QueueConfig(BaseModel):
     rate_numerator: int | None = None  # Number of tasks to process from this queue
     rate_denominator: int | None = None  # Number of tasks to rate limit
     rate_period: RatePeriod | None = None  # Period for rate limiting
+    # A paused queue holds its work: workers stop taking tasks from it, while submissions,
+    # retries and scheduler dispatch keep adding to it, so nothing is rejected and a fan-out
+    # mid-dispatch is not broken. Tasks already running finish normally. Unpausing lets
+    # workers drain the backlog. Checked pop-side in SubmissionRateLimiter.concurrency_limits.
+    paused: bool = False
 
     @field_validator("name")
     @classmethod
@@ -69,12 +74,13 @@ class QueueConfig(BaseModel):
 
     @classmethod
     def from_row(cls, row: Any) -> Self:
-        """Construct from a row (name, max_concurrent, rate_numerator, rate_denominator, rate_period)."""
-        name, max_concurrent, rate_numerator, rate_denominator, rate_period = row
+        """Construct from a row (name, max_concurrent, rate_numerator, rate_denominator, rate_period, paused)."""
+        name, max_concurrent, rate_numerator, rate_denominator, rate_period, paused = row
         return cls(
             name=name,
             max_concurrent=max_concurrent,
             rate_numerator=rate_numerator,
             rate_denominator=rate_denominator,
             rate_period=RatePeriod(rate_period) if rate_period else None,
+            paused=bool(paused),
         )

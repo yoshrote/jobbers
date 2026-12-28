@@ -440,6 +440,7 @@ async def test_clean_dag_runs_removes_stale_entries_from_sorted_set(redis_task_a
     old_task.dag_run_id = ULID1
     await submit.submit_task(old_task)
     old_task.set_status(TaskStatus.COMPLETED)
+    old_task.completed_at = FROZEN_TIME - dt.timedelta(days=9)
     await state.save_task(old_task)
     await state.close_dag_run_task(ULID1, old_task.id)
     await state.mark_dag_run_complete(ULID1)

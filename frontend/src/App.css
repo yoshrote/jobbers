@@ -119,6 +119,7 @@ button, .btn {
 .status-cancelled  { background: #f3f4f6; color: #374151; }
 .status-stalled    { background: #fde68a; color: #92400e; }
 .status-dropped    { background: #ede9fe; color: #5b21b6; }
+.status-continuation_failed { background: #fee2e2; color: #991b1b; }
 .status-scheduled  { background: #e0f2fe; color: #0369a1; }
 .status-unsubmitted { background: #f9fafb; color: #6b7280; }
 

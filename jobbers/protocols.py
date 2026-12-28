@@ -294,6 +294,16 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     ) -> None: ...
     async def fan_in_complete(self, dag_run_id: ULID, fan_in_key: str, task_id: ULID) -> int: ...
     async def get_fan_in_members(self, dag_run_id: ULID, fan_in_key: str) -> list[ULID]: ...
+    async def get_fan_in_remaining(self, dag_run_id: ULID, fan_in_key: str) -> int | None:
+        """
+        How many of the join's predecessors have not reported yet; None if it was never initialised.
+
+        Read-only. Used when post-processing is redone: a predecessor that already reported
+        gets -1 from ``fan_in_complete`` whether or not its join was then submitted, so the
+        redo asks whether the join is due instead.
+        """
+        ...
+
     async def dag_run_fan_in_alive(self, dag_run_id: ULID) -> bool:
         """
         Whether this run's fan-in and arm-scope tracking is still present (not expired/swept).
@@ -375,6 +385,17 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
 
     async def get_fanout_terminals(self, dag_run_id: ULID, fanout_id: ULID) -> list[ULID]:
         """Return the fan-out's terminals in item order, then id order within an instance: the collector's parents."""
+        ...
+
+    async def get_scope_fanout(self, dag_run_id: ULID, scope_id: ULID) -> tuple[ULID, int] | None:
+        """
+        Return the fan-out *scope_id* is an arm instance of, and how many of its instances are still open.
+
+        None for a scope that is not an arm instance of a recorded fan-out. Read-only. Used
+        when post-processing is redone: closing a task a second time reports
+        ``remaining=-1``, so a redo whose first attempt closed the fan-out's last instance
+        but failed to submit the collector asks whether the fan-out is finished instead.
+        """
         ...
 
     async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
@@ -570,6 +591,29 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID, *, closed: bool
     ) -> None: ...
     async def read_for_watch(self, pipe: TransactionHandle, task_id: ULID) -> Task | None: ...
+
+    async def stage_init_fanout(
+        self, pipe: TransactionHandle, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None
+    ) -> None:
+        """Stage ``init_fanout`` onto *pipe*, so a fan-out is recorded in the same transaction as its arms."""
+        ...
+
+    async def submit_tasks_if_new(self, tasks: list[Task]) -> list[Task]:
+        """
+        Submit, in one transaction, each of *tasks* whose stored record is absent or ``UNSUBMITTED``.
+
+        Every other task is left exactly as stored: it was already submitted, and may have
+        run. Returns the tasks it submitted (set to ``SUBMITTED``). This is what makes a
+        redone post-processing safe: successors with pre-assigned ids that the first
+        attempt submitted are not run twice. A pre-saved fan-out collector is
+        ``UNSUBMITTED`` until its fan-out finishes, so it counts as new.
+
+        Locking strategy: WATCH/MULTI on the task records (Redis) or SELECT FOR UPDATE
+        (SQL). SQL cannot lock a row that does not exist yet, so two concurrent calls
+        submitting the same brand-new id can both submit it; redone post-processing only
+        races itself when two predecessors of one join are both being redone at once.
+        """
+        ...
 
     async def atomic_dispatch_scheduled(
         self,

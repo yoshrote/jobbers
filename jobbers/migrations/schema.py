@@ -36,6 +36,7 @@ queues = Table(
     Column("rate_numerator", Integer, nullable=True),
     Column("rate_denominator", Integer, nullable=True),
     Column("rate_period", String, nullable=True),
+    Column("paused", Boolean, nullable=False, server_default="0"),
 )
 
 role_queues = Table(
@@ -90,6 +91,9 @@ tasks = Table(
     # detect stalls without importing the task module. Seconds; NULL means no heartbeat check.
     Column("max_heartbeat_interval", Float, nullable=True),
     Column("dead_letter_policy", String, nullable=False, server_default="none"),
+    # Task.continuation_pending / Task.pending_fanout: post-processing to redo on resume.
+    Column("continuation_pending", Boolean, nullable=False, server_default="0"),
+    Column("pending_fanout", Text, nullable=True),
 )
 
 Index("idx_tasks_queue_submitted", tasks.c.queue, tasks.c.submitted_at)

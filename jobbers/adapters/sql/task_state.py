@@ -79,6 +79,8 @@ def _task_to_row(task: Task) -> dict[str, Any]:
         "scope_id": str(task.scope_id) if task.scope_id is not None else None,
         "max_heartbeat_interval": data["max_heartbeat_interval"],
         "dead_letter_policy": task.dead_letter_policy.value,
+        "continuation_pending": task.continuation_pending,
+        "pending_fanout": json.dumps(data["pending_fanout"]) if task.pending_fanout is not None else None,
     }
 
 
@@ -128,6 +130,8 @@ def _row_to_task(row: Any) -> Task:
         "scope_id": row.scope_id,
         "max_heartbeat_interval": row.max_heartbeat_interval,
         "dead_letter_policy": row.dead_letter_policy,
+        "continuation_pending": bool(row.continuation_pending),
+        "pending_fanout": json.loads(row.pending_fanout) if row.pending_fanout else None,
     }
     return Task.model_validate(data)
 
@@ -391,6 +395,27 @@ class SQLTaskState:
         await pipe.execute()
         return True
 
+    async def submit_tasks_if_new(self, tasks: list[Task]) -> list[Task]:
+        """
+        Submit each task whose stored row is absent or UNSUBMITTED, in one transaction.
+
+        Existing rows are read FOR UPDATE (non-SQLite), so a concurrent submitter of the
+        same task waits for this transaction and then sees it SUBMITTED.
+        """
+        if not tasks:
+            return []
+        pipe = self.pipeline(transaction=True)
+        fresh: list[Task] = []
+        for t in tasks:
+            current = await self.read_for_watch(pipe, t.id)
+            if current is None or current.status == TaskStatus.UNSUBMITTED:
+                fresh.append(t)
+        for t in fresh:
+            t.set_status(TaskStatus.SUBMITTED)
+            self.stage_submit_task(pipe, t)
+        await pipe.execute()
+        return fresh
+
     # ── TaskStateProtocol: direct reads/writes ─────────────────────────────
 
     async def save_task(self, task: Task) -> None:
@@ -563,6 +588,20 @@ class SQLTaskState:
                 )
                 return count_result.scalar() or 0
 
+    async def get_fan_in_remaining(self, dag_run_id: ULID, fan_in_key: str) -> int | None:
+        """Count the join's predecessors that have not reported, or None if it has no rows."""
+        async with self._sf() as session:
+            row = (
+                await session.execute(
+                    select(
+                        func.count(),
+                        func.sum(case((task_fan_in.c.completed == False, 1), else_=0)),  # noqa: E712
+                    ).where(task_fan_in.c.fan_in_key == fan_in_key)
+                )
+            ).one()
+            total, pending = row
+            return None if not total else int(pending or 0)
+
     async def get_fan_in_members(self, dag_run_id: ULID, fan_in_key: str) -> list[ULID]:
         """Return all predecessor IDs for a fan-in key (dag_run_id unused for SQL)."""
         async with self._sf() as session:
@@ -669,44 +708,60 @@ class SQLTaskState:
 
     async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None) -> None:
         """Record a dispatching fan-out and its instance scopes in one transaction (see TaskStateProtocol)."""
-        run_str = str(dag_run_id)
-        fanout_str = str(fanout.fanout_id)
         async with self._sf() as session:
             async with session.begin():
-                if fanout.instances:
-                    await session.execute(
-                        insert(dag_fanouts).values(
-                            fanout_id=fanout_str, dag_run_id=run_str, open_instances=len(fanout.instances)
-                        )
-                    )
-                for inst in fanout.instances:
-                    await session.execute(
-                        insert(dag_scopes).values(
-                            scope_id=str(inst.scope_id),
-                            dag_run_id=run_str,
-                            fanout_id=fanout_str,
-                            item_index=inst.item_index,
-                            pending_count=1,
-                        )
-                    )
-                    await session.execute(
-                        insert(dag_scope_members).values(
-                            scope_id=str(inst.scope_id),
-                            task_id=str(inst.root_task_id),
-                            dag_run_id=run_str,
-                            pending=True,
-                            marked=False,
-                        )
-                    )
-                if fanout.parent_scope_id is not None:
-                    await self._register_in_session(
-                        session,
-                        dag_run_id,
-                        fanout.parent_scope_id,
-                        [fanout.fanout_id],
-                        registrant=fanout.registrant,
-                        fired_by=None,
-                    )
+                await self._init_fanout_in_session(session, dag_run_id, fanout)
+
+    async def stage_init_fanout(
+        self, pipe: TransactionHandle, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None
+    ) -> None:
+        """Stage ``init_fanout`` into *pipe*'s transaction (see AtomicTaskStateProtocol)."""
+        assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
+
+        async def _do_init(s: AsyncSession) -> None:
+            await self._init_fanout_in_session(s, dag_run_id, fanout)
+
+        pipe.add_op(_do_init)
+
+    async def _init_fanout_in_session(
+        self, session: AsyncSession, dag_run_id: ULID, fanout: FanoutInit
+    ) -> None:
+        run_str = str(dag_run_id)
+        fanout_str = str(fanout.fanout_id)
+        if fanout.instances:
+            await session.execute(
+                insert(dag_fanouts).values(
+                    fanout_id=fanout_str, dag_run_id=run_str, open_instances=len(fanout.instances)
+                )
+            )
+        for inst in fanout.instances:
+            await session.execute(
+                insert(dag_scopes).values(
+                    scope_id=str(inst.scope_id),
+                    dag_run_id=run_str,
+                    fanout_id=fanout_str,
+                    item_index=inst.item_index,
+                    pending_count=1,
+                )
+            )
+            await session.execute(
+                insert(dag_scope_members).values(
+                    scope_id=str(inst.scope_id),
+                    task_id=str(inst.root_task_id),
+                    dag_run_id=run_str,
+                    pending=True,
+                    marked=False,
+                )
+            )
+        if fanout.parent_scope_id is not None:
+            await self._register_in_session(
+                session,
+                dag_run_id,
+                fanout.parent_scope_id,
+                [fanout.fanout_id],
+                registrant=fanout.registrant,
+                fired_by=None,
+            )
 
     async def register_scope_tasks(
         self,
@@ -793,6 +848,22 @@ class SQLTaskState:
                 if still_open > 0:
                     return ScopeCloseResult(remaining=0)
                 return ScopeCloseResult(remaining=0, completed_fanout=ULID.from_str(scope_row.fanout_id))
+
+    async def get_scope_fanout(self, dag_run_id: ULID, scope_id: ULID) -> tuple[ULID, int] | None:
+        """Return the scope's fan-out and its open-instance count (see TaskStateProtocol)."""
+        async with self._sf() as session:
+            row = (
+                await session.execute(
+                    select(dag_scopes.c.fanout_id, dag_fanouts.c.open_instances)
+                    .select_from(
+                        dag_scopes.outerjoin(dag_fanouts, dag_fanouts.c.fanout_id == dag_scopes.c.fanout_id)
+                    )
+                    .where(dag_scopes.c.scope_id == str(scope_id))
+                )
+            ).first()
+            if row is None or row.fanout_id is None:
+                return None
+            return ULID.from_str(row.fanout_id), int(row.open_instances or 0)
 
     async def get_fanout_terminals(self, dag_run_id: ULID, fanout_id: ULID) -> list[ULID]:
         """Return the fan-out's terminals, in item order then id order (see TaskStateProtocol)."""
@@ -938,11 +1009,12 @@ class SQLTaskState:
         self, now: dt.datetime, max_age: dt.timedelta, *, include_in_progress: bool = False
     ) -> None:
         """
-        Delete DAG run entries, and every per-run row, older than ``max_age``.
+        Delete each idle DAG run whose last task finished more than ``max_age`` ago, whole.
 
-        A run with a task still in flight is kept however old it is (see
-        ``dag_run_in_progress``). ``include_in_progress`` drops that guard, for developer
-        environments that want abandoned runs gone on age alone.
+        Same rules as the Redis backends (``SharedTaskAdapterMixin.clean_dag_runs``): the
+        run's own rows, its tracking and its tasks' rows go together, and a run is kept
+        while a pending task is in flight or until ``max_age`` has passed since its last
+        task finished. ``include_in_progress`` goes by submission age alone.
         """
         cutoff = now - max_age
         async with self._sf() as session:
@@ -951,9 +1023,11 @@ class SQLTaskState:
                     select(dag_runs.c.dag_run_id).where(dag_runs.c.submitted_at < cutoff)
                 )
                 aged_ids = [row.dag_run_id for row in aged.all()]
-                in_progress: set[str] = set()
-                if aged_ids and not include_in_progress:
-                    # A pending member with no tasks row reads as None: a lost blob, not in flight.
+                if not aged_ids:
+                    return
+                held: set[str] = set()
+                if not include_in_progress:
+                    # A pending member with no tasks row reads as None: a lost record, not in flight.
                     pending = await session.execute(
                         select(dag_run_pending.c.dag_run_id, tasks.c.status)
                         .select_from(
@@ -969,8 +1043,14 @@ class SQLTaskState:
                         statuses.setdefault(row.dag_run_id, []).append(
                             TaskStatus(row.status) if row.status else None
                         )
-                    in_progress = {run_id for run_id, sts in statuses.items() if dag_run_in_progress(sts)}
-                stale_ids = [run_id for run_id in aged_ids if run_id not in in_progress]
+                    held = {run_id for run_id, sts in statuses.items() if dag_run_in_progress(sts)}
+                    recent = await session.execute(
+                        select(tasks.c.dag_run_id)
+                        .where(tasks.c.dag_run_id.in_(aged_ids), tasks.c.completed_at >= cutoff)
+                        .distinct()
+                    )
+                    held.update(row.dag_run_id for row in recent.all())
+                stale_ids = [run_id for run_id in aged_ids if run_id not in held]
                 if not stale_ids:
                     return
                 for table in (
@@ -982,6 +1062,7 @@ class SQLTaskState:
                     dag_scope_terminals,
                     task_fan_in,
                     fan_in_anchors,
+                    tasks,  # task_queue rows cascade
                 ):
                     await session.execute(delete(table).where(table.c.dag_run_id.in_(stale_ids)))
 
@@ -1237,7 +1318,7 @@ class SQLTaskState:
                 await session.execute(delete(tasks).where(tasks.c.id == str(task.id)))
 
     async def clean_terminal_tasks(self, now: dt.datetime, max_age: dt.timedelta) -> None:
-        """Delete terminal tasks older than ``max_age``."""
+        """Delete terminal tasks older than ``max_age``; DAG tasks go with their run (clean_dag_runs)."""
         cutoff = now - max_age
         statuses = [s.value for s in TaskStatus.terminal_statuses()]
         async with self._sf() as session:
@@ -1246,5 +1327,6 @@ class SQLTaskState:
                     delete(tasks).where(
                         tasks.c.status.in_(statuses),
                         tasks.c.completed_at < cutoff,
+                        tasks.c.dag_run_id.is_(None),  # deleted with its run by clean_dag_runs
                     )
                 )

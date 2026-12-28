@@ -376,8 +376,13 @@ nothing else expresses pause:
 
 Fix: an explicit `paused: bool`, checked pop-side so in-flight work drains and
 queued work waits rather than being rejected. Cheap, and it is the honest
-replacement for most of what repointing was used for. **Needs a call** on whether
-pause is also submit-side (reject new submissions) or pop-side only.
+replacement for most of what repointing was used for.
+
+**Decided and implemented: pop-side only.** A paused queue holds its work: submissions,
+retries, scheduler dispatch and fan-out arms still land in it, and workers take nothing
+from it until it is unpaused. `QueueConfig.paused`, checked in
+`SubmissionRateLimiter.concurrency_limits`. Rejecting submissions would have broken
+fan-outs and retries already under way.
 
 ### 6.5 The pop ordering bug (§2.2)
 

@@ -188,7 +188,8 @@ Duration arguments (`--stale-time`, `--completed-task-age`, `--dlq-age`, `--rate
 | Argument | Description |
 | --- | --- |
 | `--stale-time <s>` | Mark tasks whose heartbeat is older than this as `stalled`. |
-| `--completed-task-age <s>` | Delete stored state for terminal tasks older than this, and DAG runs (with their fan-in/scope tracking) submitted longer ago than this. A run with a task still `submitted`, `started` or `scheduled` is kept however old it is, whatever the run's own status. |
+| `--completed-task-age <s>` | Delete standalone terminal tasks that finished longer ago than this, and whole DAG runs (their tasks, fan-in and scope tracking) whose last task finished longer ago than this. DAG tasks are only ever deleted with their run. A run with a task still `submitted`, `started` or `scheduled` is kept however old it is, whatever the run's own status. |
+| `--clear-scheduled-and-dlq` | Cancel every scheduled task (delayed retries and delayed submissions) and empty the dead letter queue, for resetting in development. DAG runs record the cancellations. A dead-lettered task keeps its `failed` record, so its run stays resumable. |
 | `--cancel-queued-tasks` | Cancel every task waiting in a queue, for resetting queues in development. Each task is taken off its queue and marked `cancelled`, so a DAG run records it and stays resumable. Running tasks and scheduled retries are untouched. Stop workers first. Replaces `--min-queue-age`/`--max-queue-age`, which removed queue entries without updating their tasks and left DAG runs waiting forever. |
 | `--sweep-in-progress-dag-runs` | With `--completed-task-age`, also delete DAG runs that still have tasks in flight. For developer environments, where abandoned runs (a worker killed mid-task, no heartbeat interval set) would otherwise be kept forever. A swept run's remaining joins and collectors never fire. |
 | `--dlq-age <s>` | Remove dead letter queue entries older than this. |

@@ -111,7 +111,7 @@ await state_manager.submit_dag(extract)
 | Graph format | Python only (Python objects define the DAG structure) | Mermaid text — portable, renderable, API-submittable |
 | Result passing | XCom (implicit push/pull, size-limited by metadata DB) | `parent_results()` or `Annotated[T, FromParent("key")]` injection |
 | Runtime fan-out | `task.expand()` | `TaskResult(fanout=DynamicFanOut(...))` |
-| Branching | `BranchPythonOperator`, trigger rules | `on_error=` callback only; no conditional branching primitive |
+| Branching | `BranchPythonOperator`, trigger rules | Router nodes (mermaid rhombus + `@register_router`) select one declared branch; plus `on_error=` callbacks. No trigger-rule equivalent. |
 | Trigger rules | Rich set (`all_success`, `one_failed`, `none_failed`, `all_done`, `all_skipped`, ...) | `FAILED` triggers `on_error`; no equivalent for skip/partial-success routing |
 | DAG introspection | Graph/Grid view in Web UI | `dag_diagram` field — render anywhere Mermaid is supported |
 

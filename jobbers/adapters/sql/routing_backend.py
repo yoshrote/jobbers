@@ -52,6 +52,7 @@ class SQLQueueConfigAdapter:
                     queues.c.rate_numerator,
                     queues.c.rate_denominator,
                     queues.c.rate_period,
+                    queues.c.paused,
                 ).where(queues.c.name == queue)
             )
             row = result.fetchone()
@@ -71,6 +72,7 @@ class SQLQueueConfigAdapter:
                         rate_numerator=queue_config.rate_numerator,
                         rate_denominator=queue_config.rate_denominator,
                         rate_period=queue_config.rate_period,
+                        paused=queue_config.paused,
                     )
                 )
             else:
@@ -81,6 +83,7 @@ class SQLQueueConfigAdapter:
                         rate_numerator=queue_config.rate_numerator,
                         rate_denominator=queue_config.rate_denominator,
                         rate_period=queue_config.rate_period,
+                        paused=queue_config.paused,
                     )
                 )
 
@@ -95,6 +98,7 @@ class SQLQueueConfigAdapter:
                         rate_numerator=queue_config.rate_numerator,
                         rate_denominator=queue_config.rate_denominator,
                         rate_period=queue_config.rate_period,
+                        paused=queue_config.paused,
                     )
                 )
         except IntegrityError:

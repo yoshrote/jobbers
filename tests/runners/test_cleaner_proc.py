@@ -23,6 +23,7 @@ def _make_args(**kwargs: object) -> argparse.Namespace:
         "clean_orphaned_dlq": False,
         "sweep_in_progress_dag_runs": False,
         "cancel_queued_tasks": False,
+        "clear_scheduled_and_dlq": False,
     }
     defaults.update(kwargs)
     return argparse.Namespace(**defaults)
@@ -49,6 +50,7 @@ async def test_cleaner_calls_state_manager_clean():
         clean_orphaned_dlq=False,
         sweep_in_progress_dag_runs=False,
         cancel_queued_tasks=False,
+        clear_scheduled_and_dlq=False,
     )
 
 
@@ -181,6 +183,20 @@ async def test_cleaner_passes_cancel_queued_tasks():
 
     _, kwargs = state_manager.clean.call_args
     assert kwargs["cancel_queued_tasks"] is True
+
+
+@pytest.mark.asyncio
+async def test_cleaner_passes_clear_scheduled_and_dlq():
+    state_manager = MagicMock()
+    state_manager.clean = AsyncMock()
+
+    args = _make_args(clear_scheduled_and_dlq=True)
+
+    with patch("jobbers.db.init_state_manager", return_value=state_manager):
+        await cleaner(args)
+
+    _, kwargs = state_manager.clean.call_args
+    assert kwargs["clear_scheduled_and_dlq"] is True
 
 
 def test_cleaner_rejects_removed_queue_age_flags():

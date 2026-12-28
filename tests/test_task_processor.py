@@ -1063,26 +1063,28 @@ async def test_handle_dynamic_fanout_submits_children_and_presaves_collector():
     processor = TaskProcessor(state_manager)
     await processor._handle_dynamic_fanout(parent, fanout)
 
+    # Everything goes in one dispatch_fanout call (one transaction on an atomic backend).
+    state_manager.dispatch_fanout.assert_awaited_once()
+    (run_id,) = state_manager.dispatch_fanout.call_args.args
+    dispatch = state_manager.dispatch_fanout.call_args.kwargs
+    assert run_id == dag_run_id
     # No fan-in set for the collector: it waits on the arm instances, not on task ids.
-    state_manager.init_fan_in.assert_not_awaited()
-    state_manager.save_task.assert_awaited_once()
-    saved_task = state_manager.save_task.call_args[0][0]
+    assert dispatch["fan_ins"] == {}
+    saved_task = dispatch["collector"]
     assert saved_task.id == collector.id
     assert saved_task.dag_run_id == dag_run_id
     assert saved_task.scope_id == parent.scope_id
 
     # One scope per arm, in item order, recorded against the fan-out (= the collector's id).
-    (init_call,) = state_manager.init_fanout.await_args_list
-    run_id, fanout_init = init_call.args
-    assert run_id == dag_run_id
+    fanout_init = dispatch["fanout"]
     assert fanout_init.fanout_id == collector.id
     assert fanout_init.registrant == parent.id
     assert [i.root_task_id for i in fanout_init.instances] == [c1.id, c2.id]
     assert [i.item_index for i in fanout_init.instances] == [0, 1]
 
-    # Arms submitted via submit_tasks_batch, each in its own scope.
+    # Arms submitted in the same call, each in its own scope.
     state_manager.submit_task.assert_not_awaited()
-    child_tasks = state_manager.submit_tasks_batch.call_args[0][0]
+    child_tasks = dispatch["arms"]
     assert [ct.id for ct in child_tasks] == [c1.id, c2.id]
     assert [ct.scope_id for ct in child_tasks] == [i.scope_id for i in fanout_init.instances]
     assert len({ct.scope_id for ct in child_tasks}) == 2
@@ -1118,7 +1120,7 @@ async def test_handle_dynamic_fanout_no_children_submits_collector_immediately()
     (submitted,) = state_manager.submit_in_scope.call_args.args[0]
     assert submitted.id == collector.id
     assert submitted.dag_run_id == dag_run_id
-    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id}
+    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id, "only_new": False}
 
 
 @pytest.mark.asyncio
@@ -1153,8 +1155,9 @@ async def test_handle_dynamic_fanout_multi_step_arms_are_not_wired_to_the_collec
     processor = TaskProcessor(state_manager)
     await processor._handle_dynamic_fanout(parent, fanout)
 
-    state_manager.init_fan_in.assert_not_awaited()
-    arm_tasks = {t.id: t for t in state_manager.submit_tasks_batch.call_args[0][0]}
+    dispatch = state_manager.dispatch_fanout.call_args.kwargs
+    assert dispatch["fan_ins"] == {}
+    arm_tasks = {t.id: t for t in dispatch["arms"]}
     assert set(arm_tasks) == {root_a.id, root_b.id}
     (chain,) = arm_tasks[root_a.id].dag_callbacks
     assert isinstance(chain, SimpleCallback)
@@ -1195,11 +1198,11 @@ async def test_handle_dynamic_fanout_arm_with_static_diamond_inits_its_join():
     await processor._handle_dynamic_fanout(parent, fanout)
 
     inner_key = f"dag:fan-in:{merge_node.id}"
-    init_calls = {c[0][1]: c[0][2] for c in state_manager.init_fan_in.call_args_list}
-    assert init_calls == {inner_key: {b1.id, b2.id}}
-    assert all(c[0][0] == dag_run_id for c in state_manager.init_fan_in.call_args_list)
+    dispatch = state_manager.dispatch_fanout.call_args.kwargs
+    assert dispatch["fan_ins"] == {inner_key: {b1.id, b2.id}}
+    assert state_manager.dispatch_fanout.call_args.args == (dag_run_id,)
 
-    arm_tasks = {t.id: t for t in state_manager.submit_tasks_batch.call_args[0][0]}
+    arm_tasks = {t.id: t for t in dispatch["arms"]}
     assert set(arm_tasks) == {arm_root.id, arm_b.id}
     b1_spec = next(
         cb.task
@@ -1266,11 +1269,11 @@ async def test_handle_declarative_fanout_arm_with_internal_fan_in_inits_its_join
 
     # One fan-in set: the arm-internal diamond (arm_merge). The collector has none;
     # it waits on the arm's scope.
-    init_calls = {c[0][1]: c[0][2] for c in state_manager.init_fan_in.call_args_list}
-    assert all(c[0][0] == dag_run_id for c in state_manager.init_fan_in.call_args_list)
-    assert len(init_calls) == 1
+    dispatch = state_manager.dispatch_fanout.call_args.kwargs
+    assert state_manager.dispatch_fanout.call_args.args == (dag_run_id,)
+    assert len(dispatch["fan_ins"]) == 1
 
-    submitted_arms = state_manager.submit_tasks_batch.call_args[0][0]
+    submitted_arms = dispatch["arms"]
     assert len(submitted_arms) == 1
     arm_root_task = submitted_arms[0]
 
@@ -1283,7 +1286,7 @@ async def test_handle_declarative_fanout_arm_with_internal_fan_in_inits_its_join
     b2_fan_in = next(c for c in branch_cbs["branch_2"].task.dag_callbacks if isinstance(c, FanInCallback))
     assert b1_fan_in.fan_in_key == b2_fan_in.fan_in_key
     assert b1_fan_in.task.name == "arm_merge"
-    assert b1_fan_in.fan_in_key in init_calls
+    assert b1_fan_in.fan_in_key in dispatch["fan_ins"]
 
     # ...and arm_merge -> arm_terminal, chaining onward to the fan-out boundary.
     merge_spec = b1_fan_in.task
@@ -1378,8 +1381,8 @@ async def test_handle_declarative_fanout_preserves_nested_dispatch_on_arm_task()
     processor = TaskProcessor(state_manager)
     await processor._handle_declarative_fanout(parent, outer_cb)
 
-    state_manager.submit_tasks_batch.assert_awaited_once()
-    submitted_arms = state_manager.submit_tasks_batch.call_args[0][0]
+    state_manager.dispatch_fanout.assert_awaited_once()
+    submitted_arms = state_manager.dispatch_fanout.call_args.kwargs["arms"]
     assert len(submitted_arms) == 1
     arm_task = submitted_arms[0]
     nested_cbs = [cb for cb in arm_task.dag_callbacks if isinstance(cb, DynamicFanOutCallback)]
@@ -1540,7 +1543,7 @@ async def test_post_process_triggers_dag_callbacks():
     state_manager.submit_in_scope.assert_awaited_once()
     submitted = state_manager.submit_in_scope.call_args[0][0][0]
     assert submitted.name == child_spec.name
-    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id}
+    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id, "only_new": False}
 
 
 @pytest.mark.asyncio
@@ -1585,12 +1588,12 @@ async def test_post_process_skips_cancelling_check_for_non_dag_task():
 
     state_manager.is_dag_run_cancelling.assert_not_awaited()
     state_manager.submit_in_scope.assert_awaited_once()
-    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id}
+    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id, "only_new": False}
 
 
 @pytest.mark.asyncio
 async def test_process_completed_task_records_post_process_failure_without_raising():
-    """A post_process failure is logged, recorded on the task, and does not propagate."""
+    """A post_process failure marks the task CONTINUATION_FAILED, keeps its results, and does not propagate."""
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
         name="test_task",
@@ -1600,7 +1603,7 @@ async def test_process_completed_task_records_post_process_failure_without_raisi
         queue="test_queue",
     )
     state_manager = _make_state_manager()
-    task_function = AsyncMock(return_value=TaskResult(results={}))
+    task_function = AsyncMock(return_value=TaskResult(results={"answer": 42}))
     task_config = TaskConfig(name="test_task", version=1, function=task_function, timeout=10)
 
     with (
@@ -1611,9 +1614,11 @@ async def test_process_completed_task_records_post_process_failure_without_raisi
         with patch.object(processor, "post_process", AsyncMock(side_effect=RuntimeError("boom"))):
             result_task = await processor.process(task)  # must not raise
 
-    assert result_task.status == TaskStatus.COMPLETED
+    assert result_task.status == TaskStatus.CONTINUATION_FAILED
+    assert result_task.continuation_pending is True
+    assert result_task.results == {"answer": 42}
     assert any("post_process failed" in e and "boom" in e for e in result_task.errors)
-    assert state_manager.save_task.call_count >= 2  # once on start, once from the failure handler
+    state_manager.fail_continuation.assert_awaited_once_with(result_task, expected=TaskStatus.COMPLETED)
     mock_counter.add.assert_called_once()
 
 
@@ -1635,7 +1640,7 @@ async def test_post_process_with_dynamic_fanout_calls_handle_dynamic_fanout():
     with patch.object(processor, "_handle_dynamic_fanout", new_callable=AsyncMock) as mock_fanout:
         await processor.post_process(parent, dynamic_fanout=fanout)
 
-    mock_fanout.assert_awaited_once_with(parent, fanout)
+    mock_fanout.assert_awaited_once_with(parent, fanout, redo=False)
 
 
 @pytest.mark.asyncio
@@ -2795,7 +2800,7 @@ async def test_maybe_cleanup_runs_after_dynamic_fanout_registers_arms():
 
     assert task.status == TaskStatus.COMPLETED
     call_names = [c[0] for c in state_manager.mock_calls]
-    submit_index = call_names.index("submit_tasks_batch")
+    submit_index = call_names.index("dispatch_fanout")
     close_index = call_names.index("finalize_dag_run_task")
     assert submit_index < close_index, "arms must be registered before the dispatcher closes out of the run"
 

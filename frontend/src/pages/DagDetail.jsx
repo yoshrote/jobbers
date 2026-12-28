@@ -9,7 +9,7 @@ import { VIEWS, buildPlan, mapTasks, renderView, taskSpec } from '../utils/dagVi
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
 const DAG_CANCELLABLE = new Set(['running', 'partial_failure', 'failed'])
-// Statuses where a run might have stuck (FAILED/STALLED/CANCELLED/DROPPED) tasks to
+// Statuses where a run might have stuck (FAILED/STALLED/CANCELLED/DROPPED/CONTINUATION_FAILED) tasks to
 // retry -- worth spending a resume-check call on. 'running'/'cancelling'/'complete'
 // never do.
 const DAG_RESUME_CHECKABLE = new Set(['partial_failure', 'failed', 'cancelled'])

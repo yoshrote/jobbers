@@ -389,3 +389,22 @@ async def test_create_role_fails_when_already_exists_with_zero_queues(queue_conf
     assert created_first is True
     created_second = await queue_config_adapter.create_role("empty_role", set())
     assert created_second is False
+
+
+@pytest.mark.asyncio
+async def test_paused_round_trips(queue_config_adapter):
+    """QueueConfig.paused is stored, defaults to False, and can be set back."""
+    await queue_config_adapter.save_queue_config(QueueConfig(name="held"))
+    loaded = await queue_config_adapter.get_queue_config("held")
+    assert loaded is not None
+    assert loaded.paused is False
+
+    await queue_config_adapter.save_queue_config(QueueConfig(name="held", paused=True))
+    loaded = await queue_config_adapter.get_queue_config("held")
+    assert loaded is not None
+    assert loaded.paused is True
+
+    assert await queue_config_adapter.create_queue_config(QueueConfig(name="born_paused", paused=True))
+    created = await queue_config_adapter.get_queue_config("born_paused")
+    assert created is not None
+    assert created.paused is True

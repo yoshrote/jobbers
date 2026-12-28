@@ -265,6 +265,7 @@ _STATUS_CLASS: dict[TaskStatus, str] = {
     TaskStatus.DROPPED: "failed",
     TaskStatus.CANCELLED: "cancelled",
     TaskStatus.STALLED: "stalled",
+    TaskStatus.CONTINUATION_FAILED: "failed",
 }
 
 _CLASS_DEFS = (
