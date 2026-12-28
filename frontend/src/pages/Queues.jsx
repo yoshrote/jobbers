@@ -271,7 +271,7 @@ export default function Queues() {
             </div>
 
             <div className="form-row">
-              <label>Priority</label>
+              <label>Queue priority</label>
               <input
                 type="number"
                 step="1"
@@ -326,7 +326,7 @@ export default function Queues() {
                 <th>Name</th>
                 <th>Max Concurrent</th>
                 <th>Rate Limit</th>
-                <th>Priority</th>
+                <th>Queue priority</th>
                 <th>Status</th>
                 <th></th>
               </tr>
