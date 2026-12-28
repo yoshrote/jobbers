@@ -460,6 +460,55 @@ fan-in set cannot be sized when one of its predecessors may never run.
 
 An ordinary fan-in *inside* a single branch works normally — those predecessors all run together.
 
+### Routing the start of a DAG
+
+A router can't be a DAG root: it routes on a task's results, and at submit there are none. To choose
+where a DAG starts, use one of two patterns.
+
+**A. The submitter calls the router.** `@register_router` returns the function unchanged, so the code
+that submits the DAG can call it directly and submit the branch it picks:
+
+```python
+from myapp.routers import route_by_tier
+
+choice = route_by_tier({"tier": order["tier"]})   # RouteTo("fulfil_order", queue="priority")
+diagram = f"""flowchart TD
+    start((start)) -->|{choice.queue}| P
+    P["fulfil_order(order_id={order['id']})"]
+    P --> C
+    C["confirm"]
+"""
+# POST /submit-dag with {"diagram": diagram}
+```
+
+- The chosen task is the DAG's root, so its queue's rate limit applies to it.
+- A router that raises or declines fails in the submitter, before anything is submitted.
+- The router may return a name, a `RouteTo` or `None`; the submitter handles each.
+- The choice isn't drawn in the diagram, and every submitter has to make it. This suits a DAG
+  submitted from one place. It can't be used for a cron DAG, which has no submitter code.
+
+**B. A first task whose job is to route.** Put a task ahead of the router; it can do real work or just
+return what the router needs:
+
+```mermaid
+flowchart TD
+    A["classify_order"]
+    R{"route_by_tier"}
+    P["fulfil_order"]
+    S["fulfil_order"]
+
+    A --> R
+    R -->|priority| P
+    R -->|standard| S
+```
+
+- The choice is drawn in the diagram, works for cron DAGs, and a router failure gets the usual
+  placeholder and resume (see Failure handling below).
+- It costs one task: a queue wait, a worker slot and a stored record.
+- The chosen task is a successor, and successors aren't rate-limited; only the first task's queue is.
+  If the chosen queue's rate limit has to apply, use A. See
+  [resource-management.md](resource-management.md#rate-limits-and-dags).
+
 ### Per-item routing
 
 A `==>` edge into a router routes every item of the dispatcher's result list independently, so one

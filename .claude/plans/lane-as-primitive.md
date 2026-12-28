@@ -24,8 +24,9 @@ everything in §4.1 (root routers), §4.2 (edge weights) and §6.
 
 ## What remains
 
-Only §4.1 (root routers) and §4.2 (edge weights), both still undecided (RR1–RR7 carry
-recommendations, not decisions). Everything else in this plan is built:
+Only §4.2 (edge weights), still undecided (W2 and W5 carry recommendations, not
+decisions). §4.1 (root routers) was **rejected**; see §4.1. Everything else in this plan
+is built:
 
 - §6.5 and §5.1: the worker's queues are an ordered list by `priority`, highest first,
   ties rotating one place per fetch; Redis (key order) and SQL (list position before
@@ -171,8 +172,9 @@ submits the branch it picks. So:
 
 - **A router cannot be a DAG root** *today*. The parser rejects it explicitly:
   "Router '{rid}' has no incoming edge. A router cannot be a DAG root"
-  ([mermaid_dag.py:522](../../jobbers/utils/mermaid_dag.py#L522)). §4.1 lifts this,
-  which is what recovers root distribution (§7.2).
+  (`_validate_router_edges` in [mermaid_dag.py](../../jobbers/utils/mermaid_dag.py)).
+  §4.1 proposed lifting this; it was rejected, and root distribution (§7.2) uses the
+  two patterns recorded there instead.
 - **A router cannot read config.** Routers are enforced plain `def`, documented
   pure, and do no I/O. A router cannot consult the database for current weights.
   Its `parameters` come from the DAG spec, so weights are editable for *stored*
@@ -183,10 +185,34 @@ A weighted router is also non-deterministic, which is new: `router_decisions` an
 the child's persisted destination record what was chosen, so the decision is
 auditable after the fact, but a re-run of the same parent may route differently.
 Worth checking against [dag-resume-design.md](dag-resume-design.md) before relying
-on it. A *root* router (§4.1) does not have this problem — its decision is made
-once at submit and frozen as the root task's destination.
+on it. (A root router, §4.1, would not have had this problem; it was rejected.)
 
-### 4.1 Routers at the DAG root
+### 4.1 Routers at the DAG root — **REJECTED**
+
+**Decision (2026-12-28): not built.** A router stays unable to be a DAG root. It would
+mainly save one queue hop, and it would cost:
+
+- user code running inside the Manager's submit request, where nothing else runs a
+  user function;
+- a second failure model: a root router has no task to carry a placeholder, so a raise
+  or a decline would be a 400 instead of the halt-and-resume used everywhere else;
+- a cron exception (RR4), or the Scheduler importing user code;
+- parser rules, and the queue-existence and multi-root rate-limit checks moving to
+  after routing.
+
+Two patterns cover the need without framework changes, documented in
+[mermaid-dag-spec.md](../../docs/mermaid-dag-spec.md) ("Routing the start of a DAG"):
+
+- **A. The submitter calls the router.** `@register_router` returns the function
+  unchanged, so the submitting code calls it and submits the chosen branch as the root.
+  The chosen queue's rate limit applies; the choice is not in the diagram; not usable
+  for cron.
+- **B. A first task whose job is to route**, followed by an ordinary router. In the
+  diagram, works for cron, failures halt and resume as usual; costs one task, and only
+  the first task's queue is rate-limited, not the chosen branch's.
+
+The original proposal follows, kept for the record. RR1–RR7 are moot.
+
 
 Allowing a router with no incoming edges, **resolved in the submit path before
 `submit_dag` is called**, recovers entry-point distribution at very low cost. The
@@ -214,7 +240,7 @@ Shape:
 | ID | Item | Recommendation |
 | --- | --- | --- |
 | **RR1** | What is a root router's input? There is no parent and no `results`. | Pass the submission's root parameters in the `results` position — "the data available at this point", which at root is the payload. |
-| **RR2** | Failure handling diverges. Mid-DAG a raising router reaches `_handle_post_process_failure` and its error callback; at root there is no task yet to attach a failure to. | 400, naming the router. The submission simply did not happen, which is more honest — and more immediate — than the mid-DAG case. |
+| **RR2** | Failure handling diverges. Mid-DAG a raising router becomes a `FAILED` `jobbers__rerun_router` placeholder that halts the run until resumed (error callbacks were later removed); at root there is no task yet to attach a placeholder to. | 400, naming the router. The submission simply did not happen, which is more honest — and more immediate — than the mid-DAG case. |
 | **RR3** | What does `None` (the `else` branch) mean at root? Mid-DAG it ends a path silently. | Also a 400. A 200 that silently created no task is the worst available outcome. |
 | **RR4** | **Cron DAGs: the Scheduler has no registry.** `scheduler_proc` takes no `task_module` argument — only the Manager and Worker import task modules — so a root router on a cron entry would fire at dispatch in a process where it is not registered. | **Forbid root routers on cron entries**, validated at `POST /cron-dags` (in the Manager, which has the registry). Giving the Scheduler a `task_module` is the alternative, but it makes the Scheduler redeploy with task code for a weak need: spreading a once-per-schedule root. If it is wanted, make the cron root a cheap dispatcher that fans out. |
 | **RR5** | `fresh_copy()` / `_remap` are methods on `DAGTaskSpec` ([dag.py:104](../../jobbers/models/dag.py#L104)), so a `RouterSpec` root has no entry point for cron per-run ID remapping. | Falls out of RR4 — never arises. Noted so it is not rediscovered. |
@@ -262,7 +288,7 @@ positive" — is a property of the diagram.
 
 ### 4.3 What remains unrecovered
 
-With §4.1 and §4.2, weights are declarative, visible, and validated — but they
+With §4.2, weights are declarative, visible, and validated — but they
 travel with the submission. **Cron entries are the only stored DAG spec**
 (`POST /cron-dags`, `PUT /cron-dags/{cron_id}`); `GET /dags` lists *runs*, not
 templates, and `POST /submit-dag` takes mermaid text from the caller on every call.
@@ -477,16 +503,12 @@ What is left unrecovered is narrower than it first looked: a **central weight fo
 API-submitted DAGs**, which take mermaid text from the caller on every call. See
 §4.3.
 
-### 7.2 Distributing root submissions — **RESOLVED by §4.1**
+### 7.2 Distributing root submissions — **covered by patterns, not a feature**
 
-Entry-point sharding is recovered by allowing a router at the DAG root, resolved in
-the submit path. The Manager already loads the registry, and because the router
-collapses before `submit_dag`, nothing downstream changes.
-
-Two residual restrictions, both deliberate: **cron entries may not have root
-routers** (the Scheduler has no registry — RR4), and **`POST /submit-task` still
-names its destination directly** (no diagram means no declared branches — RR6). A
-one-node DAG with a root router covers the latter.
+Root routers (§4.1) were rejected. Entry-point sharding uses §4.1's pattern A (the
+submitter calls the router function and submits the chosen root, so its queue's rate
+limit applies) or pattern B (a first task followed by a router; works for cron, but the
+chosen branch is not rate-limited). `POST /submit-task` names its queue directly.
 
 ### 7.3 Emergency redirection without a deploy
 
@@ -543,8 +565,8 @@ it dissolves flat-lanes §15 and §16 entirely along with §17's L1/L3 and this
 document's own unsettled P-3 fork, and it requires no rekeying, no dashboard break
 and no migration beyond dropping one table.
 
-§7.2 (root distribution) is settled by §4.1's root router — a parser rule and a
-substitution step in the submit path, with no change below `submit_dag`. §7.1 is
+§7.2 (root distribution) is covered by the two patterns in §4.1; root routers
+themselves were rejected. §7.1 is
 mostly settled by §4.2's edge weights, which are also more visible than the config
 they replace. The remaining accepted losses are §4.3 (a central weight for
 API-submitted DAGs, pending a stored DAG template), §7.3 (redirect, as distinct from
@@ -564,8 +586,7 @@ destination).
 6. The flat-lanes parser work — edge labels, agreement validation, `RouterBranch`,
    `RouteTo` deletion — unchanged by the pivot except that an edge label now names
    a queue.
-7. §4.1 root routers: lift the parser check, add the submit-path substitution, and
-   the RR2/RR3/RR4 guards. Lands after step 6 because it needs `RouterBranch`.
+7. ~~§4.1 root routers~~ — rejected; patterns A and B documented instead.
 8. §4.2 edge weights: `RouterBranch.parameters`, the colon lexing, the built-in
    `weighted` router, and submit-time schema validation (W3). Also after step 6.
 9. §6.6 vocabulary decision, then docs, `openapi.json`, frontend.
