@@ -25,8 +25,9 @@ everything in §4.1 (root routers), §4.2 (edge weights) and §6.
 ## What remains
 
 §6.1 (DAG label validation via `collect_lanes` + `submit_dag`), §6.2 (no-role
-warning), §6.3 (delete guards), §6.4 (`paused`), §6.5 (the pop-ordering bug, still
-live), §5.1 (`priority`), §4.1 and §4.2. §3's default destination is half-done:
+warning), §6.3 (delete guards), §6.5 (queue selection is unordered, still live), §5.1
+(`priority`), §4.1 and §4.2. §6.4 (`paused`) is done, §6.6 is decided (`queue`), and
+§6.8's D-L3 is withdrawn in favour of an all-or-nothing root submit, not yet decided. §3's default destination is half-done:
 there is no identity default any more, but nothing seeds a `default` queue, there is
 no `DEFAULT_LANE` startup check, and `TaskGenerator.DEFAULT_QUEUES = {"default"}`
 still short-circuits the backend.
@@ -90,21 +91,22 @@ the `StateManager` instance populated by `task_in_registry`. It is a
 Worth stating plainly in the docs, which currently imply otherwise. Under the
 pivot a *global* cap also becomes cheap to reach later — see §6.9.
 
-### 2.2 The pop is multi-key, and its documented priority is fiction
+### 2.2 The pop is multi-key, and queue selection has no priority
 
 `get_next_task` issues one `bzpopmin` over a set of keys
-([_shared.py:792-795](../../jobbers/adapters/_shared.py#L792-L795)). redis-py does
+(`get_next_task` in [_shared.py](../../jobbers/adapters/_shared.py)). redis-py does
 `keys = list_or_args(keys, None)` and Redis pops from "the first non-empty sorted
 set named in the `keys` list" — so order matters.
 
 But `queues` is a `set` the whole way down: `concurrency_limits` returns a set,
 `filter_by_worker_queue_capacity`
 ([task_generator.py:85](../../jobbers/task_generator.py#L85)) returns a set
-comprehension, and [_shared.py:794](../../jobbers/adapters/_shared.py#L794) builds
-another. Set iteration order is arbitrary. **The docstring's "in order of priority
-(first in the list is highest priority)"
-([state_manager.py:420](../../jobbers/state_manager.py#L420)) is not honoured
-anywhere.**
+comprehension, and `get_next_task` builds
+another. Set iteration order is arbitrary, so **which queue a worker pops from first is not
+prioritised**. Within one queue the order does hold: tasks come out lowest score first,
+and the score is the submission time. The `get_next_task` docstrings used to claim
+"first in the list is highest priority" across queues; they now say only the
+within-queue part.
 
 A live bug on `main`, independent of everything else here, and a prerequisite for
 §5's `priority` field.
@@ -384,21 +386,21 @@ from it until it is unpaused. `QueueConfig.paused`, checked in
 `SubmissionRateLimiter.concurrency_limits`. Rejecting submissions would have broken
 fan-outs and retries already under way.
 
-### 6.5 The pop ordering bug (§2.2)
+### 6.5 Queue selection is unordered (§2.2)
 
-Independent, small, live on `main`, and a prerequisite for `priority`. Fix first.
+Within a queue, tasks are taken oldest first. Across a worker's queues there is no
+order: they are held in a `set`. Independent, small, and a prerequisite for `priority`
+if `priority` is meant to rank queues against each other.
 
-### 6.6 Vocabulary — one noun, so pick the word
+### 6.6 Vocabulary — one noun (**decided: `queue`**)
 
-With lane ≡ queue, `Task.lane` and `Task.queue` collapse into one field and
-[docs/lanes-and-queues.md](../../docs/lanes-and-queues.md) collapses into a section
-of [resource-management.md](../../docs/resource-management.md).
+With lane ≡ queue, `Task.lane` and `Task.queue` collapsed into one field, and
+`docs/lanes-and-queues.md` was removed, its content folded into
+[resource-management.md](../../docs/resource-management.md) and
+[queue-operations.md](../../docs/queue-operations.md).
 
-Recommend **keeping `queue`** as the resource name across API, storage, metrics and
-models — that is what the entire existing surface already says, so it is the
-minimum diff — and treating "lane" as the name of the edge-label *position* in the
-mermaid grammar, or retiring the word. Deciding now is cheap; deciding after the
-frontend and docs are rewritten is not.
+`queue` is the resource name across API, storage, metrics, models and docs. "Lane" is
+retired.
 
 ### 6.7 Create-before-use friction
 
@@ -414,8 +416,16 @@ measurable, which recovers flat-lanes **S1**/**S2** for free.
 - **L5** — a rate limit gates *first submits*, not throughput: retries, requeues,
   DLQ resubmits and fan-out arm batches all bypass it. Docs-only, and the name
   misleads harder now that there is one noun.
-- **D-L3** — refuse a rate-limited *collector* destination at DAG submission (a
-  rejection strands a fan-in), warn for *arm* destinations. Still needs a call.
+- **D-L3** — *withdrawn.* It proposed refusing a rate-limited *collector* queue at DAG
+  submission because a rejection would strand a fan-in. That cannot happen: every task
+  submitted inside a run (successors, joins, collectors, arms) goes through
+  `submit_tasks_batch`, which ignores rate limits. The rejection that does strand a run
+  is at the start: `submit_dag` submits the roots one at a time, each against its
+  queue's rate limit, so a later root's 429 leaves earlier roots running and any join
+  on the rejected root waiting forever, while the API reports that nothing was
+  submitted. The cron path has the same gap. Proposed instead, **not yet decided**:
+  submit the roots all-or-nothing, and warn at submit about rate-limited queues used
+  past the roots, since those limits are silently ignored.
 - **D-L4** — all-three-or-none validation on the rate fields, replacing the
   four-way truthy checks with `is_rate_limited()`.
 - A cron spec referencing a since-deleted destination is not re-validated at

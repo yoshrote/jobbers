@@ -141,7 +141,7 @@ New method, modeled on the existing bulk precedents (`resubmit_dead_tasks`,
    task, so the window in which a concurrently-completing task could still see "not
    cancelling" is as small as possible.
 3. Bulk-load all tasks (`get_tasks_bulk(run.task_ids)`), filter to non-terminal
-   (`TaskStatus.terminal_statuses()` = `COMPLETED, FAILED, CANCELLED, STALLED, DROPPED`).
+   (`TaskStatus.terminal_statuses()` = `COMPLETED, FAILED, CANCELLED, STALLED, DROPPED, CONTINUATION_FAILED`).
 4. For each non-terminal task, branch on status — the same cases as
    `request_task_cancellation` (no `UNSUBMITTED` case needed; see §4.4 for why):
    - `SCHEDULED` → remove from scheduler, set `CANCELLED`.

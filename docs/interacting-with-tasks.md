@@ -132,6 +132,8 @@ Cancellation is best-effort. The outcome depends on the task's current status wh
 | `scheduled` | Removed from the scheduler; marked `cancelled` immediately. |
 | anything else | Returns `409 Conflict`. |
 
+A cancel and a worker picking the same task up can race; exactly one wins. The cancel saves `cancelled` only if the task is still `submitted` (or `scheduled`), and the worker saves `started` only if it is still `submitted`. If the worker got there first, the cancel sends the signal it would for any `started` task and the response shows the task `started`; if the cancel got there first, the worker drops the task without running it. A cancelled DAG task is counted against its run, as `POST /dags/{dag_run_id}/cancel` counts it.
+
 ### Cancel a single task
 
 ```http

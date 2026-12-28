@@ -203,7 +203,7 @@ again, one level down. The run itself becomes the root scope.
 
 ### 3.4 Failure semantics (decided: kept)
 
-A task in a stuck status (FAILED, STALLED, CANCELLED, DROPPED) never closes out of its
+A task in a stuck status (FAILED, STALLED, CANCELLED, DROPPED, CONTINUATION_FAILED) never closes out of its
 scope, exactly as it never closes out of the run today. An arm with a failed task
 therefore holds its collector until the run is resumed. That is today's behaviour, and
 it is what keeps runs resumable: the work downstream of the failure has not happened,

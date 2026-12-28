@@ -15,7 +15,7 @@ Jobbers splits task storage across four independent Protocol classes defined in 
 | `TaskQueueProtocol` | Yes | Active queue membership: enqueue, blocking pop, remove from queue, rate limiting |
 | `TaskSchedulerProtocol` | Yes | Delayed/scheduled task queue: add at a future time, pop due tasks |
 
-See [dag-run-completion-tracking.md](dag-run-completion-tracking.md) for how DAG-run completion and fan-in state are tracked efficiently for large, deeply nested dynamic fan-outs.
+See the design record [dag-run-completion-tracking.md](../.claude/plans/dag-run-completion-tracking.md) for how DAG-run completion and fan-in state are tracked efficiently for large, deeply nested dynamic fan-outs.
 
 These are separate concerns. `TaskStateProtocol` is the durable source of truth for a task's lifecycle. `TaskQueueProtocol` is ephemeral membership data — a task's presence in a queue says "a worker should pick this up", not "this task exists". `TaskSubmitProtocol` groups the three operations (`submit_task`, `submit_rate_limited_task`, `get_next_task`) that atomically touch both state and queue via Lua scripts. `TaskSchedulerProtocol` is a timed trigger that eventually moves a task back into `TaskQueueProtocol`.
 
@@ -61,7 +61,7 @@ Operations that use atomic pipelines:
 | Submit task | ZADD queue + save blob + register DAG run |
 | Fail task with DLQ | Save blob + add to DLQ |
 | Schedule task | Save blob + ZADD scheduler |
-| Cancel submitted task | ZREM from queue + save blob |
+| Cancel submitted task | ZREM from queue + save blob, compare-and-set from SUBMITTED |
 | Resubmit from DLQ | Save blob + ZADD queue + ZREM from DLQ |
 | Mark task stalled | Save blob + ZREM heartbeat |
 | Dispatch scheduled task | ZADD queue + save blob + HDEL scheduler entry |
@@ -70,6 +70,8 @@ Operations that use atomic pipelines:
 `atomic_dispatch_scheduled` (in `AtomicTaskStateProtocol`) encapsulates the atomic dispatch for a scheduled task: reads the current task state, verifies the task is not cancelled, sets status to SUBMITTED, stages a requeue, and calls a caller-supplied `stage_extra` function (used to stage the scheduler removal) before committing. Redis uses WATCH/MULTI and retries on `WatchError`; SQL uses `SELECT FOR UPDATE` and requires no retry loop.
 
 `stage_remove_heartbeat` (new in `AtomicTaskStateProtocol`) stages the heartbeat sorted-set removal onto an existing pipeline, so stall detection can batch the blob save and the heartbeat removal in one transaction without `StateManager` touching Redis key names directly.
+
+A cancel and a worker's pickup are compare-and-sets against each other. A worker claims a task it popped by saving it `STARTED` only if it is still stored `SUBMITTED` (`StateManager.claim_task`), and a cancel saves `CANCELLED` only if the task still has the status it was read with (`_cancel_if_unstarted`, through `atomic_save_if_status`). Every way into a queue stores `SUBMITTED`, so a failed claim means something else claimed the task, and the worker drops it unrun. A failed cancel re-reads and signals the task if a worker now has it.
 
 ---
 
@@ -89,7 +91,7 @@ Saga mode makes the following consistency tradeoffs explicit:
 | --- | --- | --- |
 | Fail task → add to DLQ | Blob saved FAILED, DLQ write not yet executed | Not cleaned — task stays FAILED but is invisible in DLQ until next retry |
 | Resubmit from DLQ | Blob saved SUBMITTED, ZADD not yet executed | Cleaner detects SUBMITTED task with no queue entry and requeues |
-| Cancel submitted task | Blob saved CANCELLED, ZREM not yet executed | Worker pops the task, checks status before executing, discards |
+| Cancel submitted task | Blob saved CANCELLED, queue entry never removed | Worker pops the task, fails its claim (stored status is not SUBMITTED), discards |
 | Dispatch scheduled task | CAS applied, scheduler remove not yet executed | Scheduler pops the task again; `compare_and_set_status` from SCHEDULED → SUBMITTED returns False (already SUBMITTED); task is silently skipped |
 
 ---

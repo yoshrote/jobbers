@@ -74,8 +74,8 @@ Edge semantics
 | ``-->``  | **Success callback.** Automatically promoted to ``FanInCallback``     |
 |          | when the destination node has **≥ 2** incoming ``-->`` edges.        |
 +----------+-----------------------------------------------------------------------+
-| ``-.->`` | **Error callback.** The source node fires this task on any permanent  |
-|          | failure (``FAILED``, ``CANCELLED``, ``STALLED``, ``DROPPED``).       |
+| ``-.->`` | **Error callback.** The source node fires this task when it fails    |
+|          | permanently (``FAILED``, after its retries); no other status does.   |
 |          | Maps to the ``on_error`` argument of ``.then()`` / ``.merge()``.     |
 |          | Each source node may have **at most one** ``-.->`` target.           |
 +----------+-----------------------------------------------------------------------+

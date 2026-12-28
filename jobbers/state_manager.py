@@ -80,6 +80,12 @@ CONFIG_POLL_INTERVAL = float(os.environ.get("CONFIG_POLL_INTERVAL", "5.0"))
 # (StateManager.require_scope_tracking). A miss costs one read, so this only bounds memory.
 _TRACKED_RUNS_LIMIT = 10_000
 
+# Statuses a cancel handles itself, with no worker to signal.
+_UNSTARTED_STATUSES = frozenset({TaskStatus.SCHEDULED, TaskStatus.SUBMITTED, TaskStatus.UNSUBMITTED})
+
+# Rounds ``_cancel_unstarted`` re-reads a task whose status moved on under it.
+_CANCEL_ATTEMPTS = 4
+
 
 def _dag_run_uses_fan_in(tasks: list[Task]) -> bool:
     """
@@ -479,7 +485,12 @@ class StateManager:
             logger.info("Removed %d orphaned DLQ entries", removed)
 
     async def get_next_task(self, queues: set[str], pop_timeout: int = 0) -> Task | None:
-        """Get the next task from the queues in order of priority (first in the list is highest priority)."""
+        """
+        Get the next task from the given queues.
+
+        Within a queue, tasks come out oldest first (by submission time). Which queue
+        is popped from is not prioritised: ``queues`` is a set, so its order is arbitrary.
+        """
         if not queues:
             logger.info("no queues defined")
             return None
@@ -830,81 +841,122 @@ class StateManager:
         if task is None:
             return None
         match task.status:
-            case TaskStatus.SCHEDULED:
-                # For scheduled tasks, we can just remove them from the scheduler without a pub/sub dance
-                task.set_status(TaskStatus.CANCELLED)
-                if self._atomic_state is not None and self._atomic_scheduler is not None:
-                    pipe = self._atomic_state.pipeline(transaction=True)
-                    self._atomic_scheduler.stage_remove(pipe, task_id, task.queue)
-                    self._atomic_state.stage_save(pipe, task)
-                    await pipe.execute()
-                else:
-                    await self.task_scheduler.remove(task_id, task.queue)
-                    await self.task_state.save_task(task)
-            case TaskStatus.SUBMITTED:
-                # remove from the queue immediately so it can't be claimed by a worker
-                task.set_status(TaskStatus.CANCELLED)
-                if self._atomic_state is not None:
-                    pipe = self._atomic_state.pipeline(transaction=True)
-                    self._atomic_state.stage_remove_from_queue(pipe, task)
-                    self._atomic_state.stage_save(pipe, task)
-                    await pipe.execute()
-                else:
-                    # Saga: save CANCELLED state; queue entry is cleaned up by Cleaner.
-                    await self.task_state.save_task(task)
+            case TaskStatus.SCHEDULED | TaskStatus.SUBMITTED:
+                cancelled, moved_on = await self._cancel_unstarted([task])
+                if cancelled:
+                    return cancelled[0]
+                if not moved_on:
+                    return None  # deleted while being cancelled
+                # A worker claimed it, or it finished, between the read and the cancel.
+                task = moved_on[0]
+                if task.status in _UNSTARTED_STATUSES:
+                    raise TaskException(f"Task {task_id} kept changing status; try the cancel again.")
+                if task.status != TaskStatus.STARTED:
+                    raise TaskException(f"Task has status '{task.status}' and cannot be cancelled.")
+                await self.cancellation_bus.publish_cancellation(task_id)
             case TaskStatus.STARTED:
                 await self.cancellation_bus.publish_cancellation(task_id)
             case _:
                 raise TaskException(f"Task has status '{task.status}' and cannot be cancelled.")
         return task
 
-    async def _cancel_unstarted(
-        self, scheduled: list[Task], submitted_or_unsubmitted: list[Task]
-    ) -> list[Task]:
+    async def _cancel_if_unstarted(self, task: Task) -> Task | None:
+        """
+        Cancel one task no worker has started, if its stored status is still the one *task* carries.
+
+        Takes it off its scheduler or queue and saves it ``CANCELLED``, compare-and-set on
+        that status. A worker claims a task it popped by compare-and-setting ``SUBMITTED``
+        to ``STARTED`` (``claim_task``), so between the two exactly one wins: a task is
+        either cancelled and never run, or claimed and left for the caller to signal.
+        Returns the cancelled task, or None if the stored status had moved on.
+        """
+        expected = task.status
+        cancelled = task.model_copy(deep=True)
+        cancelled.set_status(TaskStatus.CANCELLED)
+        atomic_state = self._atomic_state
+        atomic_scheduler = self._atomic_scheduler
+        if atomic_state is not None and (expected != TaskStatus.SCHEDULED or atomic_scheduler is not None):
+
+            def _stage_removal(pipe: TransactionHandle) -> None:
+                if expected == TaskStatus.SCHEDULED:
+                    assert atomic_scheduler is not None  # noqa: S101
+                    atomic_scheduler.stage_remove(pipe, cancelled.id, cancelled.queue)
+                else:
+                    # A no-op for a task never enqueued (UNSUBMITTED), as for an entry a
+                    # worker already popped: that worker's claim then fails.
+                    atomic_state.stage_remove_from_queue(pipe, cancelled)
+
+            applied = await atomic_state.atomic_save_if_status(cancelled, expected, _stage_removal)
+        else:
+            # Saga: the save is the cancel. A queue entry left behind is harmless, because
+            # the worker that pops it fails its claim and drops the task.
+            applied = await self.task_state.save_task_if_status(cancelled, expected)
+            if applied and expected == TaskStatus.SCHEDULED:
+                await self.task_scheduler.remove(cancelled.id, cancelled.queue)
+        return cancelled if applied else None
+
+    async def _cancel_unstarted(self, tasks: list[Task]) -> tuple[list[Task], list[Task]]:
         """
         Cancel tasks no worker has started: take them off the scheduler or queue, save CANCELLED.
 
-        Shared by ``request_dag_cancellation`` and ``cancel_queued_tasks``. Writes without
-        a compare-and-set, like the DAG cancel always has: a worker that pops one of these
-        tasks between the caller's read and this write has its STARTED save overwritten.
-        Returns the cancelled tasks.
+        Shared by ``request_task_cancellation``, ``request_dag_cancellation``,
+        ``cancel_queued_tasks`` and ``clear_scheduled_and_dlq``. Each task is cancelled
+        compare-and-set on the status it was read with (``_cancel_if_unstarted``). One
+        whose status moved on is re-read: if it is still unstarted (a scheduled task the
+        scheduler has just queued) it is tried again; otherwise it is returned in
+        *moved_on*, as stored now, for the caller to signal (``STARTED``) or report.
+
+        Returns ``(cancelled, moved_on)``.
         """
-        to_cancel = scheduled + submitted_or_unsubmitted
-        for task in to_cancel:
-            task.set_status(TaskStatus.CANCELLED)
+        cancelled: list[Task] = []
+        moved_on: list[Task] = []
+        pending = list(tasks)
+        # A task's status only moves forward between the read and the cancel
+        # (SCHEDULED -> SUBMITTED -> STARTED), so a few rounds always settle it.
+        for _ in range(_CANCEL_ATTEMPTS):
+            if not pending:
+                break
+            lost: list[ULID] = []
+            for task in pending:
+                result = await self._cancel_if_unstarted(task)
+                if result is None:
+                    lost.append(task.id)
+                else:
+                    cancelled.append(result)
+            pending = []
+            for current in await self.task_state.get_tasks_bulk(lost) if lost else []:
+                if current is None:
+                    continue  # deleted meanwhile
+                if current.status in _UNSTARTED_STATUSES:
+                    pending.append(current)
+                else:
+                    moved_on.append(current)
+        moved_on.extend(pending)
 
-        if to_cancel:
-            if self._atomic_state is not None and self._atomic_scheduler is not None:
-                pipe = self._atomic_state.pipeline(transaction=True)
-                for task in scheduled:
-                    self._atomic_scheduler.stage_remove(pipe, task.id, task.queue)
-                    self._atomic_state.stage_save(pipe, task)
-                for task in submitted_or_unsubmitted:
-                    # A no-op ZREM/DELETE for a task never enqueued (UNSUBMITTED) —
-                    # harmless, same as removing an already-absent queue member.
-                    self._atomic_state.stage_remove_from_queue(pipe, task)
-                    self._atomic_state.stage_save(pipe, task)
-                await pipe.execute()
-            else:
-                for task in scheduled:
-                    await self.task_scheduler.remove(task.id, task.queue)
-                    await self.task_state.save_task(task)
-                for task in submitted_or_unsubmitted:
-                    await self.task_state.save_task(task)
+        # These tasks never go through TaskProcessor (which is what normally
+        # calls finalize_dag_run_task -> record_dag_run_task_terminal on a
+        # terminal transition), so the run's aggregate completed/failed
+        # counters would otherwise never reflect them -- and get_dag_run's
+        # CANCELLING-vs-CANCELLED derivation (§4.4) depends on those counters
+        # reaching len(task_ids) to ever report CANCELLED. Mirror what
+        # finalize_dag_run_task would have recorded: CANCELLED is a stuck
+        # status, so only the counters are updated -- these tasks intentionally
+        # stay in DAG_RUN_PENDING like any other stuck-status task.
+        await asyncio.gather(
+            *(self.record_dag_run_task_terminal(t) for t in cancelled if t.dag_run_id is not None)
+        )
+        return cancelled, moved_on
 
-            # These tasks never go through TaskProcessor (which is what normally
-            # calls finalize_dag_run_task -> record_dag_run_task_terminal on a
-            # terminal transition), so the run's aggregate completed/failed
-            # counters would otherwise never reflect them -- and get_dag_run's
-            # CANCELLING-vs-CANCELLED derivation (§4.4) depends on those counters
-            # reaching len(task_ids) to ever report CANCELLED. Mirror what
-            # finalize_dag_run_task would have recorded: CANCELLED is a stuck
-            # status, so only the counters are updated -- these tasks intentionally
-            # stay in DAG_RUN_PENDING like any other stuck-status task.
-            await asyncio.gather(
-                *(self.record_dag_run_task_terminal(t) for t in to_cancel if t.dag_run_id is not None)
-            )
-        return to_cancel
+    async def claim_task(self, task: Task) -> bool:
+        """
+        Save a task a worker popped in its first status (``STARTED``, or ``DROPPED``) if it is still ``SUBMITTED``.
+
+        Every way into a queue stores ``SUBMITTED``, so any other stored status means the
+        task was claimed away: a cancel won the race against the pop (or, in saga mode,
+        left the queue entry behind). The worker then drops the task without running it.
+        Cancels compare-and-set from ``SUBMITTED`` in turn (``_cancel_if_unstarted``).
+        """
+        return await self.task_state.save_task_if_status(task, TaskStatus.SUBMITTED)
 
     async def cancel_queued_tasks(self, queues: set[str]) -> int:
         """
@@ -913,8 +965,8 @@ class StateManager:
         Each queued (``SUBMITTED``) task is taken off its queue and saved ``CANCELLED``, the
         way a cancel request would, so nothing is left half-gone: a DAG task becomes a
         stuck task its run records, and the run stays resumable or ages out like any other.
-        Scheduled retries and running tasks are not touched. Run it with workers stopped:
-        a task a worker pops mid-reset can be overwritten (see ``_cancel_unstarted``).
+        Scheduled retries and running tasks are not touched. A task a worker claims
+        mid-reset is left running rather than cancelled (see ``_cancel_if_unstarted``).
         Returns the number of tasks cancelled.
         """
         cancelled = 0
@@ -930,7 +982,7 @@ class StateManager:
                 if not fresh:
                     break
                 seen.update(t.id for t in fresh)
-                cancelled += len(await self._cancel_unstarted([], fresh))
+                cancelled += len((await self._cancel_unstarted(fresh))[0])
         if cancelled:
             logger.info("Cancelled %d queued tasks across %d queues", cancelled, len(queues))
         return cancelled
@@ -963,7 +1015,7 @@ class StateManager:
                 for entry in fresh:
                     if entry.id not in scheduled_ids:
                         await self.task_scheduler.remove(entry.id, queue)
-                cancelled += len(await self._cancel_unstarted(scheduled, []))
+                cancelled += len((await self._cancel_unstarted(scheduled))[0])
         await self.dead_queue.clean(now)
         logger.info("Cancelled %d scheduled tasks and cleared the dead letter queue", cancelled)
         return cancelled
@@ -1010,7 +1062,13 @@ class StateManager:
                 # covers both the same way.
                 submitted_or_unsubmitted.append(task)
 
-        to_cancel = await self._cancel_unstarted(scheduled, submitted_or_unsubmitted)
+        to_cancel, moved_on = await self._cancel_unstarted(scheduled + submitted_or_unsubmitted)
+        for task in moved_on:
+            # Claimed by a worker (or finished) between the read and the cancel.
+            if task.status in TaskStatus.terminal_statuses():
+                already_terminal.append(task)
+            else:
+                started.append(task)
 
         if started:
             await self.cancellation_bus.publish_dag_cancellation(dag_run_id)
@@ -1723,7 +1781,7 @@ class StateManager:
         interleave.
 
         A DAG task in a stuck status (``TaskStatus.stuck_statuses()`` — FAILED,
-        STALLED, CANCELLED, or DROPPED) never closes out of the pending counter: such
+        STALLED, CANCELLED, DROPPED or CONTINUATION_FAILED) never closes out of the pending counter: such
         a task never calls ``generate_callbacks()``, so its ``FanInCallback``/
         ``DynamicFanOutCallback`` never fires and the DAG can't complete on its own.
         Leaving the counter open preserves the run's fan-in tracking and sibling task
@@ -1918,7 +1976,7 @@ class StateManager:
         Close *task* out of its DAG run's pending set and sweep siblings if the run just went terminal.
 
         Only called for tasks reaching a non-stuck terminal status (see
-        ``TaskProcessor._maybe_cleanup``) — FAILED/STALLED/CANCELLED/DROPPED tasks never
+        ``TaskProcessor._maybe_cleanup``) — stuck tasks (``TaskStatus.stuck_statuses()``) never
         close out of ``DAG_RUN_PENDING`` at all, so a run containing one simply never
         reaches a pending count of zero and this method is never invoked for it.
         """

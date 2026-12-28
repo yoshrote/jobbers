@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import datetime as dt
 from typing import Annotated
-from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from ulid import ULID
@@ -72,8 +72,8 @@ async def test_task_processor_success():
 
     assert result_task.status == TaskStatus.COMPLETED
     assert result_task.results == {"result": "success"}
-    # save_task called once when starting; the CAS-guarded save_task_if_status when done
-    state_manager.save_task.assert_called_once_with(task)
+    # claimed (CAS from SUBMITTED) when starting; the CAS-guarded save_task_if_status when done
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
 
 
@@ -145,7 +145,7 @@ async def test_task_processor_dropped_task():
 
     assert result_task.status == TaskStatus.DROPPED
     assert result_task.completed_at is not None
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -178,7 +178,7 @@ async def test_task_processor_expected_exception_with_retry():
     assert result_task.retry_attempt == 1
     assert any("Expected error" in e for e in result_task.errors)
     # save_task called when starting; queue_retry_task called for immediate retry (no retry_delay)
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.queue_retry_task.assert_called_once_with(task)
 
 
@@ -212,7 +212,7 @@ async def test_task_processor_expected_exception_without_retry():
     assert result_task.retry_attempt == 0
     assert any("Expected error" in e for e in result_task.errors)
     # save_task called when starting; fail_task called when failing
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.fail_task.assert_called_once_with(task)
 
 
@@ -244,7 +244,7 @@ async def test_task_processor_unexpected_exception():
     assert result_task.status == TaskStatus.FAILED
     assert any("Unexpected error" in e for e in result_task.errors)
     # save_task called when starting; fail_task called when failing
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.fail_task.assert_called_once_with(task)
 
 
@@ -275,7 +275,7 @@ async def test_task_processor_timeout_with_retry():
     assert result_task.status == TaskStatus.SUBMITTED
     assert any("timed out" in e for e in result_task.errors)
     # save_task called when starting; queue_retry_task called for immediate retry (no retry_delay)
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.queue_retry_task.assert_called_once_with(task)
 
 
@@ -307,7 +307,7 @@ async def test_task_processor_timeout_without_retry():
     assert result_task.completed_at is not None, "Failed tasks should have a completed_at timestamp"
     assert any("timed out" in e for e in result_task.errors)
     # save_task called when starting; fail_task called when failing
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.fail_task.assert_called_once_with(task)
 
 
@@ -339,8 +339,9 @@ async def test_task_processor_stalled():
     # the task should have been updated via side effects
     assert task.status == TaskStatus.STALLED
     assert task.completed_at is not None, "Cancelled tasks should have a completed_at timestamp"
-    # save_task called when starting and when handling cancellation
-    state_manager.save_task.assert_has_calls([call(task), call(task)])
+    # claimed when starting; saved again when handling cancellation
+    state_manager.claim_task.assert_awaited_once_with(task)
+    state_manager.save_task.assert_called_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -373,8 +374,9 @@ async def test_task_processor_stalled_with_stop_policy():
     # Task should be marked as stalled due to STOP policy
     assert task.status == TaskStatus.STALLED
     assert task.completed_at is not None
-    # save_task called when starting and when handling cancellation
-    state_manager.save_task.assert_has_calls([call(task), call(task)])
+    # claimed when starting; saved again when handling cancellation
+    state_manager.claim_task.assert_awaited_once_with(task)
+    state_manager.save_task.assert_called_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -409,7 +411,7 @@ async def test_task_processor_cancelled_with_resubmit_policy():
     assert task.completed_at is None  # Should not be completed when resubmitted
     assert task.retry_attempt == 0  # resubmit-on-shutdown is not a retry
     # save_task called once when starting; requeue_task called when handling cancellation
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.requeue_task.assert_called_once_with(task)
 
 
@@ -443,8 +445,9 @@ async def test_task_processor_cancelled_with_continue_policy():
     # With CONTINUE policy, shutdown() is a NOOP so task remains in STARTED state
     assert task.status == TaskStatus.STARTED  # Should remain as started (set before cancellation happened)
     assert task.completed_at is None  # Should not be completed for CONTINUE policy
-    # save_task called when starting and when handling cancellation
-    state_manager.save_task.assert_has_calls([call(task), call(task)])
+    # claimed when starting; saved again when handling cancellation
+    state_manager.claim_task.assert_awaited_once_with(task)
+    state_manager.save_task.assert_called_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -485,7 +488,7 @@ async def test_task_processor_cancelled_with_continue_policy_uses_shield():
     assert result_task.status == TaskStatus.COMPLETED
 
     # save_task called when starting; the CAS-guarded save_task_if_status when done
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
 
 
@@ -527,7 +530,7 @@ async def test_task_processor_cancelled_with_stop_policy_no_shield():
     assert result_task.status == TaskStatus.COMPLETED
 
     # save_task called when starting; the CAS-guarded save_task_if_status when done
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
 
 
@@ -569,7 +572,7 @@ async def test_task_processor_cancelled_with_resubmit_policy_no_shield():
     assert result_task.status == TaskStatus.COMPLETED
 
     # save_task called when starting; the CAS-guarded save_task_if_status when done
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
 
 
@@ -960,9 +963,9 @@ async def test_task_processor_run_exits_early_on_cancel_signal():
         await processor.run(task)
 
     assert task.status == TaskStatus.CANCELLED
-    # State was saved once when started (save_task), and once via the CAS-guarded
+    # Claimed once when started (claim_task), and saved via the CAS-guarded
     # save_task_if_status when the user cancellation was handled.
-    assert state_manager.save_task.call_count >= 1
+    state_manager.claim_task.assert_awaited_once_with(task)
     assert state_manager.task_state.save_task_if_status.await_count >= 1
 
 
@@ -2828,10 +2831,11 @@ async def test_process_copies_cleaner_fields_onto_task_before_saving_started():
     task = Task(id=ULID(), name="test_task", version=1, status=TaskStatus.SUBMITTED, queue="default")
     state_manager = _make_state_manager()
 
-    async def _save(t: Task) -> None:
+    async def _claim(t: Task) -> bool:
         seen.append((t.status, t.max_heartbeat_interval, t.dead_letter_policy))
+        return True
 
-    state_manager.save_task = AsyncMock(side_effect=_save)
+    state_manager.claim_task = AsyncMock(side_effect=_claim)
 
     with patch("jobbers.task_processor.get_task_config", return_value=task_config):
         await TaskProcessor(state_manager).process(task)

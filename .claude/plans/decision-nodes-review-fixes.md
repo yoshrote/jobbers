@@ -12,7 +12,8 @@
   candidate. A router that raises, matches no candidate, is ambiguous or isn't registered
   **halts**: a `FAILED` placeholder, DLQ, run resumable. Those failures are code, config or deploy
   bugs, and halting is the right response.
-- Every outcome the framework itself produces (`FAILED`, `STALLED`, `DROPPED`, `CANCELLED`) holds
+- Every outcome the framework itself produces (`FAILED`, `STALLED`, `DROPPED`, `CANCELLED`,
+  `CONTINUATION_FAILED`) holds
   the run: stuck, reported as `failed` / `partial_failure`, resumable. A collector only ever
   receives parents that ended `COMPLETED`.
 - **Error callbacks are removed**: `X -.-> E`, `on_error`, `merge(on_error=)`. So is the router
@@ -40,7 +41,7 @@ All reproduced with throwaway tests on both `state_manager_real_ta` (Redis) and
 | F5 | An error callback routed back to the collector doesn't recover the run. | **Gone**: by the new direction, recovery lives in the task author's code. |
 | D1 | The spec's halt/fall-back table says the placeholder inherits the parent's fan-in. | **Gone**: the table is rewritten in phase 3. |
 | G1 | A failure *before* the task function runs (bad parameters, `FromParent` shape error, a dependency raising, `TypeError` from the call) escapes `process()`. The task is left `STARTED` with no retry and no DLQ entry; the Cleaner eventually marks it `STALLED`. | **Fix, phase 1.** |
-| G2 | A failure *after* success (`post_process` raising: callback wiring, store error) leaves the task `COMPLETED` with its successors never submitted. It's only logged and counted. The run can then finish as `complete` with work missing (inferred from `_finish_dag_run_if_terminal`, not yet reproduced). | **Fix, phase 1b**: its own status. |
+| G2 | A failure *after* success (`post_process` raising: callback wiring, store error) leaves the task `COMPLETED` with its successors never submitted. It's only logged and counted. The run can then finish as `complete` with work missing (inferred from `_finish_dag_run_if_terminal`, not yet reproduced). | **Fixed, phase 1b**: `CONTINUATION_FAILED`, redone on resume. |
 
 ## Phase 0: drop compatibility machinery
 
@@ -157,7 +158,7 @@ duplicate them. **Today `submit_task` does not dedupe an existing id; it sets th
 - **Router choice**: routers are pure, so re-running on the same stored results picks the same
   candidate. Its submission is then covered by the pre-assigned-id rule.
 
-### Optional: retry inline before giving up
+### Optional: retry inline before giving up (not done; open question 4)
 
 Most continuation failures will be transient store errors. Once redoing is safe, `post_process`
 can retry a small fixed number of times with a short backoff before setting the status. Cheap, and
@@ -317,3 +318,18 @@ ages out normally.
 1. ~~**Phase 5 (expired joins)**~~: resolved by defaulting `fan_in_ttl` to off (see phase 5).
 2. ~~**`TaskResult.outcome` (phase 2)**~~: decided, not added.
 3. ~~**The new status's name**~~: decided, `CONTINUATION_FAILED`.
+4. **Phase 1b's inline retry**: do it, or drop it. Redoing is now safe, so it is only a question
+   of whether a blip should cost an operator resume.
+5. ~~**Single-task cancel of a queued DAG task**~~: done. `request_task_cancellation` now goes
+   through `_cancel_unstarted`, which records the task against its run.
+6. ~~**`request_task_cancellation`'s saga branch**~~: resolved by the cancel/pickup
+   compare-and-sets. A worker claims a popped task by saving it `STARTED` only if it is still
+   stored `SUBMITTED` (`StateManager.claim_task`); every cancel saves `CANCELLED` only if the
+   task still has the status it was read with (`_cancel_if_unstarted`), and on losing re-reads
+   and signals it. The leftover saga queue entry is now harmless: its worker fails the claim.
+   The same race existed on every atomic backend: a pop between cancel's read and its write
+   left the task running, reported cancelled, with no signal sent. Tests:
+   `tests/test_cancel_claim_race.py` (Redis and SQL).
+7. **A stall-discarded result still runs `post_process`.** When the Cleaner has already marked a
+   task `STALLED` and its function then finishes, `handle_success` discards the result but the
+   follow-on work runs and submits successors. Recommendation: skip it.

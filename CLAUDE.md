@@ -181,6 +181,7 @@ All metrics use the OTLP exporter (configured in `jobbers/utils/otel.py`) and ar
 | ------ | ---- | ---- | ------ | ----------- |
 | `hit_counter` | UpDownCounter | — | `task_routes.py` | Active in-flight HTTP requests (increments on entry, decrements on exit) |
 | `cancellations_requested` | Counter | `1` | `task_routes.py` | Task cancellation requests (tagged with `queue`, `task`) |
+| `tasks_claim_lost` | Counter | `1` | `task_processor.py` | Popped tasks a worker dropped unrun because they were no longer stored `SUBMITTED`, almost always a cancel that won the race against the pickup (tagged with `queue`, `task`) |
 | `time_in_queue` | Histogram | `ms` | `task_generator.py` | Time a task spent waiting in the queue before being picked up (tagged with `queue`, `role`, `task`) |
 | `tasks_selected` | Counter | `1` | `task_generator.py` | Tasks pulled from a queue by a worker (tagged with `queue`, `role`, `task`) |
 | `queue_config_refreshes` | Counter | `1` | `task_generator.py` | Queue-list refreshes triggered on a worker (tagged with `role`); fires each time a worker reloads its queue assignment due to a `refresh_tag` change |
@@ -426,8 +427,8 @@ The test suite follows a layered approach designed for speed and systematic prot
 
 | Tier | Where | Fixture | Purpose |
 | ------ | ------- | --------- | --------- |
-| **Protocol contract** | `tests/adapters/test_task_adapter_common.py`, `test_dead_queue_common.py`, `test_queue_config_common.py` | `task_adapter` / `dead_queue` / `queue_config_adapter` (each parametrized over all implementations) | Verify every implementation satisfies the protocol. Adding a new adapter means adding a fixture variant — all contract tests run automatically. |
-| **Implementation edge cases** | `tests/adapters/test_msgpack_adapter.py`, `test_json_adapter.py` | `msgpack_adapter` / `json_adapter` | Cover implementation-specific behaviour that is not a protocol requirement (e.g., `RedisTaskState` sorting limitations, null JSON blobs in `RedisJSONTaskState`). |
+| **Protocol contract** | `tests/adapters/test_task_state_common.py`, `test_task_submit_common.py`, `test_dead_queue_common.py`, `test_queue_config_common.py` | `task_adapter` / `dead_queue` / `queue_config_adapter` (each parametrized over all implementations) | Verify every implementation satisfies the protocol. Adding a new adapter means adding a fixture variant — all contract tests run automatically. |
+| **Implementation edge cases** | `tests/adapters/test_redis_task_state.py`, `test_redis_json_task_state.py` | `msgpack_adapter` / `json_adapter` | Cover implementation-specific behaviour that is not a protocol requirement (e.g., `RedisTaskState` sorting limitations, null JSON blobs in `RedisJSONTaskState`). |
 | **Orchestration** | `test_state_manager.py`, `test_task_processor.py`, `test_task_routes.py`, `test_task_generator.py` | `DummyTaskAdapter` or `Mock(spec=StateManager)` | Test coordination logic without touching real adapters; fast, no Redis Stack required. |
 
 #### Key rules
@@ -453,10 +454,10 @@ The test suite follows a layered approach designed for speed and systematic prot
 
 The following lines cannot be covered reliably without concurrent execution, low-level patching, or specially broken inputs:
 
-- `jobbers/adapters/redis.py` — `if task_data is None: continue` in `RedisTaskState.clean_terminal_tasks` (key deleted between `scan_iter` and `GET`)
-- `jobbers/adapters/redis_json.py` — `if role_doc is not None:` false branch in `RedisJSONQueueConfigAdapter.delete_queue`: JSON document deleted between the RediSearch result and the `JSON.GET` pipeline call (requires concurrent deletion)
-- `jobbers/task_generator.py` line 151 — the `if task:` requeue branch in `TaskGenerator.__anext__`'s `CancelledError` handler (task is always `None` when `get_next_task` raises, making this branch unreachable in practice)
-- `jobbers/di.py` lines 227, 232 — exception handlers in `DependencyResolver.__aexit__` that catch errors thrown by generator cleanup; requires an async/sync generator that raises during `.aclose()` / `.close()`
-- `jobbers/task_processor.py` line 182 — `hints = {}` fallback when `get_type_hints()` raises; only reachable with unresolvable forward references in task annotations
+- `jobbers/adapters/_shared.py` — `if not task_data: continue` in `clean_terminal_tasks` (Redis and RedisJSON; key deleted between `scan_iter` and the read)
+- `jobbers/adapters/redis_json/routing_backend.py` — `if role_doc is not None:` false branch in `RedisJSONQueueConfigAdapter.delete_queue`: JSON document deleted between the RediSearch result and the `JSON.GET` pipeline call (requires concurrent deletion)
+- `jobbers/task_generator.py` — the `if task:` requeue branch in `TaskGenerator.__anext__`'s `CancelledError` handler (task is always `None` when `get_next_task` raises, making this branch unreachable in practice)
+- `jobbers/utils/di.py` — the two exception handlers in `DependencyResolver.__aexit__` that catch errors thrown by generator cleanup; requires an async/sync generator that raises during `.aclose()` / `.close()`
+- `jobbers/task_processor.py` — `hints = {}` fallback in `process` when `get_type_hints()` raises; only reachable with unresolvable forward references in task annotations
 
 These should be addressed with integration tests or by restructuring the code so the guard is testable.

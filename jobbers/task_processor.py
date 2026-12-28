@@ -197,6 +197,7 @@ router_decisions = meter.create_counter("router_decisions", unit="1")
 router_failures = meter.create_counter("router_failures", unit="1")
 router_fallbacks = meter.create_counter("router_fallbacks", unit="1")
 tasks_completed_after_stale = meter.create_counter("tasks_completed_after_stale", unit="1")
+tasks_claim_lost = meter.create_counter("tasks_claim_lost", unit="1")
 
 _OMIT = object()  # sentinel: key legitimately absent — let the function's own Python default apply
 
@@ -438,10 +439,12 @@ class TaskProcessor:
 
         dynamic_fanout: DynamicFanOut | None = None
         if task.task_config is None:
-            await self.handle_dropped_task(task)
+            if not await self.handle_dropped_task(task):
+                return task
         else:
             self.mark_task_as_started(task)
-            await self.state_manager.save_task(task)
+            if not await self._claim(task):
+                return task
 
             with self.state_manager.task_in_registry(task):
                 await self.state_manager.update_task_heartbeat(task)
@@ -786,7 +789,8 @@ class TaskProcessor:
         logger.info("Task %s: redoing its post-processing; its function already succeeded.", task.id)
         fanout = _stored_to_fanout(task.pending_fanout)
         self.mark_task_as_started(task)
-        await self.state_manager.save_task(task)
+        if not await self._claim(task):
+            return task
         await self.state_manager.update_task_heartbeat(task)
         try:
             try:
@@ -1151,10 +1155,27 @@ class TaskProcessor:
             new_run=parent.dag_run_id is None,
         )
 
-    async def handle_dropped_task(self, task: Task) -> None:
+    async def handle_dropped_task(self, task: Task) -> bool:
+        """Save an unknown task ``DROPPED``, as its claim. Returns False if the claim was lost."""
         logger.error("Dropping unknown task %s v%s id=%s.", task.name, task.version, task.id)
         task.set_status(TaskStatus.DROPPED)
-        await self.state_manager.save_task(task)
+        return await self._claim(task)
+
+    async def _claim(self, task: Task) -> bool:
+        """
+        Save a popped task in its first status, but only if it is still stored ``SUBMITTED``.
+
+        If not, something claimed it first, almost always a cancel that landed after the
+        pop. The task is then left alone: it is not run, and nothing is recorded for it,
+        because whatever claimed it did that. Returns whether the claim held.
+        """
+        if await self.state_manager.claim_task(task):
+            return True
+        logger.warning(
+            "Task %s was no longer SUBMITTED when picked up (likely cancelled); skipping.", task.id
+        )
+        tasks_claim_lost.add(1, {"queue": task.queue, "task": task.name})
+        return False
 
     async def handle_system_cancelled_task(self, task: Task) -> None:
         logger.info("Task %s was cancelled.", task.id)

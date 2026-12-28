@@ -36,7 +36,8 @@ DAGNode.merge(branch_a, branch_b, into=collector)
 **Error callbacks:**
 
 Pass `on_error` to `then()` or `merge()` to submit a task when a node fails
-permanently (status `FAILED`, `CANCELLED`, `STALLED`, or `DROPPED`). The error
+permanently (status `FAILED`, after its retries). `CANCELLED`, `STALLED`,
+`DROPPED` and `CONTINUATION_FAILED` do not fire it. The error
 task receives `parent_ids=[failing_task.id]` so it can look up the failure
 details via `await get_current_task().parent_results()`.
 
@@ -908,7 +909,7 @@ def dag_run_in_progress(pending_statuses: Iterable[TaskStatus | None]) -> bool:
 
 # Outcome recorded against a run's aggregate counters when one of its tasks reaches a
 # terminal status -- "completed" for TaskStatus.COMPLETED, "failed" for any status in
-# TaskStatus.stuck_statuses() (FAILED/STALLED/CANCELLED/DROPPED).
+# TaskStatus.stuck_statuses() (FAILED/STALLED/CANCELLED/DROPPED/CONTINUATION_FAILED).
 #
 # "degraded" is not derived from a task status: it is passed explicitly by
 # StateManager.record_terminal_task for a router placeholder whose '-.->' fallback was

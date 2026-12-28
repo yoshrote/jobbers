@@ -517,7 +517,12 @@ class TaskQueueProtocol(Protocol):  # pragma: no cover
         ...
 
     async def get_next_task_id(self, queues: set[str], pop_timeout: int = 0) -> tuple[ULID, str] | None:
-        """Blocking pop from the highest-priority queue.  Returns (task_id, queue_name) or None."""
+        """
+        Blocking pop from any of the given queues.  Returns (task_id, queue_name) or None.
+
+        Within a queue, the lowest score comes out first. Which queue is popped from is
+        not prioritised: ``queues`` is a set.
+        """
         ...
 
     async def remove_from_queue(self, task_id: ULID, queue: str) -> None: ...

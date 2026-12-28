@@ -52,7 +52,8 @@ parser.add_argument(
     default=False,
     help=(
         "Cancel every task waiting in a queue, for resetting queues in development. Tasks are "
-        "taken off their queue and marked cancelled, so DAG runs record them. Stop workers first."
+        "taken off their queue and marked cancelled, so DAG runs record them. A task a worker "
+        "picks up mid-reset runs instead; stop workers first for a clean slate."
     ),
 )
 parser.add_argument(

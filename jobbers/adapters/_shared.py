@@ -1115,7 +1115,14 @@ class _SharedRedisTaskSubmitBase:
         await pipe.execute()
 
     async def get_next_task(self, queues: set[str], pop_timeout: int = 0) -> Task | None:
-        """Get the next task from the queues in order of priority."""
+        """
+        Get the next task from the given queues.
+
+        Within a queue, tasks come out in score order, lowest first: the score is the
+        submission time, so the oldest task goes first. Which queue is popped from is not
+        prioritised: ``queues`` is a set, and ``BZPOPMIN`` pops from the first non-empty
+        key in whatever order the set iterates.
+        """
         task_queues = {self.TASKS_BY_QUEUE(queue=queue) for queue in queues}
         while pop_result := await self._data_store.bzpopmin(task_queues, timeout=pop_timeout):
             queue_name, task_id_bytes, _ = cast("tuple[bytes, bytes, float]", pop_result)

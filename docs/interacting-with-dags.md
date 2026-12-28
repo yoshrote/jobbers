@@ -194,7 +194,7 @@ POST /dags/{dag_run_id}/cancel
 }
 ```
 
-`already_terminal + cancelled_immediately + signalled_running` always equals the number of tasks in the run. Pass `?verbose=true` to get a per-task breakdown instead of just the counts:
+`already_terminal + cancelled_immediately + signalled_running` always equals the number of tasks in the run. A task a worker picks up between the sweep's read and its cancel is counted as `signalled`, not `cancelled`: the cancel only applies to a task still queued or scheduled (see the race note in [interacting-with-tasks.md](interacting-with-tasks.md#3-cancelling-tasks)). Pass `?verbose=true` to get a per-task breakdown instead of just the counts:
 
 ```http
 POST /dags/{dag_run_id}/cancel?verbose=true

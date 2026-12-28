@@ -1,6 +1,6 @@
 # DAG Run Completion Tracking: How Nested Fan-Out/Fan-In Is Tracked Efficiently
 
-This document describes how Jobbers tracks DAG-run completion and fan-in state, and why it's shaped the way it is. It was motivated by nested dynamic fan-out (`DynamicFanOut.propagate_fan_in`, `--&gt;&gt;`/`--o` mermaid edges — see [dag-composition.md](dag-composition.md) and [mermaid-dag-spec.md](mermaid-dag-spec.md)), which can turn a single DAG run from a handful of tasks into thousands (arm count × nesting depth). Everything here is scoped per `dag_run_id`, so key count stays flat regardless of how wide or deeply nested a run is.
+This document describes how Jobbers tracks DAG-run completion and fan-in state, and why it's shaped the way it is. It was motivated by nested dynamic fan-out (`DynamicFanOut.propagate_fan_in`, `--&gt;&gt;`/`--o` mermaid edges — see [dag-composition.md](../../docs/dag-composition.md) and [mermaid-dag-spec.md](../../docs/mermaid-dag-spec.md)), which can turn a single DAG run from a handful of tasks into thousands (arm count × nesting depth). Everything here is scoped per `dag_run_id`, so key count stays flat regardless of how wide or deeply nested a run is.
 
 ---
 
