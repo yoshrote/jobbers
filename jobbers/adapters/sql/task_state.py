@@ -43,7 +43,7 @@ from jobbers.models.task_status import TaskStatus
 from jobbers.utils.sql_transaction import SQLTransactionBatch
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -138,7 +138,9 @@ def _row_to_task(row: Any) -> Task:
 async def _upsert_task(session: AsyncSession, row: dict[str, Any]) -> None:
     """INSERT or UPDATE a task row by id."""
     task_id = row["id"]
-    non_pk = {k: v for k, v in row.items() if k != "id"}
+    # The heartbeat is a lease, written only by the heartbeat operations: a record write
+    # from an older copy of the task must not move it.
+    non_pk = {k: v for k, v in row.items() if k not in ("id", "heartbeat_at")}
     result = await session.execute(update(tasks).where(tasks.c.id == task_id).values(**non_pk))
     if result.rowcount == 0:  # type: ignore[attr-defined]
         await session.execute(insert(tasks).values(**row))
@@ -343,6 +345,17 @@ class SQLTaskState:
         row = result.first()
         return _row_to_task(row) if row is not None else None
 
+    def stage_set_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
+        """Stage an UPDATE that sets heartbeat_at: the claim's lease."""
+        task_id_str, beat = str(task.id), task.heartbeat_at
+        assert beat is not None  # noqa: S101
+        assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
+
+        async def _set(s: AsyncSession) -> None:
+            await s.execute(update(tasks).where(tasks.c.id == task_id_str).values(heartbeat_at=beat))
+
+        pipe.add_op(_set)
+
     def stage_remove_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
         """Stage an UPDATE that clears heartbeat_at for this task."""
         task_id_str = str(task.id)
@@ -400,33 +413,6 @@ class SQLTaskState:
             if expected is None:
                 return None
             raise
-
-    async def submit_tasks_if_new(self, tasks: list[Task], *, enqueue: bool = True) -> list[Task]:
-        """
-        Submit each task whose stored row is absent or UNSUBMITTED, in one transaction.
-
-        Existing rows are read FOR UPDATE (non-SQLite), so a concurrent submitter of the
-        same task waits for this transaction and then sees it SUBMITTED. *enqueue* False
-        saves the rows only (see ``AtomicTaskStateProtocol.submit_tasks_if_new``).
-        """
-        if not tasks:
-            return []
-        pipe = self.pipeline(transaction=True)
-        fresh: list[Task] = []
-        for t in tasks:
-            current = await self.read_for_watch(pipe, t.id)
-            if current is None or current.status == TaskStatus.UNSUBMITTED:
-                fresh.append(t)
-        for t in fresh:
-            t.set_status(TaskStatus.SUBMITTED)
-            if enqueue:
-                self.stage_submit_task(pipe, t)
-            else:
-                self.stage_save(pipe, t)
-        await pipe.execute()
-        return fresh
-
-    # ── TaskStateProtocol: direct reads/writes ─────────────────────────────
 
     async def save_task(self, task: Task) -> None:
         """Persist a task directly (non-staged)."""
@@ -543,6 +529,17 @@ class SQLTaskState:
             async with session.begin():
                 await session.execute(
                     update(tasks).where(tasks.c.id == str(task.id)).values(heartbeat_at=task.heartbeat_at)
+                )
+
+    async def refresh_task_heartbeat(self, task: Task) -> None:
+        """Move heartbeat_at if the task has one; never set it on a task without (see protocol)."""
+        assert task.heartbeat_at  # noqa: S101
+        async with self._sf() as session:
+            async with session.begin():
+                await session.execute(
+                    update(tasks)
+                    .where(tasks.c.id == str(task.id), tasks.c.heartbeat_at.is_not(None))
+                    .values(heartbeat_at=task.heartbeat_at)
                 )
 
     async def remove_task_heartbeat(self, task: Task) -> None:
@@ -762,6 +759,59 @@ class SQLTaskState:
                 [fanout.fanout_id],
                 registrant=fanout.registrant,
             )
+
+    async def transact_on_records(
+        self,
+        task_ids: list[ULID],
+        plan: Callable[[list[Task | None]], Callable[[TransactionHandle], Awaitable[None]] | None],
+        *,
+        dag_run_id: ULID | None = None,
+    ) -> bool:
+        """Lock the run's anchor row and the records, read them, and stage *plan*'s writes (see protocol)."""
+        pipe = self.pipeline(transaction=True)
+        if dag_run_id is not None and self._use_for_update:
+            session = await pipe._get_session()
+            try:
+                await session.execute(
+                    select(dag_runs.c.dag_run_id)
+                    .where(dag_runs.c.dag_run_id == str(dag_run_id))
+                    .with_for_update()
+                )
+            except Exception:
+                await pipe.abort()
+                raise
+        stored = [await self.read_for_watch(pipe, t) for t in task_ids]
+        try:
+            stage = plan(stored)
+            if stage is not None:
+                await stage(pipe)
+        except Exception:
+            # The batch's session is open from the reads; a plan or staging error must
+            # close it, or the connection leaks from the pool.
+            await pipe.abort()
+            raise
+        await pipe.execute()
+        return stage is not None
+
+    async def stage_register_scope_tasks(
+        self,
+        pipe: TransactionHandle,
+        dag_run_id: ULID,
+        scope_id: ULID,
+        task_ids: list[ULID],
+        *,
+        registrant: ULID | None,
+    ) -> None:
+        """Stage ``register_scope_tasks`` into *pipe*'s transaction (see AtomicTaskStateProtocol)."""
+        if not task_ids and registrant is None:
+            return
+        assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
+        ids = list(task_ids)
+
+        async def _register(s: AsyncSession) -> None:
+            await self._register_in_session(s, dag_run_id, scope_id, ids, registrant=registrant)
+
+        pipe.add_op(_register)
 
     async def register_scope_tasks(
         self,

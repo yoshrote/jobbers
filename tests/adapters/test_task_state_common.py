@@ -96,40 +96,61 @@ async def test_continuation_fields_round_trip(task_adapter):
     assert cleared.pending_fanout is None
 
 
-# ── submit_tasks_if_new ───────────────────────────────────────────────────────
+# ── transact_on_records ───────────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_submit_tasks_if_new_submits_only_absent_and_unsubmitted_tasks(task_adapter):
-    """A task already submitted -- or run -- is left exactly as stored; the rest are submitted and queued."""
+async def test_transact_on_records_gives_plan_the_stored_records_and_commits_what_it_stages(task_adapter):
+    """``plan`` sees each record (None if absent), in order; what it stages commits together."""
     state, _ = task_adapter
-    presaved = make_task(ULID2, status=TaskStatus.UNSUBMITTED)
-    done = make_task(ULID3, status=TaskStatus.COMPLETED)
-    await state.save_task(presaved)
-    await state.save_task(done)
+    await state.save_task(make_task(ULID2, status=TaskStatus.COMPLETED))
+    seen: list[list[Task | None]] = []
 
-    submitted = await state.submit_tasks_if_new(
-        [
-            make_task(ULID1, status=TaskStatus.UNSUBMITTED),
-            presaved,
-            make_task(ULID3, status=TaskStatus.UNSUBMITTED),
-        ]
-    )
+    def plan(stored: list[Task | None]):
+        seen.append(stored)
 
-    assert [t.id for t in submitted] == [ULID1, ULID2]
-    for tid in (ULID1, ULID2):
-        loaded = await state.get_task(tid)
-        assert loaded is not None
-        assert loaded.status == TaskStatus.SUBMITTED
-    untouched = await state.get_task(ULID3)
-    assert untouched is not None
-    assert untouched.status == TaskStatus.COMPLETED
-    queued = {
-        t.id for t in await state.get_all_tasks(TaskPagination(queue="default", status=TaskStatus.SUBMITTED))
-    }
-    assert queued == {ULID1, ULID2}
+        async def stage(pipe) -> None:
+            state.stage_save(pipe, make_task(ULID1, status=TaskStatus.UNSUBMITTED))
+            state.stage_save(pipe, make_task(ULID3, status=TaskStatus.UNSUBMITTED))
 
-    assert await state.submit_tasks_if_new([make_task(ULID1, status=TaskStatus.UNSUBMITTED)]) == []
+        return stage
+
+    assert await state.transact_on_records([ULID1, ULID2], plan) is True
+
+    assert [None if t is None else t.status for t in seen[-1]] == [None, TaskStatus.COMPLETED]
+    assert (await state.get_task(ULID1)) is not None
+    assert (await state.get_task(ULID3)) is not None
+
+
+@pytest.mark.asyncio
+async def test_transact_on_records_writes_nothing_when_plan_declines(task_adapter):
+    """A plan that returns None commits nothing and the call reports it."""
+    state, _ = task_adapter
+
+    assert await state.transact_on_records([ULID1], lambda stored: None) is False
+    assert await state.get_task(ULID1) is None
+
+
+@pytest.mark.asyncio
+async def test_staged_scope_registration_commits_with_the_records(task_adapter):
+    """``stage_register_scope_tasks`` registers members pending in the same transaction."""
+    state, _ = task_adapter
+    dag_run_id, scope_id = ULID(), ULID()
+    member = make_task(ULID1, status=TaskStatus.UNSUBMITTED)
+
+    def plan(stored: list[Task | None]):
+        async def stage(pipe) -> None:
+            await state.stage_register_scope_tasks(pipe, dag_run_id, scope_id, [ULID1], registrant=ULID2)
+            state.stage_save(pipe, member)
+
+        return stage
+
+    assert await state.transact_on_records([ULID1], plan, dag_run_id=dag_run_id) is True
+
+    # Registered pending: its close finds it a member, and the registrant's mark means
+    # the registrant is not reported as a terminal when it closes.
+    closed = await state.close_scope_task(dag_run_id, scope_id, ULID1, terminal_id=ULID1)
+    assert closed.remaining == 0
 
 
 # ── get_all_tasks ─────────────────────────────────────────────────────────────

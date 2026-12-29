@@ -146,6 +146,11 @@ class DummyTaskState:
         assert task.heartbeat_at is not None
         self._heartbeats[task.id] = task.heartbeat_at.timestamp()
 
+    async def refresh_task_heartbeat(self, task: Task) -> None:
+        assert task.heartbeat_at is not None
+        if task.id in self._heartbeats:
+            self._heartbeats[task.id] = task.heartbeat_at.timestamp()
+
     async def remove_task_heartbeat(self, task: Task) -> None:
         self._heartbeats.pop(task.id, None)
 
@@ -314,6 +319,13 @@ class AtomicDummyTaskState(DummyTaskState):
         pipe.zrem(self.TASKS_BY_QUEUE(queue=task.queue), bytes(task.id))  # type: ignore[union-attr]
         pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))  # type: ignore[union-attr]
 
+    def stage_set_heartbeat(self, pipe: object, task: Task) -> None:
+        assert task.heartbeat_at is not None
+        pipe.zadd(  # type: ignore[union-attr]
+            self.HEARTBEAT_SCORES(queue=task.queue), {bytes(task.id): task.heartbeat_at.timestamp()}
+        )
+        self._heartbeats[task.id] = task.heartbeat_at.timestamp()
+
     def stage_remove_heartbeat(self, pipe: object, task: Task) -> None:
         pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))  # type: ignore[union-attr]
         self._heartbeats.pop(task.id, None)
@@ -374,19 +386,21 @@ class AtomicDummyTaskState(DummyTaskState):
     ) -> None:
         self.scope_calls.append(("init_fanout", dag_run_id, fanout))
 
-    async def submit_tasks_if_new(self, tasks: list[Task], *, enqueue: bool = True) -> list[Task]:
-        fresh = [
-            t for t in tasks if (cur := self._store.get(t.id)) is None or cur.status == TaskStatus.UNSUBMITTED
-        ]
+    async def transact_on_records(
+        self, task_ids: list[ULID], plan: object, *, dag_run_id: ULID | None = None
+    ) -> bool:
+        stage = plan([self._store.get(t) for t in task_ids])  # type: ignore[operator]
+        if stage is None:
+            return False
         pipe = self._data_store.pipeline(transaction=True)  # type: ignore[union-attr]
-        for t in fresh:
-            t.set_status(TaskStatus.SUBMITTED)
-            if enqueue:
-                self.stage_submit_task(pipe, t)
-            else:
-                self.stage_save(pipe, t)
+        await stage(pipe)
         await pipe.execute()
-        return fresh
+        return True
+
+    async def stage_register_scope_tasks(
+        self, pipe: object, dag_run_id: ULID, scope_id: ULID, task_ids: list[ULID], *, registrant: ULID | None
+    ) -> None:
+        await self.register_scope_tasks(dag_run_id, scope_id, task_ids, registrant=registrant)
 
     def stage_register_dag_run_task(
         self, pipe: object, dag_run_id: ULID, task_id: ULID, *, closed: bool

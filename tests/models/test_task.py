@@ -189,7 +189,7 @@ async def test_heartbeat_sets_heartbeat_at_and_calls_adapter():
     task._adapter = mock_adapter
     await task.heartbeat()
     assert task.heartbeat_at is not None
-    mock_adapter.update_task_heartbeat.assert_awaited_once_with(task)
+    mock_adapter.refresh_task_heartbeat.assert_awaited_once_with(task)
 
 
 # ── set_status ────────────────────────────────────────────────────────────────

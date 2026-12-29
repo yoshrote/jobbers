@@ -239,12 +239,12 @@ A worker can also die *during* post-processing (SIGTERM, out of memory, a lost h
 
 Before it gets that far, the worker retries the post-processing itself: three attempts in all, about 0.2s and then 1s apart, each retry a redo as described below. A brief store error is usually absorbed there, with no resume needed; each retry is counted in the `continuation_retries` metric. Only when every attempt has failed does the task end `CONTINUATION_FAILED`.
 
-The redo skips whatever the failed attempt already did, so nothing runs twice:
+Every step of the post-processing is safe to repeat, so a redo does what the failed attempt did not, and nothing runs twice. That holds even when two attempts run at once (a frozen continuation's worker can still be running when a resume's redo starts):
 
-- A successor, router choice or collector that is already submitted (its record is anything but absent or `UNSUBMITTED`) is left alone, even if it has run since. The check and the submit are one transaction.
-- A fan-out is dispatched in one transaction (arm joins, the collector's pre-saved record, the fan-out's tracking and the arms), so it is either wholly dispatched or not at all. If the collector's record exists, the redo skips it.
-- A router whose first attempt failed into a `jobbers__rerun_router` placeholder is left to the placeholder. Otherwise the router runs again; it is pure, so on the same results it picks the same candidate.
-- A join this task already reported to, or a fan-out whose last arm this task closed, is submitted if it is due and nobody submitted it. Those reports can't be repeated, so the redo asks whether all predecessors have reported, or whether every arm has closed.
+- A successor, router choice or collector that is already submitted (its record is anything but absent or `UNSUBMITTED`) is left alone, even if it has run since. The check and the submit are one transaction, and so is initialising the joins inside a router's chosen branch, which happens only when the choice is new.
+- A fan-out is dispatched in one transaction (arm joins, the collector's pre-saved record, the fan-out's tracking and the arms), so it is either wholly dispatched or not at all. If the collector's record exists, nothing is dispatched; the check is part of the same transaction.
+- A router that failed into a `jobbers__rerun_router` placeholder is left to the placeholder. Otherwise the router runs again; it is pure, so on the same results it picks the same candidate.
+- A join this task already reported to, or a fan-out whose last arm this task closed, is submitted if it is due and nobody submitted it. Those reports can't be repeated, so a report that finds itself already counted asks whether all predecessors have reported, or whether every arm has closed.
 
 A redo whose post-processing fails again ends `CONTINUATION_FAILED` again, still without calling the function. A task with `dead_letter_policy=SAVE` also lands in the DLQ; resubmitting it from there redoes the continuation the same way.
 

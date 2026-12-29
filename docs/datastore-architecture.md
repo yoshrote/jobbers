@@ -45,7 +45,7 @@ The Atomic sub-protocols extend their base protocols with pipeline staging metho
 
 | Base protocol | Atomic extension | Adds |
 | --- | --- | --- |
-| `TaskStateProtocol` | `AtomicTaskStateProtocol` | `pipeline()`, `stage_save()`, `stage_requeue()`, `stage_submit_task()`, `stage_remove_from_queue()`, `stage_remove_heartbeat()`, `stage_reopen_scope_task()`, `stage_forget_dag_run_task_outcomes()`, `stage_init_fan_in()`, `stage_init_fanout()`, `read_for_watch()`, `submit_tasks_if_new()`, `atomic_save_if_status()` |
+| `TaskStateProtocol` | `AtomicTaskStateProtocol` | `pipeline()`, `stage_save()`, `stage_requeue()`, `stage_submit_task()`, `stage_remove_from_queue()`, `stage_set_heartbeat()`, `stage_remove_heartbeat()`, `stage_reopen_scope_task()`, `stage_forget_dag_run_task_outcomes()`, `stage_init_fan_in()`, `stage_init_fanout()`, `stage_register_scope_tasks()`, `read_for_watch()`, `transact_on_records()`, `atomic_save_if_status()` |
 | `TaskSchedulerProtocol` | `AtomicTaskSchedulerProtocol` | `pipeline()`, `stage_add()`, `stage_remove()` |
 | `DeadQueueProtocol` | `AtomicDeadQueueProtocol` | `backend_key`, `pipeline()` |
 | `CronDAGSchedulerProtocol` | `AtomicCronDAGSchedulerProtocol` | `backend_key`, `pipeline()`, `stage_reschedule()`, `stage_set_active_run()`, `stage_clear_active_run()` |
@@ -108,7 +108,9 @@ Saga mode makes the following consistency tradeoffs explicit:
 | --- | --- |
 | `save_task` / `get_task` | `INSERT OR REPLACE` / `SELECT` on a tasks table |
 | `atomic_save_if_status` | `SELECT ... FOR UPDATE`, then the upsert and the staged writes, in one transaction |
-| `update_task_heartbeat` | `UPDATE tasks SET heartbeat_at = ?` |
+| `stage_set_heartbeat` (the claim's lease) / `update_task_heartbeat` | `UPDATE tasks SET heartbeat_at = ?` |
+| `refresh_task_heartbeat` (a worker's beat) | `UPDATE tasks SET heartbeat_at = ? WHERE heartbeat_at IS NOT NULL` |
+| `transact_on_records` | `SELECT ... FOR UPDATE` on the run's `dag_runs` row and the task rows, then the staged writes, in one transaction |
 | `remove_task_heartbeat` / `stage_remove_heartbeat` | `UPDATE tasks SET heartbeat_at = NULL` |
 | `init_fan_in` / `fan_in_complete` | Fan-in table with savepoint-protected INSERT |
 | `get_stale_tasks` | `SELECT ... WHERE heartbeat_at < ?` |

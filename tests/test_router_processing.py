@@ -811,7 +811,13 @@ async def test_resuming_a_per_item_placeholder_redrives_the_whole_fanout(state_m
         return RouteTo("process_record", queue="us" if item["region"] == "bad" else item["region"])
 
     monkeypatch.setattr(db, "get_state_manager", lambda: state_manager_real_ta)
-    result = await rerun_router(**placeholder.parameters)
+    # Run as the placeholder itself, as a worker would: its id is the per-item router's,
+    # which is what tells the re-drive the placeholder is not a sign the fan-out was abandoned.
+    token = _current_task.set(placeholder)
+    try:
+        result = await rerun_router(**placeholder.parameters)
+    finally:
+        _current_task.reset(token)
     # `routed` is a task id in simple mode and there is no single task here, so the
     # per-item path reports the mode and leaves `routed` None rather than overloading it.
     assert result["routed"] is None

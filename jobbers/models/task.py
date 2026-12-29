@@ -290,7 +290,7 @@ class Task(BaseModel):
             scope_id=self.scope_id,
         )
 
-    async def generate_callbacks(self, ta: "TaskStateProtocol", *, redo: bool = False) -> list[Self]:
+    async def generate_callbacks(self, ta: "TaskStateProtocol") -> list[Self]:
         """
         Generate tasks to submit after this task completes.
 
@@ -301,11 +301,11 @@ class Task(BaseModel):
         `parent_ids` is populated from the permanent fan-in members set.
 
         Returns -1 from `fan_in_complete` when the ID was not a member (already
-        processed or key expired); in that case the collector is not submitted -- unless
-        *redo* is set (post-processing being redone after CONTINUATION_FAILED). Then the
-        -1 may be this task's own report from the failed attempt, whose join submission
-        was lost, so the join is returned if none of its predecessors is still pending.
-        Submitting it leaves it alone if it was already submitted (``submit_tasks_batch``).
+        processed or key expired). The -1 may be this task's own report from another
+        attempt of the same post-processing (a failed one, or one still running beside a
+        redo), whose join submission may have been lost, so the join is returned if none
+        of its predecessors is still pending. Submitting it leaves it alone if it was
+        already submitted (``StateManager.spawn``).
 
         A `FanInCallback` here is always an explicit join (`A --> J; B --> J`). A fan-out's
         collector is not reached this way: it waits on the fan-out's arm instances, and
@@ -327,7 +327,7 @@ class Task(BaseModel):
                             "submit_dag()/dispatch_cron_dag() or dynamic fan-out, which assign one."
                         )
                     remaining = await ta.fan_in_complete(self.dag_run_id, cb.fan_in_key, self.id)
-                    if remaining == -1 and redo:
+                    if remaining == -1:
                         due = await ta.get_fan_in_remaining(self.dag_run_id, cb.fan_in_key)
                         remaining = 0 if due == 0 else -1
                     if remaining == 0:
@@ -386,7 +386,7 @@ class Task(BaseModel):
         if self._adapter is None:
             raise RuntimeError("Task adapter not injected — set task._adapter before running")
         self.heartbeat_at = dt.datetime.now(dt.UTC)
-        await self._adapter.update_task_heartbeat(self)
+        await self._adapter.refresh_task_heartbeat(self)
 
     async def parent_results(self) -> dict[ULID, dict[Any, Any]]:
         """

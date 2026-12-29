@@ -169,13 +169,13 @@ async def test_a_redone_continuation_enqueues_what_it_submits(sm, monkeypatch):
     Batch submits save the records without queue entries and enqueue after.
 
     The first attempt's successor submit fails, so the task ends CONTINUATION_FAILED; the
-    resume's redo goes through ``submit_tasks_if_new(enqueue=False)``.
+    resume's redo goes through ``StateManager.spawn``, whose queue entries follow the commit.
     """
     monkeypatch.setattr("jobbers.task_processor.CONTINUATION_ATTEMPTS", 1)
     dag_run_id, (root,) = await sm.submit_dag(
         *parse_mermaid_dag('flowchart TD\n    A["work"] --> B["next"]'), name="t"
     )
-    submit = sm.submit_tasks_batch
+    submit = sm.spawn
     calls = 0
 
     async def _fail_first(*args: Any, **kwargs: Any) -> list[Task]:
@@ -185,7 +185,7 @@ async def test_a_redone_continuation_enqueues_what_it_submits(sm, monkeypatch):
             raise ConnectionError("store down")
         return await submit(*args, **kwargs)
 
-    monkeypatch.setattr(sm, "submit_tasks_batch", _fail_first)
+    monkeypatch.setattr(sm, "spawn", _fail_first)
     await _drain(sm)
     assert (await _stored(sm, root.id)).status == TaskStatus.CONTINUATION_FAILED
 

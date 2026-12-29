@@ -1063,19 +1063,27 @@ async def test_atomic_save_if_status_applies_on_retry_when_the_check_still_holds
 
 
 @pytest.mark.asyncio
-async def test_submit_tasks_if_new_skips_a_task_submitted_concurrently(redis_task_adapter):
-    """A task another client submits between the read and the commit is not submitted twice."""
+async def test_transact_on_records_replans_from_a_fresh_read_after_a_concurrent_write(redis_task_adapter):
+    """A record another client writes between the read and the commit makes ``plan`` run again on it."""
     state, _ = redis_task_adapter
     other = make_task(task_id=ULID2, status=TaskStatus.SUBMITTED)
     patcher, calls = await _write_during_first_read(state, ULID1, lambda: state.save_task(other))
+    plans: list[list[TaskStatus | None]] = []
+
+    def plan(stored):
+        plans.append([None if t is None else t.status for t in stored])
+
+        async def stage(pipe) -> None:
+            for task_id, cur in zip((ULID1, ULID2), stored, strict=True):
+                if cur is None:
+                    state.stage_save(pipe, make_task(task_id=task_id, status=TaskStatus.UNSUBMITTED))
+
+        return stage
 
     with patcher:
-        fresh = await state.submit_tasks_if_new(
-            [
-                make_task(status=TaskStatus.UNSUBMITTED),
-                make_task(task_id=ULID2, status=TaskStatus.UNSUBMITTED),
-            ]
-        )
+        assert await state.transact_on_records([ULID1, ULID2], plan) is True
 
-    assert [t.id for t in fresh] == [ULID1]
-    assert calls() > 2  # the first attempt read both tasks, then reran
+    # The write landed after the WATCH: the first EXEC aborted and plan ran again.
+    assert plans == [[None, TaskStatus.SUBMITTED], [None, TaskStatus.SUBMITTED]]
+    assert (await state.get_task(ULID2)).status == TaskStatus.SUBMITTED
+    assert calls() > 2  # the first attempt read both records, then reran

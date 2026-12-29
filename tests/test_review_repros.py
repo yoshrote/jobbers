@@ -58,8 +58,7 @@ async def _cleaner_stalls(sm, task_id: ULID) -> None:
     assert stored is not None
     stored.set_status(TaskStatus.STALLED)
     assert await sm._mark_task_stale(stored, needs_dlq=False, now=dt.datetime.now(dt.UTC))
-    if stored.dag_run_id is not None:
-        await sm.record_dag_run_task_terminal(stored)
+    # The stall's transition records the run outcome in the same transaction.
 
 
 @pytest.fixture(autouse=True)
@@ -190,7 +189,7 @@ async def test_rerunning_a_simple_router_twice_does_not_resubmit_its_choice(sm):
     dag_run_id, placeholder_id = await _halt_then_resume(sm, SIMPLE_ROUTER, "route_it", "fast")
 
     # The rerun submits `fast`, then a SIGTERM stops the worker before the rerun is saved.
-    with _sigterm_after(sm, "submit_in_scope"), pytest.raises(asyncio.CancelledError):
+    with _sigterm_after(sm, "spawn"), pytest.raises(asyncio.CancelledError):
         await _run(sm, placeholder_id)
     assert (await _get(sm, placeholder_id)).status == TaskStatus.STALLED
     (fast,) = (await _by_name(sm, dag_run_id))["fast"]

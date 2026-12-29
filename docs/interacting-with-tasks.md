@@ -176,7 +176,7 @@ Tasks with `dead_letter_policy=DeadLetterPolicy.SAVE` are written to the dead le
 
 > **DAG tasks:** a task that is part of a DAG run is retried the way [resuming the run](interacting-with-dags.md#4-resuming-dag-runs) retries it: from its stored record (not the DLQ's copy), with its fan-out arm reopened and its failure taken off the run's status. Only the tasks you resubmit are retried; `POST /dags/{dag_run_id}/resume` retries every stuck task in the run. An entry whose task is no longer stuck is removed from the DLQ and not resubmitted. One whose task no longer exists (its run was aged out) is kept and not resubmitted. Neither appears in the response's `tasks`.
 
-> **Standalone tasks** are also decided by their stored record: stuck, resubmitted (compare-and-set, so two resubmits of one entry requeue it once); no longer stuck, the entry is stale and removed; no record left, resubmitted from the DLQ's copy.
+> **Standalone tasks** are also decided by their stored record: stuck, resubmitted (compare-and-set, so two resubmits of one entry requeue it once); no longer stuck, the entry is stale and removed; no record left, resubmitted from the DLQ's copy, but only while the record is still absent, so two resubmits racing on one entry never reset a task a worker has started.
 
 ### Browse the DLQ
 

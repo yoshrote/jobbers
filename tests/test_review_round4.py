@@ -167,7 +167,8 @@ async def test_a_heartbeat_between_the_cleaners_read_and_write_keeps_the_task(sm
     async def _beat_first(stale: Task, needs_dlq: bool, now: dt.datetime) -> bool:
         live = await _get(sm, stale.id)
         live.heartbeat_at = dt.datetime.now(dt.UTC)
-        await sm.update_task_heartbeat(live)  # the worker heartbeats after the Cleaner's read
+        live.heartbeat_at = dt.datetime.now(dt.UTC)
+        await sm.task_state.update_task_heartbeat(live)  # the worker heartbeats after the Cleaner's read
         return await original(stale, needs_dlq, now)
 
     monkeypatch.setattr(sm, "_mark_task_stale", _beat_first)
@@ -266,7 +267,8 @@ async def test_a_task_put_back_after_its_worker_died_keeps_no_heartbeat(sm):
     claiming = (await _pop(sm)).model_copy(deep=True)
     claiming.set_status(TaskStatus.STARTED)
     claiming.heartbeat_at = dt.datetime.now(dt.UTC)
-    await sm.update_task_heartbeat(claiming)  # the claim's first write; the worker dies here
+    claiming.heartbeat_at = dt.datetime.now(dt.UTC)
+    await sm.task_state.update_task_heartbeat(claiming)  # the claim's first write; the worker dies here
 
     await sm.clean(unclaimed_task_age=NOW)
 

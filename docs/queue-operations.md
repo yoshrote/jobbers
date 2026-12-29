@@ -131,8 +131,8 @@ Rejected submissions surface as `TaskRateLimitedError` → HTTP 429. The caller 
 expected to retry; nothing is queued.
 
 Adding a rate limit to a queue that DAGs start on makes any **multi-root** DAG starting
-there unsubmittable (HTTP 400): its roots would be admitted one at a time, so some could
-run while the rest were rejected. Check for such DAGs first, and give them a single
+there unsubmittable (HTTP 400): a rate limit admits one submission at a time, so some
+roots could run while the rest were rejected. Check for such DAGs first, and give them a single
 starting task on the queue (see
 [Rate limits and DAGs](resource-management.md#rate-limits-and-dags)).
 

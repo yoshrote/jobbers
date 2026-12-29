@@ -33,7 +33,7 @@ from typing_extensions import Protocol
 
 if TYPE_CHECKING:
     import datetime as dt
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
     from typing import Any
 
     from ulid import ULID
@@ -302,7 +302,21 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     async def get_all_tasks(self, pagination: TaskPagination) -> list[Task]: ...
 
     # Heartbeat
-    async def update_task_heartbeat(self, task: Task) -> None: ...
+    async def update_task_heartbeat(self, task: Task) -> None:
+        """Write *task*'s heartbeat as given, creating it if absent: for tests and tooling."""
+        ...
+
+    async def refresh_task_heartbeat(self, task: Task) -> None:
+        """
+        Move *task*'s heartbeat to ``task.heartbeat_at`` if it has one; never create one.
+
+        The heartbeat is a lease: created by the claim, in the claim's own transaction
+        (``AtomicTaskStateProtocol.stage_set_heartbeat``), and removed by the write that
+        ends the attempt. A running task's beats only refresh it, so a beat that lands
+        after the task left ``STARTED`` cannot leave an entry behind.
+        """
+        ...
+
     async def remove_task_heartbeat(self, task: Task) -> None: ...
 
     # Fan-in tracking (scoped per DAG run — consolidated into per-run structures on
@@ -626,6 +640,10 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         """Stage ``forget_dag_run_task_outcomes`` onto *pipe* (no execute)."""
         ...
 
+    def stage_set_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
+        """Stage writing *task*'s heartbeat (``task.heartbeat_at``): the claim's lease."""
+        ...
+
     def stage_remove_heartbeat(self, pipe: TransactionHandle, task: Task) -> None: ...
     def stage_reopen_scope_task(
         self, pipe: TransactionHandle, dag_run_id: ULID, scope_id: ULID, task_id: ULID
@@ -652,25 +670,44 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         """Stage ``init_fanout`` onto *pipe*, so a fan-out is recorded in the same transaction as its arms."""
         ...
 
-    async def submit_tasks_if_new(self, tasks: list[Task], *, enqueue: bool = True) -> list[Task]:
+    async def transact_on_records(
+        self,
+        task_ids: list[ULID],
+        plan: Callable[[list[Task | None]], Callable[[TransactionHandle], Awaitable[None]] | None],
+        *,
+        dag_run_id: ULID | None = None,
+    ) -> bool:
         """
-        Submit, in one transaction, each of *tasks* whose stored record is absent or ``UNSUBMITTED``.
+        Read *task_ids*' stored records under a guard, and commit what *plan* stages only if none changed.
 
-        *enqueue* False saves the records (``SUBMITTED``) without their queue entries, for
-        a queue that does not share this transaction: the caller enqueues the returned
-        tasks after the commit.
+        ``plan(stored)`` gets the records (None for an absent one), in order, and returns
+        None to write nothing, or an async function that stages the writes into the
+        transaction. Returns whether a transaction committed.
 
-        Every other task is left exactly as stored: it was already submitted, and may have
-        run. Returns the tasks it submitted (set to ``SUBMITTED``). This is what makes a
-        redone post-processing safe: successors with pre-assigned ids that the first
-        attempt submitted are not run twice. A pre-saved fan-out collector is
-        ``UNSUBMITTED`` until its fan-out finishes, so it counts as new.
+        This is the one primitive behind ``StateManager.spawn``: deciding from the stored
+        records what to create, and creating it, are one step, so two writers of the same
+        records (a first attempt and a resume's redo of the same post-processing) cannot
+        both act on a read the other has made stale.
 
-        Locking strategy: WATCH/MULTI on the task records (Redis) or SELECT FOR UPDATE
-        (SQL). SQL cannot lock a row that does not exist yet, so two concurrent calls
-        submitting the same brand-new id can both submit it; redone post-processing only
-        races itself when two predecessors of one join are both being redone at once.
+        Locking strategy: Redis WATCHes the records and reruns ``plan`` from a fresh read
+        when one changes before EXEC (``plan`` must therefore be safe to call again). SQL
+        reads the rows FOR UPDATE and, given *dag_run_id*, first locks the run's
+        ``dag_runs`` anchor row: an absent row cannot be locked, so the anchor is what
+        serialises two creators of a task that does not exist yet. (SQLite has no FOR
+        UPDATE; its writers are serialised by the database lock.)
         """
+        ...
+
+    async def stage_register_scope_tasks(
+        self,
+        pipe: TransactionHandle,
+        dag_run_id: ULID,
+        scope_id: ULID,
+        task_ids: list[ULID],
+        *,
+        registrant: ULID | None,
+    ) -> None:
+        """Stage ``register_scope_tasks`` into *pipe*'s transaction (see TaskStateProtocol)."""
         ...
 
     async def atomic_save_if_status(

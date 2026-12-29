@@ -1058,7 +1058,6 @@ async def test_handle_dynamic_fanout_submits_children_and_presaves_collector():
 
     state_manager = _make_state_manager()
     state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
     state_manager.submit_task = AsyncMock()
     state_manager.get_queue_config = AsyncMock(return_value=None)
 
@@ -1117,12 +1116,11 @@ async def test_handle_dynamic_fanout_no_children_submits_collector_immediately()
     await processor._handle_dynamic_fanout(parent, fanout)
 
     state_manager.init_fan_in.assert_not_called()
-    state_manager.init_fanout.assert_not_awaited()
-    state_manager.submit_in_scope.assert_awaited_once()
-    (submitted,) = state_manager.submit_in_scope.call_args.args[0]
+    state_manager.spawn.assert_awaited_once()
+    (submitted,) = state_manager.spawn.call_args.args[0]
     assert submitted.id == collector.id
     assert submitted.dag_run_id == dag_run_id
-    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id}
+    assert state_manager.spawn.call_args.kwargs == {"registrant": parent.id, "markers": ()}
 
 
 @pytest.mark.asyncio
@@ -1151,7 +1149,6 @@ async def test_handle_dynamic_fanout_multi_step_arms_are_not_wired_to_the_collec
 
     state_manager = _make_state_manager()
     state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
     state_manager.get_queue_config = AsyncMock(return_value=None)
 
     processor = TaskProcessor(state_manager)
@@ -1193,7 +1190,6 @@ async def test_handle_dynamic_fanout_arm_with_static_diamond_inits_its_join():
 
     state_manager = _make_state_manager()
     state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
     state_manager.get_queue_config = AsyncMock(return_value=None)
 
     processor = TaskProcessor(state_manager)
@@ -1262,7 +1258,6 @@ async def test_handle_declarative_fanout_arm_with_internal_fan_in_inits_its_join
 
     state_manager = _make_state_manager()
     state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
     state_manager.submit_tasks_batch = AsyncMock()
     state_manager.get_queue_config = AsyncMock(return_value=None)
 
@@ -1376,7 +1371,6 @@ async def test_handle_declarative_fanout_preserves_nested_dispatch_on_arm_task()
 
     state_manager = _make_state_manager()
     state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
     state_manager.submit_tasks_batch = AsyncMock()
     state_manager.get_queue_config = AsyncMock(return_value=None)
 
@@ -1647,7 +1641,7 @@ async def test_post_process_with_dynamic_fanout_calls_handle_dynamic_fanout():
     with patch.object(processor, "_handle_dynamic_fanout", new_callable=AsyncMock) as mock_fanout:
         await processor.post_process(parent, dynamic_fanout=fanout)
 
-    mock_fanout.assert_awaited_once_with(parent, fanout, redo=False)
+    mock_fanout.assert_awaited_once_with(parent, fanout)
 
 
 @pytest.mark.asyncio
@@ -1889,7 +1883,6 @@ async def test_handle_success_with_cron_id_uses_complete_task():
     processor = TaskProcessor(state_manager)
     await processor.handle_success(task)
 
-    state_manager.save_task.assert_not_awaited()
     state_manager.complete_task.assert_awaited_once_with(task)
     assert task.status == TaskStatus.COMPLETED
 

@@ -413,8 +413,11 @@ class SharedTaskAdapterMixin(ABC):
         heartbeat_score: float | None = await self.data_store.zscore(
             self.HEARTBEAT_SCORES(queue=task.queue), bytes(task_id)
         )
-        if heartbeat_score is not None:
-            task.heartbeat_at = dt.datetime.fromtimestamp(heartbeat_score, dt.UTC)
+        # The heartbeat is the lease in the heartbeat set, never the copy a record write
+        # carried: a finished task's record would otherwise show its last beat.
+        task.heartbeat_at = (
+            None if heartbeat_score is None else dt.datetime.fromtimestamp(heartbeat_score, dt.UTC)
+        )
         return task
 
     async def read_for_watch(self, pipe: TransactionHandle, task_id: ULID) -> Task | None:
@@ -479,51 +482,32 @@ class SharedTaskAdapterMixin(ABC):
             keys.append(heartbeats)
         return await self._watched_transaction(keys, plan)
 
-    async def submit_tasks_if_new(self, tasks: list[Task], *, enqueue: bool = True) -> list[Task]:
-        """
-        Submit each task whose stored record is absent or UNSUBMITTED, in one MULTI/EXEC.
+    async def transact_on_records(
+        self,
+        task_ids: list[ULID],
+        plan: Callable[[list[Task | None]], Callable[[TransactionHandle], Awaitable[None]] | None],
+        *,
+        dag_run_id: ULID | None = None,
+    ) -> bool:
+        """WATCH the records, read them, and stage *plan*'s writes after MULTI (see protocol)."""
 
-        The records are WATCHed while they are read, so a task another client submits in
-        between makes the transaction retry rather than submit it a second time. *enqueue*
-        False saves the records only (see ``AtomicTaskStateProtocol.submit_tasks_if_new``).
-        """
-        if not tasks:
-            return []
-        fresh: list[Task] = []
+        async def watched(pipe: Pipeline) -> Callable[[Pipeline], Awaitable[None]] | None:
+            return plan([await self.read_for_watch(pipe, t) for t in task_ids])
 
-        async def plan(pipe: Pipeline) -> Callable[[Pipeline], None] | None:
-            fresh.clear()
-            for t in tasks:
-                current = await self.read_for_watch(pipe, t.id)
-                if current is None or current.status == TaskStatus.UNSUBMITTED:
-                    fresh.append(t)
-            if not fresh:
-                return None
-
-            def stage(p: Pipeline) -> None:
-                for t in fresh:
-                    t.set_status(TaskStatus.SUBMITTED)
-                    if enqueue:
-                        self.stage_submit_task(p, t)
-                    else:
-                        self.stage_save(p, t)
-
-            return stage
-
-        applied = await self._watched_transaction([self.TASK_DETAILS(task_id=t.id) for t in tasks], plan)
-        return fresh if applied is not None else []
+        keys = [self.TASK_DETAILS(task_id=t) for t in task_ids]
+        return await self._watched_transaction(keys, watched) is not None
 
     async def _watched_transaction(
         self,
         keys: list[str],
-        plan: Callable[[Pipeline], Awaitable[Callable[[Pipeline], None] | None]],
+        plan: Callable[[Pipeline], Awaitable[Callable[[Pipeline], Awaitable[None] | None] | None]],
     ) -> list[Any] | None:
         """
         Run an optimistic WATCH/MULTI/EXEC transaction over *keys*, retrying on ``WatchError``.
 
         ``plan(pipe)`` reads under WATCH (``read_for_watch``) and returns either None, to
-        abandon the transaction, or a function that stages its writes once MULTI has
-        begun. A concurrent write to any watched key between the read and the EXEC makes
+        abandon the transaction, or a function (sync, or async for a staged script) that
+        stages its writes once MULTI has begun. A concurrent write to any watched key between the read and the EXEC makes
         the whole attempt rerun from the read, so every check ``plan`` makes holds at
         commit. Returns the EXEC results, or None if ``plan`` abandoned.
         """
@@ -535,7 +519,9 @@ class SharedTaskAdapterMixin(ABC):
                     await pipe.unwatch()  # type: ignore[no-untyped-call]
                     return None
                 pipe.multi()  # type: ignore[no-untyped-call]
-                stage(pipe)
+                staged = stage(pipe)
+                if staged is not None:
+                    await staged
                 try:
                     return await pipe.execute()
                 except WatchError:
@@ -730,6 +716,19 @@ class SharedTaskAdapterMixin(ABC):
         p.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
         p.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
 
+    def stage_set_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
+        """Queue ZADD heartbeat-scores onto pipe: the claim's lease (no execute)."""
+        assert task.heartbeat_at  # noqa: S101
+        p: Any = pipe
+        p.zadd(self.HEARTBEAT_SCORES(queue=task.queue), {bytes(task.id): task.heartbeat_at.timestamp()})
+
+    async def refresh_task_heartbeat(self, task: Task) -> None:
+        """Move the task's heartbeat score if it has one (ZADD XX): a beat never creates the lease."""
+        assert task.heartbeat_at  # noqa: S101
+        await self.data_store.zadd(
+            self.HEARTBEAT_SCORES(queue=task.queue), {bytes(task.id): task.heartbeat_at.timestamp()}, xx=True
+        )
+
     def stage_remove_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
         """Queue ZREM heartbeat-scores command onto pipe (no execute)."""
         p: Any = pipe
@@ -767,8 +766,7 @@ class SharedTaskAdapterMixin(ABC):
             pipe.zscore(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
         scores = await pipe.execute()
         for (_, task), score in zip(valid, scores, strict=True):
-            if score is not None:
-                task.heartbeat_at = dt.datetime.fromtimestamp(score, dt.UTC)
+            task.heartbeat_at = None if score is None else dt.datetime.fromtimestamp(score, dt.UTC)
         return tasks
 
     async def get_active_tasks(self, queues: set[str]) -> list[Task]:
@@ -1048,6 +1046,28 @@ class SharedTaskAdapterMixin(ABC):
                 str(registrant) if registrant is not None else "",
                 *(str(t) for t in task_ids),
             ],
+        )
+
+    async def stage_register_scope_tasks(
+        self,
+        pipe: TransactionHandle,
+        dag_run_id: ULID,
+        scope_id: ULID,
+        task_ids: list[ULID],
+        *,
+        registrant: ULID | None,
+    ) -> None:
+        """Stage ``register_scope_tasks``' script onto *pipe* (see AtomicTaskStateProtocol)."""
+        if not task_ids and registrant is None:
+            return
+        await self._register_scope_tasks_script(
+            keys=self._register_keys(dag_run_id),
+            args=[
+                str(scope_id),
+                str(registrant) if registrant is not None else "",
+                *(str(t) for t in task_ids),
+            ],
+            client=cast("Any", pipe),
         )
 
     async def close_scope_task(

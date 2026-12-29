@@ -499,7 +499,7 @@ async def test_clean_stale_time_stalled_dag_task_leaves_run_open(redis, state_ma
     assert run.status == DagRunStatus.FAILED
     # Never closed out of DAG_RUN_PENDING: close_dag_run_task still finds it
     # pending and decrements successfully, instead of reporting -1 (already closed).
-    assert await state_manager_real_ta.close_dag_run_task(dag_run_id, ULID1) == 0
+    assert await state_manager_real_ta.task_state.close_dag_run_task(dag_run_id, ULID1) == 0
 
 
 @pytest.mark.asyncio
@@ -604,6 +604,13 @@ async def test_clean_stale_time_stalled_task_with_dlq_policy_saga_mode(saga_stat
 # ── close_dag_run_task_and_sweep / sweep_dag_run ──────────────────────────────
 
 
+async def _close_and_sweep(sm: StateManager, task: Task) -> None:
+    """Close *task* out of its run and sweep the run if that was its last pending task."""
+    assert task.dag_run_id is not None
+    remaining = await sm.task_state.close_dag_run_task(task.dag_run_id, task.id)
+    await sm._finish_dag_run_if_terminal(task, remaining)
+
+
 @pytest.mark.asyncio
 async def test_close_dag_run_task_and_sweep_waits_when_siblings_pending(state_manager_real_ta):
     """Remaining > 0 must not trigger a sweep — the still-pending sibling is untouched."""
@@ -633,13 +640,13 @@ async def test_close_dag_run_task_and_sweep_waits_when_siblings_pending(state_ma
         name="my_task", function=dummy_fn, cleanup_on=frozenset({TaskStatus.COMPLETED})
     )
     with patch.object(registry, "get_task_config", return_value=cleanup_config):
-        await state_manager_real_ta.close_dag_run_task_and_sweep(task_a)
+        await _close_and_sweep(state_manager_real_ta, task_a)
 
     assert await state_manager_real_ta.task_state.task_exists(ULID1)
 
 
 @pytest.mark.asyncio
-async def test_close_dag_run_task_and_sweep_deletes_terminal_siblings_when_run_closes(state_manager_real_ta):
+async def test_closing_a_runs_last_task_sweeps_terminal_siblings(state_manager_real_ta):
     """When the last sibling closes, the sweep deletes every sibling whose status matches its cleanup_on."""
     dag_run_id = ULID()
     task_a = Task(
@@ -667,8 +674,8 @@ async def test_close_dag_run_task_and_sweep_deletes_terminal_siblings_when_run_c
         name="my_task", function=dummy_fn, cleanup_on=frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED})
     )
     with patch.object(registry, "get_task_config", return_value=cleanup_config):
-        await state_manager_real_ta.close_dag_run_task_and_sweep(task_a)
-        await state_manager_real_ta.close_dag_run_task_and_sweep(task_b)
+        await _close_and_sweep(state_manager_real_ta, task_a)
+        await _close_and_sweep(state_manager_real_ta, task_b)
 
     assert not await state_manager_real_ta.task_state.task_exists(ULID1)
     assert not await state_manager_real_ta.task_state.task_exists(ULID2)
@@ -823,7 +830,7 @@ async def test_finalize_dag_run_task_stuck_status_records_but_never_closes(state
     assert run is not None
     assert run.status.value == "failed"
     # Never closed out of DAG_RUN_PENDING: close_dag_run_task still finds it pending.
-    assert await state_manager_real_ta.close_dag_run_task(dag_run_id, ULID1) == 0
+    assert await state_manager_real_ta.task_state.close_dag_run_task(dag_run_id, ULID1) == 0
 
 
 # ── fail_task ─────────────────────────────────────────────────────────────────
@@ -1046,7 +1053,7 @@ async def test_cancel_scheduled_task(redis, state_manager):
     task = Task(id=ULID1, name="my_task", queue="default", status=TaskStatus.SCHEDULED, retry_attempt=1)
     run_at = FROZEN_TIME + dt.timedelta(hours=1)
     await schedule(state_manager, task, run_at)
-    await state_manager.save_task(task)
+    await state_manager.task_state.save_task(task)
 
     result = await state_manager.request_task_cancellation(ULID1)
 
@@ -1296,7 +1303,7 @@ async def test_mark_and_is_dag_run_cancelling_proxy(state_manager_real_ta):
     await state_manager_real_ta.submit_task(task)
 
     assert await state_manager_real_ta.is_dag_run_cancelling(dag_run_id) is False
-    await state_manager_real_ta.mark_dag_run_cancelling(dag_run_id)
+    await state_manager_real_ta.task_state.mark_dag_run_cancelling(dag_run_id)
     assert await state_manager_real_ta.is_dag_run_cancelling(dag_run_id) is True
 
 
@@ -1438,7 +1445,7 @@ async def test_resume_dag_run_clears_cancellation_marker(state_manager_real_ta):
     """resume_dag_run clears a run's cancelled_at marker, or the resumed task's own retries/descendants would be suppressed."""
     dag_run_id = ULID()
     await _make_stuck_task(state_manager_real_ta, ULID1, dag_run_id, TaskStatus.CANCELLED)
-    await state_manager_real_ta.mark_dag_run_cancelling(dag_run_id)
+    await state_manager_real_ta.task_state.mark_dag_run_cancelling(dag_run_id)
     assert await state_manager_real_ta.is_dag_run_cancelling(dag_run_id) is True
 
     await state_manager_real_ta.resume_dag_run(dag_run_id)
@@ -1743,42 +1750,12 @@ async def test_schedule_retry_task_adds_to_scheduler(redis, state_manager):
 
 
 @pytest.mark.asyncio
-async def test_update_task_heartbeat_sets_timestamp(redis, state_manager_real_ta):
-    """update_task_heartbeat stamps heartbeat_at on the task and persists it."""
-    task = Task(id=ULID1, name="my_task", queue="default", status=TaskStatus.STARTED)
-    await state_manager_real_ta.task_state.save_task(task)
-    assert task.heartbeat_at is None
-
-    await state_manager_real_ta.update_task_heartbeat(task)
-
-    assert task.heartbeat_at is not None
-    score = await redis.zscore(
-        state_manager_real_ta.task_state.HEARTBEAT_SCORES(queue="default"), bytes(ULID1)
-    )
-    assert score is not None
-
-
-@pytest.mark.asyncio
-async def test_remove_task_heartbeat_clears_entry(redis, state_manager_real_ta):
-    """remove_task_heartbeat removes the task from the heartbeat sorted set."""
-    task = Task(id=ULID1, name="my_task", queue="default", status=TaskStatus.STARTED)
-    await state_manager_real_ta.task_state.save_task(task)
-    await state_manager_real_ta.update_task_heartbeat(task)
-
-    await state_manager_real_ta.remove_task_heartbeat(task)
-
-    score = await redis.zscore(
-        state_manager_real_ta.task_state.HEARTBEAT_SCORES(queue="default"), bytes(ULID1)
-    )
-    assert score is None
-
-
-@pytest.mark.asyncio
 async def test_get_active_tasks_returns_heartbeating_tasks(state_manager_real_ta):
     """get_active_tasks returns tasks currently registered in any heartbeat sorted set."""
     task = Task(id=ULID1, name="my_task", queue="default", status=TaskStatus.STARTED)
     await state_manager_real_ta.task_state.save_task(task)
-    await state_manager_real_ta.update_task_heartbeat(task)
+    task.heartbeat_at = dt.datetime.now(dt.UTC)
+    await state_manager_real_ta.task_state.update_task_heartbeat(task)
 
     active = await state_manager_real_ta.get_active_tasks({"default"})
 
@@ -1941,20 +1918,19 @@ async def test_submit_dag_multi_root_shares_dag_run_id(state_manager):
 
 
 @pytest.mark.asyncio
-async def test_submit_dag_fan_in_initialises_fan_in_sets(state_manager):
-    """submit_dag pre-populates Redis fan-in sets before submitting tasks."""
+async def test_submit_dag_fan_in_initialises_fan_in_sets(state_manager_real_ta):
+    """submit_dag writes the run's fan-in sets with its roots, so a root's report finds its set."""
+    sm = state_manager_real_ta
     branch_a = DAGNode("branch_a")
     branch_b = DAGNode("branch_b")
     collector = DAGNode("collect")
     DAGNode.merge(branch_a, branch_b, into=collector)
 
-    state_manager.init_fan_in = AsyncMock()
+    dag_run_id, submitted = await sm.submit_dag(branch_a, branch_b, name="fan-in-run")
 
-    dag_run_id, submitted = await state_manager.submit_dag(branch_a, branch_b, name="fan-in-run")
-
-    # init_fan_in must be called with the run's dag_run_id and the collector's fan-in key
     fan_in_key = f"dag:fan-in:{collector.id}"
-    state_manager.init_fan_in.assert_awaited_once_with(dag_run_id, fan_in_key, {branch_a.id, branch_b.id})
+    assert await sm.task_state.get_fan_in_remaining(dag_run_id, fan_in_key) == 2
+    assert set(await sm.task_state.get_fan_in_members(dag_run_id, fan_in_key)) == {branch_a.id, branch_b.id}
     assert len(submitted) == 2
 
 
@@ -2420,20 +2396,6 @@ async def test_clean_stale_task_saga_mode(saga_state_manager):
     assert saved is not None
     assert saved.status == TaskStatus.STALLED
     assert ULID1 not in saga_state_manager.task_state._heartbeats
-
-
-@pytest.mark.asyncio
-async def test_save_task_saga_mode(saga_state_manager):
-    """StateManager.save_task delegates directly to task_state.save_task when non-atomic."""
-    sm = saga_state_manager
-    task = Task(id=ULID1, name="my_task", queue="default", status=TaskStatus.STARTED)
-
-    result = await sm.save_task(task)
-
-    assert result is task
-    saved = await sm.task_state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.STARTED
 
 
 @pytest.mark.asyncio

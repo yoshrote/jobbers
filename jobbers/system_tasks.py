@@ -98,6 +98,7 @@ async def rerun_router(**params: Any) -> dict[str, Any]:
     submitted = await submit_router_choice(
         state_manager, parent, spec, chosen, registrant=get_current_task().id
     )
+    assert submitted is not None  # noqa: S101 -- no markers: only a marker stops a spawn
     logger.info(
         "Router '%s' re-run on task %s routed to %s (%s).",
         spec.router,

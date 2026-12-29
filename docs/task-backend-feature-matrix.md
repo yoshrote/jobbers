@@ -118,7 +118,7 @@ The task state's transaction commits first; the separate store's write runs afte
 | `dispatch_scheduled_task` | compare-and-set from SCHEDULED + `stage_requeue` + `stage_remove` scheduler | compare-and-set → `scheduler.remove` → `enqueue` | a lost enqueue: `--unclaimed-task-age`; a scheduler entry popped again finds the task SUBMITTED and is skipped |
 | `request_task_cancellation` (SUBMITTED) | compare-and-set from SUBMITTED + `stage_remove_from_queue` | compare-and-set only — queue entry left in place | No Cleaner step: the worker that pops the entry fails its claim (`claim_task`) and drops the task |
 | `request_task_cancellation` (SCHEDULED) | compare-and-set from SCHEDULED + `stage_remove` scheduler | compare-and-set → `scheduler.remove` | if the remove is lost, the scheduler finds the task CANCELLED and skips its dispatch |
-| `submit_tasks_batch` | `stage_submit_task` per task | records in one transaction → `enqueue` each | a lost enqueue: `--unclaimed-task-age` |
+| `spawn` (post-processing's successors, router choices, collectors, fan-outs, placeholders) | `transact_on_records`: records, scope registration, fan-ins and `stage_submit_task` per task | the same transaction → `enqueue` each | a lost enqueue: `--unclaimed-task-age` |
 | `requeue_task`, retries, resume | compare-and-set + `stage_requeue` | compare-and-set (with the outcome forget and scope reopen) → `enqueue` | a lost enqueue: `--unclaimed-task-age` |
 
 ### Cron atomic sub-mode
