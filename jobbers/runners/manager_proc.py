@@ -19,8 +19,8 @@ ENABLE_OTEL = True
 
 
 def _load_task_module(arg: str) -> None:
-    # Jobbers' own jobbers__* tasks first: a worker cannot record a router failure
-    # without them, and validate_task rejects anything absent from the registry.
+    # Jobbers' own jobbers__* tasks first: a worker cannot record or rerun a router
+    # failure without them. (A client can never submit one: validate_task refuses them.)
     register_system_tasks()
     if os.path.isabs(arg) or arg.endswith(".py"):
         spec = importlib.util.spec_from_file_location("_user_tasks", arg)

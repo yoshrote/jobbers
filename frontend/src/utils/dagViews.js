@@ -287,6 +287,35 @@ export function buildPlan(...rootSpecs) {
   return { nodes, edges, out, roots, topLevel, fanouts, armOf, specOf }
 }
 
+// The run's roots carry its plan, as the specs they were submitted with. Arm tasks carry
+// specs too (each is a copy of its arm template), so only top-level parentless tasks count,
+// and of those only the ones no other task's specs name: a fan-out's collector has no
+// parents until its arms finish (and none at all with no arms or no terminals), but it is
+// part of its dispatcher's plan, not a root of its own.
+export function runRootSpecs(tasks) {
+  const named = new Set()
+  const visit = (s) => {
+    for (const child of callbackSpecs(s)) {
+      if (named.has(child.id)) continue
+      named.add(child.id)
+      visit(child)
+    }
+  }
+  tasks.forEach(visit)
+  return tasks.filter((t) => !t.parent_ids?.length && !t.scope_id && !named.has(t.id)).map(taskSpec)
+}
+
+// The task specs one spec's callbacks carry: successors, router candidates, arm roots, collectors.
+function callbackSpecs(s) {
+  return (s.dag_callbacks ?? []).flatMap((cb) => [
+    cb.task,
+    ...(cb.router?.candidates ?? []),
+    cb.arm_root,
+    ...(cb.arm_router?.candidates ?? []),
+    cb.collector,
+  ]).filter(Boolean)
+}
+
 /** A task record as the spec it was built from. */
 export const taskSpec = (t) => ({
   id: t.id,

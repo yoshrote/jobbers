@@ -8,7 +8,7 @@ from ulid import ULID
 from jobbers import task_generator as tg_module
 from jobbers.models.task import Task, TaskStatus
 from jobbers.state_manager import StateManager
-from jobbers.task_generator import _CAPACITY_BACKOFF_SECS, TaskGenerator
+from jobbers.task_generator import TaskGenerator
 
 EXHAUSTED = object()
 
@@ -68,12 +68,12 @@ async def test_task_generator_iteration():
 
     assert await anext(task_generator, EXHAUSTED) == task
 
-    state_manager.get_next_task.assert_called_once_with({"default"})
+    state_manager.get_next_task.assert_called_once_with({"default"}, task_generator.poll_interval)
 
 
 @pytest.mark.asyncio
-async def test_task_generator_sleeps_and_retries_on_capacity_filter():
-    """When get_next_task returns None (all queues filtered), the generator sleeps and retries."""
+async def test_task_generator_retries_when_nothing_arrives_within_its_poll_interval():
+    """A fetch that comes back empty (get_next_task waited out the interval) re-reads the queues and tries again."""
     state_manager = Mock(spec=StateManager)
     state_manager.active_tasks_per_queue = {}
     state_manager.get_queue_limits = AsyncMock(return_value={})
@@ -88,32 +88,19 @@ async def test_task_generator_sleeps_and_retries_on_capacity_filter():
     )
     state_manager.get_next_task = AsyncMock(side_effect=[None, task])
 
-    task_generator = TaskGenerator(state_manager, role="default")
-
-    with patch("jobbers.task_generator.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-        result = await task_generator.__anext__()
+    task_generator = TaskGenerator(state_manager, role="default", poll_interval=2.5)
+    result = await task_generator.__anext__()
 
     assert result is task
-    mock_sleep.assert_awaited_once_with(_CAPACITY_BACKOFF_SECS)
     assert state_manager.get_next_task.await_count == 2
+    # The wait is the pop's (get_next_task's), bounded by the worker's poll interval.
+    assert all(c.args[1] == 2.5 for c in state_manager.get_next_task.await_args_list)
+    assert state_manager.refresh_config_if_stale.await_count == 2
 
 
-@pytest.mark.asyncio
-async def test_task_generator_cancelled_during_backoff_sleep():
-    """CancelledError raised during backoff sleep propagates without requeueing."""
-    state_manager = Mock(spec=StateManager)
-    state_manager.active_tasks_per_queue = {}
-    state_manager.get_queue_limits = AsyncMock(return_value={})
-    state_manager.get_next_task = AsyncMock(return_value=None)
-    state_manager.poll_refresh_signal = AsyncMock(return_value=ULID())
-
-    task_generator = TaskGenerator(state_manager, role="default")
-
-    with patch(
-        "jobbers.task_generator.asyncio.sleep", new_callable=AsyncMock, side_effect=asyncio.CancelledError
-    ):
-        with pytest.raises(asyncio.CancelledError):
-            await task_generator.__anext__()
+def test_task_generator_rejects_a_non_positive_poll_interval():
+    with pytest.raises(ValueError, match="poll_interval must be positive"):
+        TaskGenerator(Mock(spec=StateManager), poll_interval=0)
 
 
 @pytest.mark.asyncio

@@ -58,6 +58,10 @@ Content-Type: application/json
 
 Returns the task summary including the assigned `id` and `status: "submitted"`.
 
+Only the fields shown are read: `id`, `name`, `version`, `queue` and `parameters`. Any other field in the body (a `status`, `results`, `dag_run_id`, `continuation_pending`, and so on, as in a copy of a stored task's JSON) is ignored, because those belong to the framework. `jobbers__` system tasks cannot be submitted (`400`).
+
+**Resubmitting an id is a no-op.** Creating a task never overwrites one: if a task with the body's `id` already exists, whatever its status, nothing is written and the response carries the stored task as it is, with a message saying so. A client can therefore safely retry a submit whose response it never received. `POST /schedule-task` behaves the same way.
+
 ---
 
 ## 2. Submit a task to the scheduler
@@ -128,7 +132,7 @@ Cancellation is best-effort. The outcome depends on the task's current status wh
 | Status at cancel time | What happens |
 | --- | --- |
 | `submitted` | Removed from the queue; marked `cancelled` immediately. |
-| `started` | Cancellation signal sent via Redis pub/sub; worker interrupts the coroutine at the next `await`. |
+| `started` | Cancellation signal sent via Redis pub/sub; worker interrupts the coroutine at the next `await`. A cancel interrupts only the task's function: once the function has returned or raised, its outcome stands, so a task that completed stays `completed` and runs its follow-on work in full. A task whose follow-on work is being redone (a resumed continuation) cannot be cancelled. |
 | `scheduled` | Removed from the scheduler; marked `cancelled` immediately. |
 | anything else | Returns `409 Conflict`. |
 

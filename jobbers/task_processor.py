@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import datetime as dt
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -44,6 +45,10 @@ from jobbers.utils.di import DependencyResolver
 from jobbers.utils.di import Depends as _Depends
 
 logger = logging.getLogger(__name__)
+
+
+# The shortest wait between two heartbeat refreshes of a continuation redo (_keeping_alive).
+_MIN_BEAT_SECONDS = 0.05
 
 
 @dataclass
@@ -499,7 +504,12 @@ class TaskProcessor:
                 # like any other exception, instead of escaping with it left STARTED.
                 # A cancellation (user, stale or shutdown) is handled by _running.
                 try:
-                    raw_result = await self._call_task_function(task)
+                    try:
+                        raw_result = await self._call_task_function(task)
+                    finally:
+                        # The function is done: from here on a user or DAG cancel does not
+                        # rewrite its outcome or interrupt its post-processing.
+                        self.state_manager.shield_from_user_cancel(task.id)
                     if isinstance(raw_result, TaskResult):
                         task.results = raw_result.results
                         dynamic_fanout = raw_result.fanout
@@ -857,9 +867,13 @@ class TaskProcessor:
         self.mark_task_as_started(task)
         if not await self._claim(task):
             return task
+        # A redo is all post-processing: no user or DAG cancel interrupts it, as none
+        # interrupts a first attempt's (see process).
+        self.state_manager.shield_from_user_cancel(task.id)
         async with self._running(task, on_cancel=self._redo_shut_down) as attempt:
             try:
-                await self._post_process_retrying(task, fanout, redo=True)
+                async with self._keeping_alive(task):
+                    await self._post_process_retrying(task, fanout, redo=True)
             except Exception as exc:
                 if not await self._handle_continuation_failure(
                     task, exc, fanout, expected=TaskStatus.STARTED
@@ -883,6 +897,41 @@ class TaskProcessor:
         if attempt.cancelled is not None:
             raise attempt.cancelled
         return task
+
+    @asynccontextmanager
+    async def _keeping_alive(self, task: Task) -> AsyncIterator[None]:
+        """
+        Refresh a STARTED task's heartbeat while the framework, not its function, does the work.
+
+        A continuation redo has no function to call ``task.heartbeat()``, and its
+        post-processing (a large fan-out dispatch, with inline retries) can outlast the
+        task's ``max_heartbeat_interval``; without this the Cleaner would mark it STALLED
+        partway through. Beats at a third of the interval, but no more often than every
+        ``_MIN_BEAT_SECONDS``: a store write per beat, and an interval that short cannot be
+        kept fresh anyway. A task with no interval is never checked for stalls and needs
+        no beat.
+        """
+        if task.max_heartbeat_interval is None:
+            yield
+            return
+        period = max(task.max_heartbeat_interval.total_seconds() / 3, _MIN_BEAT_SECONDS)
+
+        async def _beat() -> None:
+            while True:
+                await asyncio.sleep(period)
+                task.heartbeat_at = dt.datetime.now(dt.UTC)
+                try:
+                    await self.state_manager.update_task_heartbeat(task)
+                except Exception:
+                    logger.warning("Task %s: could not refresh its heartbeat.", task.id, exc_info=True)
+
+        beat = asyncio.create_task(_beat())
+        try:
+            yield
+        finally:
+            beat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await beat
 
     async def _redo_shut_down(self, task: Task) -> None:
         """

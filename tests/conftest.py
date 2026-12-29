@@ -31,7 +31,7 @@ from jobbers.migrations.runner import run_migrations
 from jobbers.models.cron_dag import CronDAGEntry
 from jobbers.models.dag import DAGRunDetail, DagRunStatus, ScopeCloseResult
 from jobbers.models.queue_config import QueueConfig
-from jobbers.models.task import Task
+from jobbers.models.task import Task, stored_task_matches
 from jobbers.models.task_status import TaskStatus
 from jobbers.state_manager import StateManager
 from tests._redis_helpers import real_redis_connection
@@ -342,7 +342,7 @@ class AtomicDummyTaskState(DummyTaskState):
         self, task: Task, expected: object, stage_extra: object, *, require: object = None
     ) -> list[object] | None:
         current = self._store.get(task.id)
-        if current is None or current.status != expected or (require is not None and not require(current)):  # type: ignore[operator]
+        if not stored_task_matches(current, expected, require):  # type: ignore[arg-type]
             return None
         pipe = self._data_store.pipeline(transaction=True)  # type: ignore[union-attr]
         self.stage_save(pipe, task)
@@ -415,7 +415,7 @@ class DummyTaskSubmit:
     async def clean_rate_limiter(self, queues: object, now: object, rate_limit_age: object) -> None:
         pass
 
-    async def get_next_task(self, queues: object, pop_timeout: int = 0) -> Task | None:
+    async def get_next_task(self, queues: object, pop_timeout: float = 0) -> Task | None:
         raise NotImplementedError("DummyTaskSubmit.get_next_task")
 
     def __getattr__(self, name: str) -> object:

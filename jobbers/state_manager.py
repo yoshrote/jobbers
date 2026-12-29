@@ -29,7 +29,7 @@ from jobbers.models.dag import (
     collect_queues,
 )
 from jobbers.models.queue_config import QueueConfig
-from jobbers.models.task import Task, TaskPagination
+from jobbers.models.task import Task, TaskAlreadyExistsError, TaskPagination
 from jobbers.models.task_config import DeadLetterPolicy
 from jobbers.models.task_status import ALLOWED_TRANSITIONS, TaskStatus
 from jobbers.protocols import CancellationKind, RoutingBackendReadOnlyError
@@ -343,6 +343,10 @@ class _CancelHandle:
     event: asyncio.Event
     dag_run_id: ULID | None
     reason: CancelReason = CancelReason.USER
+    # Set once the task's function is done (or, for a continuation redo, from the start):
+    # from then on a user or DAG cancel is ignored, so post-processing always runs in
+    # full. A STALE cancel (the Cleaner marked the task STALLED) still gets through.
+    shielded: bool = False
 
 
 class TaskException(Exception):
@@ -501,20 +505,34 @@ class StateManager:
 
     def signal_cancel(self, task_id: ULID, reason: CancelReason = CancelReason.USER) -> bool:
         handle = self._cancel_events.get(task_id)
-        if handle is not None:
-            handle.reason = reason
-            handle.event.set()
-            return True
-        return False
+        if handle is None or (handle.shielded and reason == CancelReason.USER):
+            return False
+        handle.reason = reason
+        handle.event.set()
+        return True
 
     def signal_cancel_dag(self, dag_run_id: ULID) -> int:
-        """Fire the cancel event for every in-flight task on this worker belonging to dag_run_id."""
+        """Fire the cancel event for every in-flight, unshielded task on this worker in dag_run_id."""
         n = 0
         for handle in self._cancel_events.values():
-            if handle.dag_run_id == dag_run_id:
+            if handle.dag_run_id == dag_run_id and not handle.shielded:
                 handle.event.set()
                 n += 1
         return n
+
+    def shield_from_user_cancel(self, task_id: ULID) -> None:
+        """
+        Stop a user or DAG cancel from interrupting this task: its function is done.
+
+        Called by the worker the moment a task's function returns or raises, and at the
+        start of a continuation redo. What follows is the framework's own work (writing
+        the outcome, post-processing), and a cancel that arrives during it does not
+        rewrite the outcome: a task that completed stays COMPLETED and runs its
+        post-processing in full, and a cancelling run cancels what it spawns instead.
+        """
+        handle = self._cancel_events.get(task_id)
+        if handle is not None:
+            handle.shielded = True
 
     def cancel_reason(self, task_id: ULID) -> CancelReason | None:
         """Return the reason the last-fired cancel signal was raised for this task, if any."""
@@ -570,6 +588,28 @@ class StateManager:
             self._stage_outcome(pipe, task)
 
         applied = await self._atomic_state.atomic_save_if_status(task, expected, _stage, require=require)
+        if applied:
+            await uow.run_after()
+        return applied
+
+    async def create_task(self, task: Task, *, uow: _UnitOfWork | None = None) -> bool:
+        """
+        Save a brand-new task, compare-and-set on its absence: creating a task never overwrites one.
+
+        The first write of a task, the one status write ``transition`` cannot make (there is
+        no stored status to compare). *uow* carries the writes that go with it, applied
+        only if the create applies. Returns False, having written nothing, if a task with
+        its id already exists. Submitting goes through the submit adapters instead, whose
+        scripts make the same check (``TaskAlreadyExistsError``).
+        """
+        if uow is None:
+            uow = self._unit_of_work()
+
+        def _stage(pipe: TransactionHandle) -> None:
+            uow.stage(pipe)
+            self._stage_outcome(pipe, task)
+
+        applied = await self._atomic_state.atomic_save_if_status(task, None, _stage)
         if applied:
             await uow.run_after()
         return applied
@@ -845,22 +885,27 @@ class StateManager:
         if removed:
             logger.info("Removed %d orphaned DLQ entries", removed)
 
-    async def get_next_task(self, queues: Collection[str], pop_timeout: int = 0) -> Task | None:
+    async def get_next_task(self, queues: Collection[str], pop_timeout: float = 0) -> Task | None:
         """
-        Get the next task from the given queues.
+        Get the next task from the given queues, waiting at most ``pop_timeout`` seconds.
 
         Within a queue, tasks come out oldest first (by submission time). Across queues,
         the highest ``QueueConfig.priority`` with work goes first, and queues of equal
-        priority take turns (``SubmissionRateLimiter.concurrency_limits``).
+        priority take turns (``SubmissionRateLimiter.concurrency_limits``). Returns None
+        when nothing came in time, or when no queue can be taken from (none held, or every
+        one paused or at capacity): then it waits ``pop_timeout`` itself, so the caller can
+        simply call again and the pause, membership and capacity are re-read each time.
         """
-        if not queues:
-            logger.info("no queues defined")
-            return None
-
-        ordered = await self.submission_limiter.concurrency_limits(queues, self.current_tasks_by_queue)
+        ordered = (
+            await self.submission_limiter.concurrency_limits(queues, self.current_tasks_by_queue)
+            if queues
+            else []
+        )
         if not ordered:
-            # Every queue is paused or at capacity. The caller backs off and retries; a
-            # multi-key pop with no keys would be an error on Redis.
+            # Every queue is paused or at capacity, or the role holds none. A multi-key pop
+            # with no keys would be an error on Redis, so wait here instead.
+            logger.debug("No queue to take from: %s", sorted(queues) or "the role holds none")
+            await asyncio.sleep(pop_timeout)
             return None
 
         return await self.task_submit.get_next_task(ordered, pop_timeout)
@@ -975,11 +1020,25 @@ class StateManager:
         return True
 
     async def schedule_new_task(self, task: Task, run_at: dt.datetime) -> Task:
-        """Save a brand-new task directly into the scheduler, record first."""
+        """
+        Save a brand-new task directly into the scheduler.
+
+        Returns the task as stored: *task* once scheduled, or the existing task, untouched,
+        if one with its id already exists (a resubmit never overwrites a task).
+        """
         task.status = TaskStatus.SCHEDULED
-        await self._unit_of_work().save_record(task).scheduler_add(task, run_at).commit()
+        if not await self.create_task(task, uow=self._unit_of_work().scheduler_add(task, run_at)):
+            return await self._existing(task)
         logger.info("Task %s scheduled to run at %s.", task.id, run_at)
         return task
+
+    async def _existing(self, task: Task) -> Task:
+        """Return the stored task a create of *task* found in its way."""
+        logger.info("Task %s already exists; leaving it as it is.", task.id)
+        stored = await self.task_state.get_task(task.id)
+        if stored is None:  # deleted again since: report the request as it was
+            return task
+        return stored
 
     async def schedule_retry_task(self, task: Task, run_at: dt.datetime) -> bool:
         """
@@ -1215,6 +1274,13 @@ class StateManager:
                 if task.status != TaskStatus.STARTED:
                     raise TaskException(f"Task has status '{task.status}' and cannot be cancelled.")
                 await self.cancellation_bus.publish_cancellation(task_id)
+            case TaskStatus.STARTED if task.continuation_pending:
+                # A continuation redo: the function already completed, and a cancel never
+                # interrupts post-processing (shield_from_user_cancel).
+                raise TaskException(
+                    f"Task {task_id}'s function has already completed and its post-processing is "
+                    "being redone; it cannot be cancelled."
+                )
             case TaskStatus.STARTED:
                 await self.cancellation_bus.publish_cancellation(task_id)
             case _:
@@ -1399,8 +1465,9 @@ class StateManager:
         instead of one publish per task, so a large fan-out's worth of
         concurrently-running arms is cancelled with one pub/sub message.
 
-        An UNSUBMITTED task (a fan-out's collector saved at dispatch, which SQL lists in
-        the run and Redis does not) is left alone and not reported: it is not queued, and
+        An UNSUBMITTED task (a fan-out's collector saved at dispatch) is not one of the
+        run's tasks until it is submitted, so no backend lists it here; were one listed,
+        it would be left alone and not reported: it is not queued, and
         cancelling it would make it stuck, so a resume would queue it at once beside the
         arms it waits for. If it comes due during the cancel it is recorded CANCELLED then.
 
@@ -1581,12 +1648,17 @@ class StateManager:
         handle = self._cancel_events.get(task_id)
         if handle is None:
             return
-        await handle.event.wait()
-        if handle.reason == CancelReason.STALE:
-            logger.warning("Task %s aborted locally: already marked STALLED by cleaner.", task_id)
-            raise StaleTaskCancelledError(f"Task {task_id} was marked stale by the cleaner.")
-        logger.info("Received cancellation signal for task %s", task_id)
-        raise UserCancellationError(f"Task {task_id} was cancelled by user request.")
+        while True:
+            await handle.event.wait()
+            if handle.reason == CancelReason.STALE:
+                logger.warning("Task %s aborted locally: already marked STALLED by cleaner.", task_id)
+                raise StaleTaskCancelledError(f"Task {task_id} was marked stale by the cleaner.")
+            if not handle.shielded:
+                logger.info("Received cancellation signal for task %s", task_id)
+                raise UserCancellationError(f"Task {task_id} was cancelled by user request.")
+            # Set just before the shield went up: the function is done, so the cancel is moot.
+            logger.info("Task %s: ignoring a cancel that arrived after its function finished.", task_id)
+            handle.event.clear()
 
     async def run_cancel_listener(self) -> None:
         """Subscribe to the shared cancellations channel and signal matching active tasks."""
@@ -2036,12 +2108,14 @@ class StateManager:
     async def delete_role(self, role: str) -> None:
         await self.routing.delete_role(role)
 
-    async def submit_task(self, task: Task) -> None:
+    async def submit_task(self, task: Task) -> Task:
         """
-        Submit the task to its queue, respecting rate limiting.
+        Submit a new task to its queue, respecting rate limiting; return the task as stored.
 
-        Raises TaskRateLimitedError if the queue's rate limiter rejects the
-        submission; the task's status is reverted to its pre-call value in that case.
+        Creating a task never overwrites one: if a task with its id exists (a client
+        retrying a request, or reusing an id) nothing is written and the stored task is
+        returned as it is. Raises TaskRateLimitedError if the queue's rate limiter rejects
+        the submission; the task's status is reverted to its pre-call value in that case.
         """
         # The one place every submit reads queue config, so it is where the (throttled)
         # staleness check belongs: a capacity or rate-limit edit must not wait for a
@@ -2052,16 +2126,23 @@ class StateManager:
         previous_status = task.status
         # Must precede submit: sets submitted_at, which the adapters assert is present.
         task.set_status(TaskStatus.SUBMITTED)
-        if is_rate_limited:
-            assert queue_config is not None  # noqa: S101
-            accepted = await self.task_submit.submit_rate_limited_task(task=task, queue_config=queue_config)
-        else:
-            accepted = await self.task_submit.submit_task(task=task)
+        try:
+            if is_rate_limited:
+                assert queue_config is not None  # noqa: S101
+                accepted = await self.task_submit.submit_rate_limited_task(
+                    task=task, queue_config=queue_config
+                )
+            else:
+                accepted = await self.task_submit.submit_task(task=task)
+        except TaskAlreadyExistsError:
+            task.status = previous_status
+            return await self._existing(task)
         if not accepted:
             task.status = previous_status
             raise TaskRateLimitedError(
                 f"Queue '{task.queue}' rate limit exceeded; task {task.id} was not submitted."
             )
+        return task
 
     async def init_fan_in(
         self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID], ttl: int | None = None

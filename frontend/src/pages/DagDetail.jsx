@@ -4,7 +4,7 @@ import { Link, useParams } from 'react-router-dom'
 import { cancelDag, getDag, getDagResumeCheck, getTaskStatus, resumeDag } from '../api/client'
 import DagStatusBadge from '../components/DagStatusBadge'
 import StatusBadge from '../components/StatusBadge'
-import { VIEWS, buildPlan, mapTasks, renderView, taskSpec } from '../utils/dagViews'
+import { VIEWS, buildPlan, mapTasks, renderView, runRootSpecs } from '../utils/dagViews'
 
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
@@ -15,16 +15,10 @@ const DAG_CANCELLABLE = new Set(['running', 'partial_failure', 'failed'])
 const DAG_RESUME_CHECKABLE = new Set(['partial_failure', 'failed', 'cancelled'])
 
 const VIEW_OPTIONS = [
-  { value: VIEWS.PLAN,      label: 'Plan',      title: 'The DAG as submitted: every branch and error path' },
+  { value: VIEWS.PLAN,      label: 'Plan',      title: 'The DAG as submitted: every branch' },
   { value: VIEWS.SUMMARY,   label: 'Summary',   title: 'What ran, with each fan-out arm aggregated across its instances' },
   { value: VIEWS.EXECUTION, label: 'Execution', title: 'What ran, with every fan-out arm instance drawn' },
 ]
-
-// The run's roots carry its plan, as the specs they were submitted with. Arm tasks carry
-// specs too (each is a copy of its arm template), so only top-level parentless tasks count.
-function rootSpecs(tasks) {
-  return tasks.filter((t) => !t.parent_ids?.length && !t.scope_id).map(taskSpec)
-}
 
 function MermaidDiagram({ diagram }) {
   const [svg, setSvg] = useState('')
@@ -90,7 +84,7 @@ export default function DagDetail() {
   // from them locally, with nothing refetched or re-placed.
   const placed = useMemo(() => {
     const known = tasks.filter((t) => !t.error)
-    const roots = rootSpecs(known)
+    const roots = runRootSpecs(known)
     if (!roots.length) return null
     const plan = buildPlan(...roots)
     return { plan, known, mapping: mapTasks(plan, known) }

@@ -1,6 +1,6 @@
 import mermaid from 'mermaid'
 import { describe, expect, it } from 'vitest'
-import { RERUN_ROUTER_TASK, VIEWS, buildPlan, mapTasks, renderView } from './dagViews'
+import { RERUN_ROUTER_TASK, VIEWS, buildPlan, mapTasks, renderView, runRootSpecs } from './dagViews'
 
 // Fixtures are specs shaped like the backend's `dag_callbacks` JSON (DAGTaskSpec and the
 // callback models in jobbers/models/dag.py, dumped with mode="json").
@@ -157,6 +157,31 @@ function nestedDag() {
 }
 
 // ── building the plan ────────────────────────────────────────────────────────
+
+describe('runRootSpecs', () => {
+  it('takes the parentless top-level tasks as the run roots', () => {
+    const b = spec('b')
+    const a = spec('a', { callbacks: [simple(b)] })
+    const roots = runRootSpecs([task(a, 'completed'), task(b, 'submitted', { parents: [a.id] })])
+    expect(roots.map((r) => r.id)).toEqual([a.id])
+  })
+
+  it('does not take a collector with no parents for a root', () => {
+    // Before its arms finish (or, with no arms or no terminals, ever) a top-level
+    // fan-out's collector has no parent_ids. It is part of the dispatcher's plan.
+    const collector = spec('collect', { queue: 'batch' })
+    const dispatcher = spec('spawn', { callbacks: [fanout({ arm: spec('leaf'), collector })] })
+    const roots = runRootSpecs([task(dispatcher, 'completed'), task(collector, 'submitted')])
+    expect(roots.map((r) => r.id)).toEqual([dispatcher.id])
+    expect(renderView(buildPlan(...roots), [], VIEWS.PLAN)).not.toContain('start')
+  })
+
+  it('keeps every root of a multi-root DAG', () => {
+    const a = spec('a')
+    const b = spec('b')
+    expect(runRootSpecs([task(a, 'completed'), task(b, 'completed')]).map((r) => r.id)).toEqual([a.id, b.id])
+  })
+})
 
 describe('buildPlan', () => {
   it('reads nodes, router shapes, queues and every edge kind', () => {

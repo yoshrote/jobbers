@@ -39,6 +39,7 @@ from redis.exceptions import WatchError
 from ulid import ULID
 
 from jobbers.models.dag import ScopeCloseResult, dag_run_in_progress
+from jobbers.models.task import TaskAlreadyExistsError, stored_task_matches
 from jobbers.models.task_status import TaskStatus
 
 if TYPE_CHECKING:
@@ -426,7 +427,7 @@ class SharedTaskAdapterMixin(ABC):
     async def atomic_save_if_status(
         self,
         task: Task,
-        expected: TaskStatus,
+        expected: TaskStatus | None,
         stage_extra: Callable[[TransactionHandle], None],
         *,
         require: Callable[[Task], bool] | None = None,
@@ -446,7 +447,7 @@ class SharedTaskAdapterMixin(ABC):
     async def atomic_save_if_status_results(
         self,
         task: Task,
-        expected: TaskStatus,
+        expected: TaskStatus | None,
         stage_extra: Callable[[TransactionHandle], None],
         *,
         require: Callable[[Task], bool] | None = None,
@@ -455,11 +456,7 @@ class SharedTaskAdapterMixin(ABC):
 
         async def plan(pipe: Pipeline) -> Callable[[Pipeline], None] | None:
             current = await self.read_for_watch(pipe, task.id)
-            if (
-                current is None
-                or current.status != expected
-                or (require is not None and not require(current))
-            ):
+            if not stored_task_matches(current, expected, require):
                 return None
 
             def stage(p: Pipeline) -> None:
@@ -1144,8 +1141,9 @@ class SharedTaskAdapterMixin(ABC):
         return results
 
 
-# Atomically enqueue a new task (no rate limiting). The blob write and the run-meta seed
-# are the paired task state's (_lua_store_blob, _lua_seed_run_meta).
+# Atomically create and enqueue a new task (no rate limiting). The blob write and the
+# run-meta seed are the paired task state's (_lua_store_blob, _lua_seed_run_meta). A task
+# whose record already exists is left exactly as it is: returns 2 and writes nothing.
 # KEYS[1] = task-queues:{queue}
 # KEYS[2] = task:{task_id}
 # KEYS[3] = task-type-idx:{name}
@@ -1159,11 +1157,12 @@ class SharedTaskAdapterMixin(ABC):
 # ARGV[4] = encoded task blob
 # ARGV[5] = dag_run_id bytes (empty string if task is not part of a DAG run)
 # ARGV[6] = dag_run_name (empty string if task is not part of a DAG run)
+# Returns: 1 if created and enqueued, 2 if the task already exists
 _SUBMIT_TEMPLATE = """
-    local exists = redis.call('EXISTS', KEYS[2])
-    if exists == 0 then
-        redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2])
+    if redis.call('EXISTS', KEYS[2]) == 1 then
+        return 2
     end
+    redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2])
     __STORE_BLOB__
     redis.call('ZADD', KEYS[#KEYS], ARGV[1], ARGV[2])
     if ARGV[3] == '1' then
@@ -1196,43 +1195,36 @@ _SUBMIT_TEMPLATE = """
 # ARGV[6] = encoded task blob
 # ARGV[7] = dag_run_id bytes (empty string if task is not part of a DAG run)
 # ARGV[8] = dag_run_name (empty string if task is not part of a DAG run)
-# Returns: 1 if enqueued, 0 if rate-limited
+# Returns: 1 if created and enqueued, 0 if rate-limited, 2 if the task already exists
+# (nothing written, like _SUBMIT_TEMPLATE)
 _SUBMIT_RATE_LIMITED_TEMPLATE = """
-    local enqueued = 0
+    if redis.call('EXISTS', KEYS[3]) == 1 then
+        return 2
+    end
     local numerator = tonumber(ARGV[2])
     redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
-    local already_tracked = redis.call('ZSCORE', KEYS[1], ARGV[4]) ~= false
-    if already_tracked then
-        -- Idempotent resubmit of an ID still inside the current rate-limit window:
-        -- refresh its window entry + blob, but don't consume a new slot or touch
-        -- the actual queue (mirrors submit_task()'s guard -- a resubmit must not
-        -- re-queue a task that may already be running or done).
-        redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
-        __STORE_BLOB__
-        enqueued = 1
-    else
-        local count = redis.call('ZCARD', KEYS[1])
-        if numerator ~= 0 and count < numerator then
-            redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
-            redis.call('ZADD', KEYS[2], ARGV[3], ARGV[4])
-            __STORE_BLOB__
-            enqueued = 1
-        end
+    -- An id whose record was deleted (cleanup_on) may still hold its slot in the window:
+    -- it does not take a second one.
+    local tracked = redis.call('ZSCORE', KEYS[1], ARGV[4]) ~= false
+    if not tracked and (numerator == 0 or redis.call('ZCARD', KEYS[1]) >= numerator) then
+        redis.call('SREM', KEYS[4], ARGV[4])
+        return 0
     end
-    if enqueued == 1 then
-        redis.call('ZADD', KEYS[#KEYS], ARGV[3], ARGV[4])
-    end
-    if enqueued == 1 and ARGV[5] == '1' then
+    redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
+    redis.call('ZADD', KEYS[2], ARGV[3], ARGV[4])
+    __STORE_BLOB__
+    redis.call('ZADD', KEYS[#KEYS], ARGV[3], ARGV[4])
+    if ARGV[5] == '1' then
         redis.call('SADD', KEYS[4], ARGV[4])
     else
         redis.call('SREM', KEYS[4], ARGV[4])
     end
-    if enqueued == 1 and ARGV[7] ~= '' then
+    if ARGV[7] ~= '' then
         redis.call('ZADD', KEYS[5], 'NX', ARGV[3], ARGV[7])
         redis.call('SADD', KEYS[6], ARGV[4])
         __SEED_RUN_META__
     end
-    return enqueued
+    return 1
 """
 
 
@@ -1300,7 +1292,11 @@ class _SharedRedisTaskSubmitBase:
         await pipe.execute()
 
     async def submit_task(self, task: Task) -> bool:
-        """Atomically enqueue a new task with no rate limiting. Status must already be SUBMITTED."""
+        """
+        Atomically create and enqueue a new task with no rate limiting. Status must already be SUBMITTED.
+
+        Raises TaskAlreadyExistsError, having written nothing, if the task's record exists.
+        """
         assert task.submitted_at  # noqa: S101
         is_active = "1" if task.status in TaskStatus.active_statuses() else "0"
         dag_run_id_bytes = bytes(task.dag_run_id) if task.dag_run_id is not None else b""
@@ -1323,10 +1319,16 @@ class _SharedRedisTaskSubmitBase:
                 task.dag_run_name or "",
             ),
         )
+        if result == 2:
+            raise TaskAlreadyExistsError(task.id)
         return result == 1
 
     async def submit_rate_limited_task(self, task: Task, queue_config: QueueConfig) -> bool:
-        """Atomically check the rate limit and enqueue the task if there is room."""
+        """
+        Atomically check the rate limit and create and enqueue the task if there is room.
+
+        Raises TaskAlreadyExistsError, having written nothing, if the task's record exists.
+        """
         assert task.submitted_at  # noqa: S101
         now = dt.datetime.now(dt.UTC)
         earliest_time = now - dt.timedelta(seconds=queue_config.period_in_seconds() or 0)
@@ -1354,6 +1356,8 @@ class _SharedRedisTaskSubmitBase:
                 task.dag_run_name or "",
             ),
         )
+        if result == 2:
+            raise TaskAlreadyExistsError(task.id)
         return result == 1
 
     async def clean_rate_limiter(
@@ -1365,18 +1369,20 @@ class _SharedRedisTaskSubmitBase:
             pipe.zremrangebyscore(self.QUEUE_RATE_LIMITER(queue=queue), min=0, max=earliest_time.timestamp())
         await pipe.execute()
 
-    async def get_next_task(self, queues: Sequence[str], pop_timeout: int = 0) -> Task | None:
+    async def get_next_task(self, queues: Sequence[str], pop_timeout: float = 0) -> Task | None:
         """
         Get the next task from the given queues, tried in the order given.
 
         Within a queue, tasks come out in score order, lowest first: the score is the
         submission time, so the oldest task goes first. Across queues, ``BZPOPMIN`` pops
         from the first non-empty key in ``queues``' order, which the caller sets
-        (``SubmissionRateLimiter.concurrency_limits``: priority, then turns).
+        (``SubmissionRateLimiter.concurrency_limits``: priority, then turns). Waits at most
+        ``pop_timeout`` seconds (``BZPOPMIN``'s own 0 would mean forever; here it means a
+        single non-blocking try).
         """
         task_queues = [self.TASKS_BY_QUEUE(queue=queue) for queue in queues]
-        while pop_result := await self._data_store.bzpopmin(task_queues, timeout=pop_timeout):
-            queue_name, task_id_bytes, _ = cast("tuple[bytes, bytes, float]", pop_result)
+        while pop_result := await self._pop(task_queues, pop_timeout):
+            queue_name, task_id_bytes, _ = pop_result
             logger.debug("Popped task %s from %s", task_id_bytes, queue_name)
             task = await self._state.get_task(ULID.from_bytes(task_id_bytes))
             if task:
@@ -1389,5 +1395,21 @@ class _SharedRedisTaskSubmitBase:
             tasks_missing_data.add(1)
             now = dt.datetime.now(dt.UTC)
             await self._data_store.zadd(self.DLQ_MISSING_DATA, {task_id_bytes: now.timestamp()})
-        logger.info("task query timed out")
+        logger.debug("task query timed out")
+        return None
+
+    async def _pop(self, keys: list[str], pop_timeout: float) -> tuple[bytes, bytes, float] | None:
+        """One pop across *keys* in order: ``BZPOPMIN`` for up to *pop_timeout*, or one non-blocking try."""
+        if not keys:
+            return None
+        if pop_timeout > 0:
+            return cast(
+                "tuple[bytes, bytes, float] | None",
+                await self._data_store.bzpopmin(keys, timeout=pop_timeout),
+            )
+        for key in keys:
+            popped = cast("list[tuple[bytes, float]]", await self._data_store.zpopmin(key))
+            if popped:
+                member, score = popped[0]
+                return key.encode(), member, score
         return None

@@ -308,3 +308,26 @@ with `force_saga=True`.
   generated scripts are identical (whitespace aside) to the hand-written ones they replace.
 - **9. Dead code.** `mark_dag_run_complete` (protocol, three implementations, two Lua
   scripts, the dummy) is removed; its tests now close the run's last task instead.
+
+## Third code review: findings 1-8 by root cause (done)
+
+Reproduced in `tests/test_review_round3.py` (Redis and SQL) and, for finding 5,
+`frontend/src/utils/dagViews.test.js`; every reproduction failed before its fix.
+
+- **A. Post-processing is the framework's own phase (findings 1, 6).** The worker calls
+  `StateManager.shield_from_user_cancel` when the task's function returns or raises, and at
+  the start of a continuation redo: user and DAG cancels no longer reach it (a STALE cancel
+  still does), so a DAG cancel cannot cut a completed task's post-processing short.
+  `request_task_cancellation` refuses a STARTED redo. A redo refreshes its own heartbeat
+  (`TaskProcessor._keeping_alive`, a third of `max_heartbeat_interval`).
+- **B. A run's tasks are the tasks registered in it (finding 2).** SQL's `get_dag_run`
+  reads `dag_run_pending`, as Redis reads its pending and closed sets, so the pre-saved
+  collector no longer keeps a cancelled run `cancelling`. The DAG page takes as roots only
+  parentless top-level tasks no other task's specs name (finding 5, `runRootSpecs`).
+- **C. Creating a task never overwrites one (findings 4, 7).** The submit scripts are
+  create-only (`TaskAlreadyExistsError`); `StateManager.create_task` is the compare-and-set
+  on absence, used by `schedule_new_task`. A resubmit returns the stored task. The API
+  binds `TaskSubmission`, and `validate_task` refuses `jobbers__` names.
+- **D. A fetch waits at most the poll interval (finding 3).** `--poll-interval` (default
+  `DEFAULT_POLL_INTERVAL`, 1s) is `BZPOPMIN`'s timeout and SQL's wait between polls.
+- Finding 8: the Plan view's tooltip no longer mentions error paths.

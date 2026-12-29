@@ -6,13 +6,15 @@ SQLAlchemy task submit adapter.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import case, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
+from ulid import ULID
 
-from jobbers.adapters.sql.task_state import _row_to_task, _task_to_row, _upsert_task
+from jobbers.adapters.sql.task_state import _row_to_task, _task_to_row
 from jobbers.migrations.schema import (
     dag_run_pending,
     dag_runs,
@@ -22,6 +24,7 @@ from jobbers.migrations.schema import (
     tasks,
 )
 from jobbers.models.dag import DagRunStatus
+from jobbers.models.task import TaskAlreadyExistsError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -91,14 +94,22 @@ class SQLTaskSubmit:
     def _use_for_update(self) -> bool:
         return "sqlite" not in self._dsn
 
-    async def get_next_task(self, queues: Sequence[str], pop_timeout: int = 0) -> Task | None:
+    async def get_next_task(self, queues: Sequence[str], pop_timeout: float = 0) -> Task | None:
         """
         Atomically pop and return the next queued task, trying ``queues`` in order.
 
         The first queue in ``queues`` that has a task gives its oldest one, as Redis's
-        ``BZPOPMIN`` does with its keys. Non-blocking: ``pop_timeout`` is ignored. Removes
-        the entry from ``task_queue`` so subsequent calls will not return the same task.
+        ``BZPOPMIN`` does with its keys. Removes the entry from ``task_queue`` so
+        subsequent calls will not return the same task. SQL has no blocking pop: with
+        nothing queued it waits ``pop_timeout`` (the worker's poll interval) and returns
+        None, and the caller polls again.
         """
+        task = await self._pop(queues)
+        if task is None and pop_timeout > 0:
+            await asyncio.sleep(pop_timeout)
+        return task
+
+    async def _pop(self, queues: Sequence[str]) -> Task | None:
         if not queues:
             return None
         rank = case({q: i for i, q in enumerate(queues)}, value=task_queue.c.queue)
@@ -153,13 +164,17 @@ class SQLTaskSubmit:
                 await _register_dag_run(session, task)
 
     async def submit_task(self, task: Task) -> bool:
-        """Submit a task directly (non-staged)."""
+        """
+        Create and enqueue a new task directly (non-staged).
+
+        Raises TaskAlreadyExistsError, having written nothing, if the task's row exists.
+        """
         assert task.submitted_at  # noqa: S101
         row = _task_to_row(task)
         task_id_str = str(task.id)
         async with self._sf() as session:
             async with session.begin():
-                await _upsert_task(session, row)
+                await _insert_new_task(session, row)
                 result = await session.execute(
                     update(task_queue)
                     .where(task_queue.c.task_id == task_id_str)
@@ -180,9 +195,11 @@ class SQLTaskSubmit:
 
         Mirrors the Redis sorted-set sliding window: ``rate_limit_entries`` holds one row
         per (queue, task_id) currently inside the window. Expired entries are pruned before
-        the limit check, and re-submitting an already-tracked task_id is idempotent (refreshes
-        the timestamp without consuming a new slot). A per-queue row in ``rate_limit_anchors``
-        is locked via SELECT ... FOR UPDATE to serialize concurrent submitters to the same queue.
+        the limit check; an id still in the window (its record deleted by ``cleanup_on``)
+        does not take a second slot. A per-queue row in ``rate_limit_anchors`` is locked via
+        SELECT ... FOR UPDATE to serialize concurrent submitters to the same queue.
+
+        Raises TaskAlreadyExistsError, having written nothing, if the task's row exists.
         """
         assert task.submitted_at  # noqa: S101
         period = queue_config.period_in_seconds()
@@ -197,6 +214,8 @@ class SQLTaskSubmit:
 
         async with self._sf() as session:
             async with session.begin():
+                if (await session.execute(select(tasks.c.id).where(tasks.c.id == task_id_str))).first():
+                    raise TaskAlreadyExistsError(task.id)
                 async with session.begin_nested() as sp:
                     try:
                         await session.execute(insert(rate_limit_anchors).values(queue=queue_name))
@@ -249,7 +268,7 @@ class SQLTaskSubmit:
                         )
                     )
 
-                await _upsert_task(session, _task_to_row(task))
+                await _insert_new_task(session, _task_to_row(task))
                 enqueue_result = await session.execute(
                     update(task_queue)
                     .where(task_queue.c.task_id == task_id_str)
@@ -278,3 +297,17 @@ class SQLTaskSubmit:
                         rate_limit_entries.c.submitted_at < cutoff,
                     )
                 )
+
+
+async def _insert_new_task(session: AsyncSession, row: dict[str, Any]) -> None:
+    """
+    Insert a new task row; raise TaskAlreadyExistsError if one with its id exists.
+
+    The primary key decides, so of two submitters creating one id concurrently exactly
+    one succeeds. Raising out of the caller's transaction rolls back everything it wrote.
+    """
+    try:
+        async with session.begin_nested():
+            await session.execute(insert(tasks).values(**row))
+    except IntegrityError as exc:
+        raise TaskAlreadyExistsError(ULID.from_str(row["id"])) from exc

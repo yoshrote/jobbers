@@ -15,6 +15,12 @@ SYSTEM_TASK_PREFIX = "jobbers__"
 DEFAULT_QUEUE = "default"
 DEFAULT_ROLE = "default"
 
+# How long a worker waits for a task before it re-reads its queues (a pause, a role change,
+# a capacity freed): the timeout of Redis's blocking pop, and the wait between SQL's
+# polls. A worker's --poll-interval overrides it. Bounds how long a pause or role edit
+# takes to reach an idle worker, and on SQL how long a task can wait for one.
+DEFAULT_POLL_INTERVAL = 1.0
+
 # Stands in for a router node whose selection failed. Re-runs the router against the
 # parent's stored results when resumed; see jobbers/system_tasks.py.
 RERUN_ROUTER_TASK = f"{SYSTEM_TASK_PREFIX}rerun_router"

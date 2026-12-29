@@ -38,7 +38,7 @@ from jobbers.models.dag import (
     ScopeCloseResult,
     dag_run_in_progress,
 )
-from jobbers.models.task import PaginationOrder, Task, TaskPagination
+from jobbers.models.task import PaginationOrder, Task, TaskPagination, stored_task_matches
 from jobbers.models.task_status import TaskStatus
 from jobbers.utils.sql_transaction import SQLTransactionBatch
 
@@ -356,7 +356,7 @@ class SQLTaskState:
     async def atomic_save_if_status(
         self,
         task: Task,
-        expected: TaskStatus,
+        expected: TaskStatus | None,
         stage_extra: Callable[[TransactionHandle], None],
         *,
         require: Callable[[Task], bool] | None = None,
@@ -376,7 +376,7 @@ class SQLTaskState:
     async def atomic_save_if_status_results(
         self,
         task: Task,
-        expected: TaskStatus,
+        expected: TaskStatus | None,
         stage_extra: Callable[[TransactionHandle], None],
         *,
         require: Callable[[Task], bool] | None = None,
@@ -384,12 +384,20 @@ class SQLTaskState:
         """``atomic_save_if_status``, returning the batch's per-op results (save first), or None if not applied."""
         pipe = self.pipeline(transaction=True)
         current = await self.read_for_watch(pipe, task.id)
-        if current is None or current.status != expected or (require is not None and not require(current)):
+        if not stored_task_matches(current, expected, require):
             await pipe.execute()
             return None
         self.stage_save(pipe, task)
         stage_extra(pipe)
-        return list(await pipe.execute())
+        try:
+            return list(await pipe.execute())
+        except IntegrityError:
+            # A create (expected None) racing another create of the same id: the row did
+            # not exist when read (an absent row cannot be locked), and the primary key
+            # lets only one insert through. The whole transaction rolled back.
+            if expected is None:
+                return None
+            raise
 
     async def submit_tasks_if_new(self, tasks: list[Task], *, enqueue: bool = True) -> list[Task]:
         """
@@ -927,12 +935,15 @@ class SQLTaskState:
             run_row = run_result.first()
             if run_row is None:
                 return None
+            # A run's tasks are the tasks registered in it (pending or closed), as on Redis:
+            # not every row carrying its dag_run_id. A fan-out's collector is saved at
+            # dispatch, UNSUBMITTED, and joins the run only when it is submitted.
             task_result = await session.execute(
-                select(tasks.c.id).where(tasks.c.dag_run_id == dag_run_id_str)
+                select(dag_run_pending.c.task_id).where(dag_run_pending.c.dag_run_id == dag_run_id_str)
             )
             # ULIDs sort lexicographically by creation time; sort here so task_ids
             # is chronologically ordered regardless of the row order SQL returns.
-            task_ids = sorted(ULID.from_str(row.id) for row in task_result.all())
+            task_ids = sorted(ULID.from_str(row.task_id) for row in task_result.all())
         status = DagRunStatus(run_row.status)
         if run_row.cancelled_at is not None:
             # Once cancellation is requested, the raw "status" column (still being

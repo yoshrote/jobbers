@@ -76,9 +76,8 @@ async def _by_name(sm, dag_run_id: ULID) -> dict[str, list[Task]]:
     Group the run's *released* tasks by name.
 
     A fan-out's collector is pre-saved at dispatch, UNSUBMITTED, until its last arm
-    finishes. SQL lists it among the run's tasks from then on (run membership is read from
-    the tasks table); Redis only once it is submitted. Skipping UNSUBMITTED tasks makes
-    "the collector has not been released yet" read the same on both.
+    finishes, and is listed among the run's tasks only once it is submitted. Skipping
+    UNSUBMITTED tasks keeps that explicit should a listing ever include it.
     """
     detail = await sm.task_state.get_dag_run(dag_run_id)
     assert detail is not None

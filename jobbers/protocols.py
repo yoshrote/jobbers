@@ -222,11 +222,13 @@ class TaskSubmitProtocol(Protocol):  # pragma: no cover
         """Check the sliding rate-limit window and enqueue only if under the limit."""
         ...
 
-    async def get_next_task(self, queues: Sequence[str], pop_timeout: int = 0) -> Task | None:
+    async def get_next_task(self, queues: Sequence[str], pop_timeout: float = 0) -> Task | None:
         """
-        Blocking pop of the next task, trying ``queues`` in the order given.
+        Pop the next task, trying ``queues`` in the order given, waiting at most ``pop_timeout`` seconds.
 
-        The first queue with a task gives its oldest one. Returns None on timeout.
+        The first queue with a task gives its oldest one. Returns None if none arrived in
+        time; 0 does not wait. Never waits longer: the caller re-reads its queues (pauses,
+        role membership, capacity) between calls, so an unbounded wait would hide them.
         """
         ...
 
@@ -519,7 +521,9 @@ class TaskQueueProtocol(Protocol):  # pragma: no cover
         """Enqueue task_id into queue with the given score.  Returns False if already queued (NX)."""
         ...
 
-    async def get_next_task_id(self, queues: Sequence[str], pop_timeout: int = 0) -> tuple[ULID, str] | None:
+    async def get_next_task_id(
+        self, queues: Sequence[str], pop_timeout: float = 0
+    ) -> tuple[ULID, str] | None:
         """
         Blocking pop, trying ``queues`` in the order given.  Returns (task_id, queue_name) or None.
 
@@ -660,13 +664,17 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
     async def atomic_save_if_status(
         self,
         task: Task,
-        expected: TaskStatus,
+        expected: TaskStatus | None,
         stage_extra: Callable[[TransactionHandle], None],
         *,
         require: Callable[[Task], bool] | None = None,
     ) -> bool:
         """
         Save *task* only if its stored status is still ``expected``, with extra staged ops.
+
+        ``expected`` None means the task must not exist yet: the compare-and-set that
+        creates one (``StateManager.create_task``). Two creators of one id race to exactly
+        one write: Redis by WATCH, SQL by the primary key (an absent row cannot be locked).
 
         Reads the stored task under lock; if its status matches ``expected`` and
         ``require`` (if given) accepts the stored task, stages the caller-supplied
@@ -681,7 +689,7 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
     async def atomic_save_if_status_results(
         self,
         task: Task,
-        expected: TaskStatus,
+        expected: TaskStatus | None,
         stage_extra: Callable[[TransactionHandle], None],
         *,
         require: Callable[[Task], bool] | None = None,

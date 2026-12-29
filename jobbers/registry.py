@@ -199,9 +199,8 @@ def reset_registry() -> None:
 
     Named *reset* rather than *clear* because the baseline is not empty — jobbers' own
     ``jobbers__*`` tasks are registered again on the way out. They have to exist for a
-    worker to be able to record a router failure at all, and ``validate_task`` rejects
-    anything absent from the registry, so re-seeding eagerly here keeps submission order
-    from mattering.
+    worker to be able to record or rerun a router failure at all, so re-seeding eagerly
+    here keeps registration order from mattering.
     """
     _task_function_map.clear()
     _router_function_map.clear()

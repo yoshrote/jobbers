@@ -1,6 +1,7 @@
 import datetime as dt
 import logging
 import types
+from collections.abc import Callable
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Any, Self, get_args, get_origin, get_type_hints
 
@@ -55,6 +56,19 @@ def _parse_ulid(v: object) -> ULID | None:
 Timestamp = Annotated[dt.datetime | None, BeforeValidator(_parse_timestamp)]
 ULIDField = Annotated[ULID, BeforeValidator(_parse_ulid)]
 OptionalULIDField = Annotated[ULID | None, BeforeValidator(_parse_ulid)]
+
+
+class TaskAlreadyExistsError(Exception):
+    """
+    Raised by a submit adapter, having written nothing, when the task it was asked to create exists.
+
+    Creating a task never overwrites one: a resubmit of a stored id (a client retrying a
+    request, or reusing an id) leaves the stored task exactly as it is.
+    """
+
+    def __init__(self, task_id: ULID) -> None:
+        super().__init__(f"Task {task_id} already exists.")
+        self.task_id = task_id
 
 
 class Task(BaseModel):
@@ -453,3 +467,18 @@ class TaskPagination(BaseModel):
     def serialize_start(self, value: ULID | None) -> str | None:
         """Serialize ULID to string for JSON output."""
         return str(value) if value is not None else None
+
+
+def stored_task_matches(
+    current: Task | None, expected: TaskStatus | None, require: Callable[[Task], bool] | None = None
+) -> bool:
+    """
+    Whether a compare-and-set on *expected* applies to the stored task *current*.
+
+    ``expected`` None means "the task must not exist yet": the compare-and-set that
+    creates a task (``StateManager.create_task``). Otherwise the stored task must exist,
+    have that status, and pass *require* if one is given.
+    """
+    if expected is None:
+        return current is None
+    return current is not None and current.status == expected and (require is None or require(current))

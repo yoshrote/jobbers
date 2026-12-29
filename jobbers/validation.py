@@ -1,4 +1,5 @@
 from jobbers import registry
+from jobbers.constants import SYSTEM_TASK_PREFIX
 from jobbers.models.task import Task
 from jobbers.state_manager import StateManager
 
@@ -10,7 +11,11 @@ class ValidationError(Exception):
 
 
 async def validate_task(task: Task, state_manager: StateManager) -> None:
-    """Validate task before submission. Raises ValidationError if invalid."""
+    """Validate a client's task before submission. Raises ValidationError if invalid."""
+    if task.name.startswith(SYSTEM_TASK_PREFIX):
+        # jobbers__ tasks are the framework's (a router placeholder, say): it writes them
+        # itself, with parameters only it can build. A client never submits one.
+        raise ValidationError(f"Task {task.name} is a jobbers system task and cannot be submitted")
     task_config = registry.get_task_config(task.name, task.version)
     if task_config is None:
         raise ValidationError(f"Unknown task {task.name} v{task.version}")

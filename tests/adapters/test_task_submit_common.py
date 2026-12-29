@@ -13,7 +13,7 @@ import pytest
 from ulid import ULID
 
 from jobbers.models.queue_config import QueueConfig, RatePeriod
-from jobbers.models.task import Task, TaskPagination
+from jobbers.models.task import Task, TaskAlreadyExistsError, TaskPagination
 from jobbers.models.task_status import TaskStatus
 
 FROZEN_TIME = dt.datetime(2024, 1, 1, tzinfo=dt.UTC)
@@ -54,22 +54,43 @@ async def test_submit_task(task_adapter):
 
 
 @pytest.mark.asyncio
-async def test_submit_task_twice_updates_only(task_adapter):
-    """Submitting the same task ID twice updates the data without duplicating the queue entry."""
+async def test_submitting_an_existing_id_writes_nothing(task_adapter):
+    """A submit is a create: an existing task is left exactly as it is, and the submit raises."""
     state, submit = task_adapter
     task = Task(id=ULID1, name="Initial Task", status="unsubmitted")
     task.set_status(TaskStatus.SUBMITTED)
     await submit.submit_task(task)
 
     updated = Task(id=ULID1, name="Updated Task", status="completed", submitted_at=task.submitted_at)
-    await submit.submit_task(updated)
+    with pytest.raises(TaskAlreadyExistsError):
+        await submit.submit_task(updated)
 
     saved = await state.get_task(ULID1)
     assert saved is not None
-    assert saved.name == "Updated Task"
-    assert saved.status == TaskStatus.COMPLETED
-    assert saved.submitted_at == task.submitted_at
+    assert saved.name == "Initial Task"
+    assert saved.status == TaskStatus.SUBMITTED
     assert len(await state.get_all_tasks(TaskPagination(queue=task.queue))) == 1
+
+
+@pytest.mark.asyncio
+async def test_submitting_an_existing_id_rate_limited_writes_nothing(task_adapter):
+    """The rate-limited submit is a create too, and refuses an existing id before the limit check."""
+    state, submit = task_adapter
+    queue_config = QueueConfig(
+        name="default", rate_numerator=5, rate_denominator=1, rate_period=RatePeriod.MINUTE
+    )
+    now = dt.datetime.now(dt.UTC)
+    assert await submit.submit_rate_limited_task(make_task(task_id=ULID1, submitted_at=now), queue_config)
+    done = make_task(task_id=ULID1, submitted_at=now)
+    done.status = TaskStatus.COMPLETED
+    await state.save_task(done)
+
+    with pytest.raises(TaskAlreadyExistsError):
+        await submit.submit_rate_limited_task(make_task(task_id=ULID1, submitted_at=now), queue_config)
+
+    saved = await state.get_task(ULID1)
+    assert saved is not None
+    assert saved.status == TaskStatus.COMPLETED
 
 
 # ── enqueue ───────────────────────────────────────────────────────────────────
@@ -232,7 +253,12 @@ async def test_submit_rate_limited_task_rejects_when_limit_reached(task_adapter)
 
 @pytest.mark.asyncio
 async def test_submit_rate_limited_task_resubmit_same_id_is_idempotent(task_adapter):
-    """Resubmitting the same task ID inside the window doesn't consume a second capacity slot."""
+    """
+    An id still in the window whose record is gone (cleanup_on) doesn't take a second slot.
+
+    Resubmitting an id whose record exists is refused outright
+    (``test_submitting_an_existing_id_rate_limited_writes_nothing``).
+    """
     state, submit = task_adapter
     queue_config = QueueConfig(
         name="default", rate_numerator=1, rate_denominator=1, rate_period=RatePeriod.MINUTE
@@ -243,6 +269,7 @@ async def test_submit_rate_limited_task_resubmit_same_id_is_idempotent(task_adap
     now = dt.datetime.now(dt.UTC)
     task = make_task(task_id=ULID1, submitted_at=now)
     assert await submit.submit_rate_limited_task(task, queue_config) is True
+    await state.delete_task(task)  # its cleanup_on deleted the record; the window entry stays
 
     resubmit = make_task(task_id=ULID1, submitted_at=now)
     assert await submit.submit_rate_limited_task(resubmit, queue_config) is True
@@ -261,8 +288,8 @@ async def test_submit_rate_limited_task_reused_id_after_window_expiry_respects_c
 
     A task ID whose rate-limit window entry has expired must go through the full
     capacity check again, even though its blob still exists in storage from a much
-    earlier submission (e.g. it ran to completion long ago and is now being
-    resubmitted with the same ID).
+    earlier submission (e.g. it ran to completion long ago, its record was deleted, and
+    it is now being resubmitted with the same ID).
 
     Before the fix, the Redis Lua script used blob existence -- which persists
     indefinitely -- as its "already tracked, skip the check" signal instead of the
@@ -282,6 +309,9 @@ async def test_submit_rate_limited_task_reused_id_after_window_expiry_respects_c
     # unconditionally resets submitted_at to real "now" for the SUBMITTED case.
     old_task = make_task(task_id=ULID1, submitted_at=FROZEN_TIME)
     assert await submit.submit_rate_limited_task(old_task, queue_config) is True
+    # Long finished and deleted (cleanup_on): an id whose record still exists is refused
+    # outright, as test_submitting_an_existing_id_rate_limited_writes_nothing shows.
+    await state.delete_task(old_task)
 
     # A different task now consumes the queue's only current capacity slot.
     now = dt.datetime.now(dt.UTC)

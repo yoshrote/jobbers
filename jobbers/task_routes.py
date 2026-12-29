@@ -78,31 +78,65 @@ async def read_root() -> RootResponse:
     return RootResponse(message="Welcome to Task Manager!", tasks=list(registry.get_tasks()))
 
 
+class TaskSubmission(BaseModel):
+    """
+    A task as a client submits it: only the fields a client may set.
+
+    Every other field of a stored task (its status, results, run and scope membership,
+    continuation state) is the framework's, so a body carrying one -- a copy of a stored
+    task's JSON, say -- has it ignored rather than trusted.
+    """
+
+    id: ULID = Field(description="The task's id. Resubmitting an existing id leaves that task alone.")
+    name: str = Field(description="Registered task name.")
+    version: int = Field(default=0, description="Registered task version.")
+    queue: str = Field(default="default", description="The queue the task runs on; it must exist.")
+    parameters: dict[str, Any] = Field(default_factory=dict, description="Arguments for the task function.")
+
+    def to_task(self) -> Task:
+        return Task(
+            id=self.id, name=self.name, version=self.version, queue=self.queue, parameters=self.parameters
+        )
+
+
+def _submitted(requested: Task, stored: Task, done: str) -> str:
+    """Return *done*, or that a task with the id already existed and was left alone."""
+    if stored is requested:
+        return done
+    return f"Task {stored.id} already exists with status '{stored.status}'; it was left as it is"
+
+
 @app.post("/submit-task")
-async def submit_task(task: Task) -> dict[str, Any]:
-    """Handle task submission."""
+async def submit_task(submission: TaskSubmission) -> dict[str, Any]:
+    """
+    Handle task submission.
+
+    Resubmitting an existing task id (a retried request) is a no-op: the response carries
+    the stored task, unchanged.
+    """
     logger.info("Submitting a task")
+    task = submission.to_task()
     state_manager = db.get_state_manager()
     try:
         await validate_task(task, state_manager)
     except ValidationError as ex:
         raise HTTPException(status_code=400, detail=str(ex)) from ex
     try:
-        await state_manager.submit_task(task)
+        stored = await state_manager.submit_task(task)
     except TaskRateLimitedError as ex:
         raise HTTPException(status_code=429, detail=str(ex)) from ex
     except TaskException as ex:
         raise HTTPException(status_code=400, detail=f"Invalid task parameters: {ex}") from ex
     return {
-        "message": "Task submitted successfully",
-        "task": task.summarized(),
+        "message": _submitted(task, stored, "Task submitted successfully"),
+        "task": stored.summarized(),
     }
 
 
 class ScheduleTaskRequest(BaseModel):
     """Request body for scheduling a task at a specific time."""
 
-    task: Task
+    task: TaskSubmission
     run_at: dt.datetime = Field(description="UTC datetime when the task should be executed.")
 
 
@@ -110,15 +144,16 @@ class ScheduleTaskRequest(BaseModel):
 async def schedule_task(request: ScheduleTaskRequest) -> dict[str, Any]:
     """Schedule a task to run at a specific UTC datetime."""
     logger.info("Scheduling task %s to run at %s", request.task.name, request.run_at)
+    task = request.task.to_task()
     sm = db.get_state_manager()
     try:
-        await validate_task(request.task, sm)
+        await validate_task(task, sm)
     except ValidationError as ex:
         raise HTTPException(status_code=400, detail=str(ex)) from ex
-    await sm.schedule_new_task(request.task, request.run_at)
+    stored = await sm.schedule_new_task(task, request.run_at)
     return {
-        "message": "Task scheduled successfully",
-        "task": request.task.summarized(),
+        "message": _submitted(task, stored, "Task scheduled successfully"),
+        "task": stored.summarized(),
         "run_at": request.run_at.isoformat(),
     }
 

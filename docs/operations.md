@@ -125,6 +125,8 @@ jobbers_worker <task_module>
 
 Starts a worker process that pulls tasks from Redis queues and executes them. Like the manager, it loads `<task_module>` to register task functions. Pass `--static-config routing.json` to use a static routing backend.
 
+**`--poll-interval SECONDS`** (default `1.0`) is how long an idle worker waits for a task before it re-reads its queues: the timeout of Redis's blocking pop, and the wait between polls on SQL, which has no blocking pop. It bounds how long a queue pause, a role change or freed capacity takes to reach an idle worker, and on SQL how long a newly queued task can wait for one. Lower it for faster reaction at the cost of one more round trip per interval per idle worker; raising it makes idle workers cheaper and slower to notice changes. A busy worker is unaffected: it re-reads its queues before every fetch.
+
 **Environment variables:**
 
 | Variable | Default | Description |
@@ -164,9 +166,9 @@ curl -X POST http://localhost:8000/roles/default/refresh
 # {"role": "default", "refresh_tag": "01JT..."}
 ```
 
-**Immediate notification via pub/sub.** In addition to polling, each worker subscribes to the Redis channel `queue-config-refresh:{role}` when it starts. Whenever a tag is bumped the Manager publishes to that channel, so workers that are idle (sleeping between polls) will receive the notification on their next loop iteration rather than waiting for the next BZPOPMIN timeout.
+**Notification via pub/sub.** In addition to polling, each worker subscribes to the Redis channel `queue-config-refresh:{role}` when it starts. Whenever a tag is bumped the Manager publishes to that channel, and the worker picks the change up on its next loop iteration.
 
-**Typical propagation latency.** For workers actively pulling tasks the lag is one loop iteration — effectively immediate. For idle workers it is bounded by the BZPOPMIN timeout (default: no timeout, returns on the next task arrival) plus the time to the next `queues()` call. In practice the pub/sub message arrives before the next task, so the effective lag is low.
+**Typical propagation latency.** For workers actively pulling tasks the lag is one loop iteration — effectively immediate. An idle worker waits at most its `--poll-interval` (default 1 second) for a task before the next iteration, so that bounds its lag. (The wait used to have no timeout on Redis, so an idle worker could miss a role change or a pause until a task arrived, and then take that task from a queue it should no longer read.)
 
 **Observability.** Two OTel metrics track refresh activity on each worker:
 

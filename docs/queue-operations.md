@@ -202,7 +202,8 @@ have to stop the producers, or change what they name, which is a deploy.
 
 **Pausing holds work; it does not refuse it.** `PUT /queues/{name}` with
 `"paused": true` stops every worker taking tasks from the queue on its next fetch,
-whatever its role. Submissions, retries, scheduler dispatch and fan-out arms still
+whatever its role. An idle worker's fetch lasts at most its `--poll-interval` (default
+1 second), so a task submitted within that window of the pause can still be taken. Submissions, retries, scheduler dispatch and fan-out arms still
 land in the queue and wait, so nothing is rejected and no DAG is broken mid-dispatch.
 Running tasks finish normally. `"paused": false` lets workers drain the backlog. A
 pause is the reversible alternative to removing a queue from its roles, and it
