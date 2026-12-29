@@ -81,6 +81,9 @@ tasks = Table(
     Column("retried_at", DateTime(timezone=True), nullable=True),
     Column("started_at", DateTime(timezone=True), nullable=True),
     Column("heartbeat_at", DateTime(timezone=True), nullable=True),
+    # A user's cancel request, part of the heartbeat lease: set only while heartbeat_at is,
+    # cleared with it. Never written by a record save (Task has no such field).
+    Column("cancel_requested", Boolean, nullable=False, server_default="0"),
     Column("completed_at", DateTime(timezone=True), nullable=True),
     Column("parent_ids", Text, nullable=False, default="[]"),
     Column("cron_id", String(26), nullable=True),
@@ -115,6 +118,19 @@ Index(
     tasks.c.status,
     tasks.c.completed_at,
 )
+
+# Saga writes (jobbers.models.saga) recorded with the task-state commit they follow and
+# deleted once run: at most one per (kind, task). Holds only unfinished writes.
+task_saga_writes = Table(
+    "task_saga_writes",
+    metadata,
+    Column("kind", String, primary_key=True),
+    Column("task_id", String(26), primary_key=True),
+    Column("token", String(26), nullable=False),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    Column("at", DateTime(timezone=True), nullable=False),
+)
+Index("idx_task_saga_writes_recorded", task_saga_writes.c.kind, task_saga_writes.c.recorded_at)
 
 task_queue = Table(
     "task_queue",
@@ -375,6 +391,7 @@ TABLE_GROUPS: dict[str, list[Table]] = {
     "task_state": [
         tasks,
         task_queue,
+        task_saga_writes,
         task_fan_in,
         fan_in_anchors,
         dag_runs,

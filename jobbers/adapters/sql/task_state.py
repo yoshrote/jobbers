@@ -29,6 +29,7 @@ from jobbers.migrations.schema import (
     fan_in_anchors,
     task_fan_in,
     task_queue,
+    task_saga_writes,
     tasks,
 )
 from jobbers.models.dag import (
@@ -38,6 +39,7 @@ from jobbers.models.dag import (
     ScopeCloseResult,
     dag_run_in_progress,
 )
+from jobbers.models.saga import PendingSagaWrite, SagaWrite
 from jobbers.models.task import (
     PaginationOrder,
     Task,
@@ -100,6 +102,14 @@ def _fan_in_rows(dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID]) 
         {"fan_in_key": fan_in_key, "task_id": str(pid), "created_at": now, "dag_run_id": run}
         for pid in predecessor_ids
     ]
+
+
+_IN_CHUNK = 500  # ids per IN (...): well under every backend's bound-parameter limit
+
+
+def _chunks(ids: list[str]) -> list[list[str]]:
+    """Split *ids* into IN-list sized chunks."""
+    return [ids[i : i + _IN_CHUNK] for i in range(0, len(ids), _IN_CHUNK)]
 
 
 def _ensure_utc(d: dt.datetime | None) -> dt.datetime | None:
@@ -511,8 +521,7 @@ class SQLTaskState:
         session = await pipe._get_session()
         ids = sorted(set(task_ids))
         found: dict[ULID, Task | None] = dict.fromkeys(ids)
-        for start in range(0, len(ids), 500):
-            chunk = [str(t) for t in ids[start : start + 500]]
+        for chunk in _chunks([str(t) for t in ids]):
             stmt = select(tasks).where(tasks.c.id.in_(chunk)).order_by(tasks.c.id)
             if lock:
                 stmt = stmt.with_for_update()
@@ -539,19 +548,45 @@ class SQLTaskState:
         assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
 
         async def _set(s: AsyncSession) -> None:
-            await s.execute(update(tasks).where(tasks.c.id == task_id_str).values(heartbeat_at=beat))
+            await s.execute(
+                update(tasks)
+                .where(tasks.c.id == task_id_str)
+                .values(heartbeat_at=beat, cancel_requested=False)
+            )
 
         pipe.add_op(_set)
 
     def stage_remove_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
-        """Stage an UPDATE that clears heartbeat_at for this task."""
+        """Stage an UPDATE that clears heartbeat_at for this task, and the lease's cancel request."""
         task_id_str = str(task.id)
         assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
 
         async def _clear(s: AsyncSession) -> None:
-            await s.execute(update(tasks).where(tasks.c.id == task_id_str).values(heartbeat_at=None))
+            await s.execute(
+                update(tasks)
+                .where(tasks.c.id == task_id_str)
+                .values(heartbeat_at=None, cancel_requested=False)
+            )
 
         pipe.add_op(_clear)
+
+    def stage_record_saga_write(self, pipe: TransactionHandle, write: PendingSagaWrite) -> None:
+        """Stage replacing the (kind, task) saga-write row with *write*."""
+        assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
+        key = (task_saga_writes.c.kind == write.kind.value, task_saga_writes.c.task_id == str(write.task_id))
+        row = {
+            "kind": write.kind.value,
+            "task_id": str(write.task_id),
+            "token": write.token,
+            "recorded_at": write.recorded_at,
+            "at": write.at,
+        }
+
+        async def _record(s: AsyncSession) -> None:
+            await s.execute(delete(task_saga_writes).where(*key))
+            await s.execute(insert(task_saga_writes).values(**row))
+
+        pipe.add_op(_record)
 
     async def atomic_save_if_status(
         self,
@@ -756,8 +791,80 @@ class SQLTaskState:
         async with self._sf() as session:
             async with session.begin():
                 await session.execute(
-                    update(tasks).where(tasks.c.id == str(task.id)).values(heartbeat_at=None)
+                    update(tasks)
+                    .where(tasks.c.id == str(task.id))
+                    .values(heartbeat_at=None, cancel_requested=False)
                 )
+
+    async def request_task_cancel(self, task: Task) -> bool:
+        """Set cancel_requested on the task's row if it holds a heartbeat lease."""
+        async with self._sf() as session:
+            async with session.begin():
+                result = await session.execute(
+                    update(tasks)
+                    .where(tasks.c.id == str(task.id), tasks.c.heartbeat_at.is_not(None))
+                    .values(cancel_requested=True)
+                )
+                return bool(result.rowcount)  # type: ignore[attr-defined]
+
+    async def get_cancel_requests(
+        self, task_ids: Sequence[ULID], dag_run_ids: Sequence[ULID]
+    ) -> tuple[set[ULID], set[ULID]]:
+        """Read the requested ids among *task_ids* and the cancelling runs among *dag_run_ids*."""
+        requested: set[ULID] = set()
+        cancelling: set[ULID] = set()
+        if not task_ids and not dag_run_ids:
+            return requested, cancelling
+        async with self._sf() as session:
+            for chunk in _chunks([str(t) for t in task_ids]):
+                rows = await session.execute(
+                    select(tasks.c.id).where(tasks.c.id.in_(chunk), tasks.c.cancel_requested.is_(True))
+                )
+                requested.update(ULID.from_str(r.id) for r in rows)
+            for chunk in _chunks([str(r) for r in dag_run_ids]):
+                rows = await session.execute(
+                    select(dag_runs.c.dag_run_id).where(
+                        dag_runs.c.dag_run_id.in_(chunk), dag_runs.c.cancelled_at.is_not(None)
+                    )
+                )
+                cancelling.update(ULID.from_str(r.dag_run_id) for r in rows)
+        return requested, cancelling
+
+    async def clear_saga_write(self, write: PendingSagaWrite) -> None:
+        """Delete the write's row if it still carries the write's token."""
+        async with self._sf() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(task_saga_writes).where(
+                        task_saga_writes.c.kind == write.kind.value,
+                        task_saga_writes.c.task_id == str(write.task_id),
+                        task_saga_writes.c.token == write.token,
+                    )
+                )
+
+    async def get_saga_writes(
+        self, kind: SagaWrite, recorded_before: dt.datetime, limit: int = 500
+    ) -> list[PendingSagaWrite]:
+        """Read the kind's rows recorded before the cutoff, oldest first."""
+        async with self._sf() as session:
+            rows = await session.execute(
+                select(task_saga_writes)
+                .where(
+                    task_saga_writes.c.kind == kind.value, task_saga_writes.c.recorded_at < recorded_before
+                )
+                .order_by(task_saga_writes.c.recorded_at)
+                .limit(limit)
+            )
+            return [
+                PendingSagaWrite(
+                    kind,
+                    ULID.from_str(r.task_id),
+                    r.token,
+                    _ensure_utc_nn(r.recorded_at),
+                    _ensure_utc_nn(r.at),
+                )
+                for r in rows
+            ]
 
     # ── Fan-in ─────────────────────────────────────────────────────────────
 

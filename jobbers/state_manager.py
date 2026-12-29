@@ -9,7 +9,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from croniter import croniter
 from opentelemetry import metrics
@@ -29,6 +29,7 @@ from jobbers.models.dag import (
     collect_queues,
 )
 from jobbers.models.queue_config import QueueConfig
+from jobbers.models.saga import PendingSagaWrite, SagaWrite
 from jobbers.models.task import Task, TaskAlreadyExistsError, TaskPagination
 from jobbers.models.task_config import DeadLetterPolicy
 from jobbers.models.task_status import ALLOWED_TRANSITIONS, TaskStatus
@@ -75,12 +76,15 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 meter = metrics.get_meter(__name__)
 tasks_dead_lettered = meter.create_counter("tasks_dead_lettered", unit="1")
 stale_cancellations_published = meter.create_counter("stale_cancellations_published", unit="1")
 tasks_completed_after_stale = meter.create_counter("tasks_completed_after_stale", unit="1")
 frozen_continuations_marked = meter.create_counter("frozen_continuations_marked", unit="1")
 unclaimed_tasks_requeued = meter.create_counter("unclaimed_tasks_requeued", unit="1")
+saga_writes_redone = meter.create_counter("saga_writes_redone", unit="1")
+stored_cancels_found = meter.create_counter("stored_cancels_found", unit="1")
 config_refreshes = meter.create_counter("config_refreshes", unit="1")
 
 # How often a process re-checks the shared config version before trusting its cached
@@ -124,11 +128,30 @@ class _UnitOfWork:
         self,
         stage: Callable[[TransactionHandle], None] | None,
         after: Callable[[], Awaitable[None]],
+        recorded: PendingSagaWrite | None = None,
     ) -> _UnitOfWork:
+        """
+        Stage *stage*, or run *after* once the transaction commits.
+
+        A *recorded* write is one whose loss would strand its task (``SagaWrite``): when
+        it runs after the commit, its record is staged into the transaction, and cleared
+        once it ran. A crash or store error in between leaves the record, and the
+        Cleaner redoes the write (``clean(saga_write_age=...)``).
+        """
         if stage is not None:
             self._staged.append(stage)
-        else:
+            return self
+        if recorded is None:
             self._after.append(after)
+            return self
+        state = self._sm._atomic_state
+        self._staged.append(lambda pipe: state.stage_record_saga_write(pipe, recorded))
+
+        async def _run_and_clear() -> None:
+            await after()
+            await self._sm._clear_saga_write(recorded)
+
+        self._after.append(_run_and_clear)
         return self
 
     def dlq_add(self, task: Task, now: dt.datetime) -> _UnitOfWork:
@@ -136,6 +159,7 @@ class _UnitOfWork:
         return self._add(
             (lambda pipe: dlq.stage_add(pipe, task, now)) if dlq is not None else None,
             lambda: self._sm.dead_queue.add_to_dlq(task, now),
+            PendingSagaWrite.new(SagaWrite.DLQ_ADD, task.id, now),
         )
 
     def dlq_remove(self, task: Task) -> _UnitOfWork:
@@ -152,6 +176,7 @@ class _UnitOfWork:
         return self._add(
             (lambda pipe: scheduler.stage_add(pipe, task, run_at)) if scheduler is not None else None,
             lambda: self._sm.task_scheduler.add(task, run_at),
+            PendingSagaWrite.new(SagaWrite.SCHEDULER_ADD, task.id, run_at),
         )
 
     def scheduler_remove(self, task: Task) -> _UnitOfWork:
@@ -728,9 +753,15 @@ class StateManager:
         report_stranded_scheduled: bool = False,
         frozen_continuation_age: dt.timedelta | None = None,
         unclaimed_task_age: dt.timedelta | None = None,
+        saga_write_age: dt.timedelta | None = None,
     ) -> None:
         """
         Clean up the state manager.
+
+        ``saga_write_age`` redoes every scheduler or DLQ add recorded more than that long
+        ago that never finished (``_redo_saga_writes``): with a store on another datastore
+        than the task state, its write follows the commit, and a crash in between would
+        leave a task ``SCHEDULED`` that is never dispatched, or failed and out of the DLQ.
 
         ``unclaimed_task_age`` puts back in its queue every task stored SUBMITTED, submitted
         more than that long ago, that is in no queue (``_requeue_unclaimed_tasks``): a
@@ -794,6 +825,9 @@ class StateManager:
         if unclaimed_task_age:
             clean_ops.append(self._requeue_unclaimed_tasks(queues, now - unclaimed_task_age))
 
+        if saga_write_age:
+            clean_ops.append(self._redo_saga_writes(now - saga_write_age))
+
         if stale_time:
             clean_ops.append(self._mark_stalled_tasks(queues, stale_time, now))
 
@@ -805,14 +839,13 @@ class StateManager:
     # the check leaves that task alone.
 
     @staticmethod
-    async def _repair_each(
-        found: Iterable[Task], repair: Callable[[Task], Awaitable[Task | None]]
-    ) -> list[Task]:
+    async def _repair_each(found: Iterable[_T], repair: Callable[[_T], Awaitable[_T | None]]) -> list[_T]:
         """
-        Apply *repair* to each task a Cleaner check found, concurrently; return the tasks written.
+        Apply *repair* to each item a Cleaner check found, concurrently; return the ones written.
 
-        *repair* makes the guarded write for one stored task and returns the task as written,
-        or None if its guard lost (something else moved the task on first, and that stands).
+        *repair* makes the guarded write for one stored task (or recorded write) and returns
+        it as written, or None if its guard lost (something else moved the task on first,
+        and that stands).
         """
         written = await asyncio.gather(*(repair(t) for t in found))
         return [t for t in written if t is not None]
@@ -960,6 +993,60 @@ class StateManager:
 
         found = await self.task_state.get_frozen_continuations(completed_before)
         return len(await self._repair_each(found, _mark))
+
+    async def _redo_saga_writes(self, recorded_before: dt.datetime) -> int:
+        """
+        Redo each scheduler or DLQ add recorded before the cutoff and never cleared; return how many.
+
+        Only a store on another datastore than the task state is written after the commit
+        (``_UnitOfWork``), and only those writes are recorded. Each is redone from the
+        stored task, and only while the task is still where the write left it: a scheduler
+        add while it is ``SCHEDULED``, a DLQ add while it is stuck. Both adds overwrite, so
+        redoing one that did run (its clear was lost) changes nothing. A redo racing the
+        task moving on is harmless too: a scheduler entry for a task no longer
+        ``SCHEDULED`` loses its dispatch's compare-and-set and is dropped, and a DLQ entry
+        for one no longer stuck is removed by a DLQ resubmit. A later write of the same
+        kind for the task replaces the record, so the one read here is always its latest.
+        """
+
+        async def _redo(write: PendingSagaWrite) -> PendingSagaWrite | None:
+            stored = await self.task_state.get_task(write.task_id)
+            redone = False
+            if stored is None:
+                pass  # deleted since: nothing to point at
+            elif write.kind == SagaWrite.SCHEDULER_ADD and stored.status == TaskStatus.SCHEDULED:
+                await self.task_scheduler.add(stored, write.at)
+                redone = True
+            elif write.kind == SagaWrite.DLQ_ADD and stored.status in TaskStatus.stuck_statuses():
+                await self.dead_queue.add_to_dlq(stored, write.at)
+                redone = True
+            await self.task_state.clear_saga_write(write)
+            if not redone or stored is None:
+                return None
+            saga_writes_redone.add(1, {"kind": write.kind.value, "queue": stored.queue, "task": stored.name})
+            logger.warning(
+                "Task %s: its %s never finished after its state change committed; redone.",
+                write.task_id,
+                write.kind.value,
+            )
+            return write
+
+        found = [
+            w for kind in SagaWrite for w in await self.task_state.get_saga_writes(kind, recorded_before)
+        ]
+        return len(await self._repair_each(found, _redo))
+
+    async def _clear_saga_write(self, write: PendingSagaWrite) -> None:
+        """Clear a saga write's record once it ran; a lost clear only makes the Cleaner redo it."""
+        try:
+            await self.task_state.clear_saga_write(write)
+        except Exception:
+            logger.warning(
+                "Task %s: could not clear the record of its %s; the Cleaner will redo it.",
+                write.task_id,
+                write.kind.value,
+                exc_info=True,
+            )
 
     async def _drop_stale_indexes(self) -> None:
         """Drop RediSearch indexes from older schema generations across all adapters."""
@@ -1375,7 +1462,7 @@ class StateManager:
                     raise TaskException(f"Task {task_id} kept changing status; try the cancel again.")
                 if task.status != TaskStatus.STARTED:
                     raise TaskException(f"Task has status '{task.status}' and cannot be cancelled.")
-                await self.cancellation_bus.publish_cancellation(task_id)
+                await self._cancel_running(task)
             case TaskStatus.STARTED if task.continuation_pending:
                 # A continuation redo: the function already completed, and a cancel never
                 # interrupts post-processing (shield_from_user_cancel).
@@ -1384,10 +1471,23 @@ class StateManager:
                     "being redone; it cannot be cancelled."
                 )
             case TaskStatus.STARTED:
-                await self.cancellation_bus.publish_cancellation(task_id)
+                await self._cancel_running(task)
             case _:
                 raise TaskException(f"Task has status '{task.status}' and cannot be cancelled.")
         return task
+
+    async def _cancel_running(self, task: Task) -> None:
+        """
+        Ask the worker running *task* to cancel it: stored on its lease, then broadcast.
+
+        The broadcast is the fast path, but pub/sub delivers at most once: a worker
+        reconnecting when it is sent never sees it. The stored request is what that
+        worker finds on its next cancel poll (``poll_stored_cancellations``). It is
+        stored first, so a worker that saw neither cannot exist once this returns. A task
+        whose lease is gone (it finished in between) records nothing.
+        """
+        await self.task_state.request_task_cancel(task)
+        await self.cancellation_bus.publish_cancellation(task.id)
 
     async def _cancel_if_unstarted(self, task: Task) -> Task | None:
         """
@@ -1759,6 +1859,43 @@ class StateManager:
             # Set just before the shield went up: the function is done, so the cancel is moot.
             logger.info("Task %s: ignoring a cancel that arrived after its function finished.", task_id)
             handle.event.clear()
+
+    async def poll_stored_cancellations(self) -> int:
+        """
+        Signal each running task on this worker that a stored cancel names; return how many.
+
+        Reads, in one round trip, the cancel requests on the leases of this worker's
+        unshielded tasks and the cancel flags of their DAG runs: what a missed broadcast
+        would have said. A request for a task whose function already finished is moot,
+        so shielded tasks are not asked about.
+        """
+        live = {task_id: h for task_id, h in self._cancel_events.items() if not h.shielded}
+        if not live:
+            return 0
+        runs = sorted({h.dag_run_id for h in live.values() if h.dag_run_id is not None})
+        requested, cancelling = await self.task_state.get_cancel_requests(sorted(live), runs)
+        signalled = 0
+        for task_id in requested:
+            if not live[task_id].event.is_set() and self.signal_cancel(task_id):
+                signalled += 1
+        for run in cancelling:
+            if any(h.dag_run_id == run and not h.event.is_set() for h in live.values()):
+                signalled += self.signal_cancel_dag(run)
+        if signalled:
+            stored_cancels_found.add(signalled)
+            logger.warning("Found %d stored cancel(s) whose broadcast this worker missed.", signalled)
+        return signalled
+
+    async def run_cancel_poller(self, interval: float) -> None:
+        """Run ``poll_stored_cancellations`` every *interval* seconds, until cancelled."""
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await self.poll_stored_cancellations()
+            except Exception:
+                logger.warning(
+                    "Could not read stored cancel requests; trying again next interval.", exc_info=True
+                )
 
     async def run_cancel_listener(self) -> None:
         """Subscribe to the shared cancellations channel and signal matching active tasks."""

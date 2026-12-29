@@ -112,6 +112,7 @@ async def _run_cancel_listener_forever() -> None:
 def _make_state_manager() -> MagicMock:
     sm = MagicMock()
     sm.run_cancel_listener = MagicMock(side_effect=_run_cancel_listener_forever)
+    sm.run_cancel_poller = MagicMock(side_effect=lambda interval: _run_cancel_listener_forever())
     sm.ensure_default_queue = AsyncMock()
     return sm
 

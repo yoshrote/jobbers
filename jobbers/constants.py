@@ -21,6 +21,11 @@ DEFAULT_ROLE = "default"
 # takes to reach an idle worker, and on SQL how long a task can wait for one.
 DEFAULT_POLL_INTERVAL = 1.0
 
+# How often a worker reads the stored cancel requests for the tasks it is running: the
+# fallback for a cancel broadcast it missed (pub/sub delivers at most once). A worker's
+# --cancel-poll-interval overrides it. Bounds how long a missed cancel takes to land.
+DEFAULT_CANCEL_POLL_INTERVAL = 5.0
+
 # Stands in for a router node whose selection failed. Re-runs the router against the
 # parent's stored results when resumed; see jobbers/system_tasks.py.
 RERUN_ROUTER_TASK = f"{SYSTEM_TASK_PREFIX}rerun_router"

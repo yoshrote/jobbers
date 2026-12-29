@@ -89,7 +89,7 @@ Every invocation — standalone function or a node inside a DAG run — can be c
 | --- | --- |
 | `submitted` (enqueued, not yet picked up) | Removed from the queue, marked `cancelled` immediately |
 | `scheduled` (waiting for a future run) | Removed from the scheduler, marked `cancelled` immediately |
-| `started` (actively executing) | Cancellation signal pushed over Redis pub/sub; the worker interrupts the coroutine at its next `await` |
+| `started` (actively executing) | Request stored with the task's heartbeat and pushed over Redis pub/sub; the worker interrupts the coroutine at its next `await` (a worker that missed the push finds the stored request within its cancel-poll interval) |
 
 Single-function cancellation: `POST /task/{task_id}/cancel` (or `POST /tasks/cancel` for a batch). A whole DAG run is managed as a group rather than task-by-task: `POST /dags/{dag_run_id}/cancel` stops every non-terminal node in one call, and `POST /dags/{dag_run_id}/resume` retries every `FAILED`/`STALLED`/`CANCELLED`/`DROPPED` node from its stored parameters — the primary recovery path for a workflow, distinct from redriving an individual function out of the dead letter queue. See [interacting-with-tasks.md §3](interacting-with-tasks.md#3-cancelling-tasks) and [interacting-with-dags.md](interacting-with-dags.md).
 

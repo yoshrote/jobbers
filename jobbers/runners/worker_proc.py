@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from jobbers import db
 from jobbers.adapters.static import StaticRoutingBackend
-from jobbers.constants import DEFAULT_POLL_INTERVAL
+from jobbers.constants import DEFAULT_CANCEL_POLL_INTERVAL, DEFAULT_POLL_INTERVAL
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
 from jobbers.system_tasks import register_system_tasks
 from jobbers.task_generator import TaskGenerator
@@ -32,8 +32,9 @@ Important environment variables:
 - WORKER_TTL: Time to live for the worker (in seconds) (default is 50)
 - WORKER_CONCURRENT_TASKS: Maximum number of concurrent tasks to process (default is 5)
 
-Command-line options other than the task module: --static-config, and --poll-interval
-(seconds an idle worker waits for a task before it re-reads its queues).
+Command-line options other than the task module: --static-config, --poll-interval
+(seconds an idle worker waits for a task before it re-reads its queues), and
+--cancel-poll-interval (seconds between reads of the stored cancel requests).
 
 Rate limiting should be implemented by limiting the creation of tasks rather
 than on the consumption of tasks.
@@ -55,7 +56,10 @@ async def _run_cancel_listener_supervised(state_manager: StateManager) -> None:
             await asyncio.sleep(1)
 
 
-async def main(poll_interval: float = DEFAULT_POLL_INTERVAL) -> None:
+async def main(
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
+    cancel_poll_interval: float = DEFAULT_CANCEL_POLL_INTERVAL,
+) -> None:
     num_concurrent = int(os.environ.get("WORKER_CONCURRENT_TASKS", 5))
     role = os.environ.get("WORKER_ROLE", "default")
     worker_ttl = int(os.environ.get("WORKER_TTL", 50))  # if 0, will run indefinitely
@@ -101,6 +105,7 @@ async def main(poll_interval: float = DEFAULT_POLL_INTERVAL) -> None:
         active.pop(done_task, None)
 
     cancel_listener = asyncio.create_task(_run_cancel_listener_supervised(state_manager))
+    cancel_poller = asyncio.create_task(state_manager.run_cancel_poller(cancel_poll_interval))
     try:
         while not shutdown_event.is_set():
             await semaphore.acquire()
@@ -124,9 +129,10 @@ async def main(poll_interval: float = DEFAULT_POLL_INTERVAL) -> None:
         logger.info("Worker shutting down")
         for sig in registered_signals:
             loop.remove_signal_handler(sig)
-        cancel_listener.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await cancel_listener
+        for watcher in (cancel_listener, cancel_poller):
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
         task_generator.stop()
         for t, running_task in active.items():
             policy = (
@@ -185,6 +191,17 @@ def run() -> None:
             f"it. Default {DEFAULT_POLL_INTERVAL}."
         ),
     )
+    parser.add_argument(
+        "--cancel-poll-interval",
+        metavar="SECONDS",
+        type=_positive_seconds,
+        default=DEFAULT_CANCEL_POLL_INTERVAL,
+        help=(
+            "How often a worker reads the stored cancel requests for the tasks it is running, "
+            "one store read per interval while it runs any: what lands a cancel whose broadcast "
+            f"it missed. Default {DEFAULT_CANCEL_POLL_INTERVAL}."
+        ),
+    )
     args = parser.parse_args()
 
     if args.static_config:
@@ -201,6 +218,6 @@ def run() -> None:
     _load_task_module(args.task_module)
 
     try:
-        asyncio.run(main(args.poll_interval), debug=asyncio_debug_enabled())
+        asyncio.run(main(args.poll_interval, args.cancel_poll_interval), debug=asyncio_debug_enabled())
     finally:
         shutdown_otel()

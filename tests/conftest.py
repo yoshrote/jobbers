@@ -1,5 +1,6 @@
 import datetime as dt
 import os
+from collections.abc import Sequence
 
 import pytest
 import pytest_asyncio
@@ -32,6 +33,7 @@ from jobbers.migrations.runner import run_migrations
 from jobbers.models.cron_dag import CronDAGEntry
 from jobbers.models.dag import DAGRunDetail, DagRunStatus, ScopeCloseResult
 from jobbers.models.queue_config import QueueConfig
+from jobbers.models.saga import PendingSagaWrite, SagaWrite
 from jobbers.models.task import Task, stored_task_matches
 from jobbers.models.task_status import TaskStatus
 from jobbers.state_manager import StateManager
@@ -97,6 +99,8 @@ class DummyTaskState:
         self._store: dict[ULID, Task] = {}
         self._heartbeats: dict[ULID, float] = {}
         self._cancelling: set[ULID] = set()
+        self._cancel_requests: set[ULID] = set()
+        self._saga_writes: dict[tuple[SagaWrite, ULID], PendingSagaWrite] = {}
         # (dag_run_id, task_id, closed) for every register_dag_run_task call.
         self.registered_dag_run_tasks: list[tuple[ULID, ULID, bool]] = []
         # Every scope operation, in call order (see the scope methods below).
@@ -158,6 +162,28 @@ class DummyTaskState:
 
     async def remove_task_heartbeat(self, task: Task) -> None:
         self._heartbeats.pop(task.id, None)
+        self._cancel_requests.discard(task.id)
+
+    async def request_task_cancel(self, task: Task) -> bool:
+        if task.id not in self._heartbeats:
+            return False
+        self._cancel_requests.add(task.id)
+        return True
+
+    async def get_cancel_requests(
+        self, task_ids: Sequence[ULID], dag_run_ids: Sequence[ULID]
+    ) -> tuple[set[ULID], set[ULID]]:
+        return set(task_ids) & self._cancel_requests, set(dag_run_ids) & self._cancelling
+
+    async def clear_saga_write(self, write: PendingSagaWrite) -> None:
+        if self._saga_writes.get((write.kind, write.task_id)) == write:
+            del self._saga_writes[(write.kind, write.task_id)]
+
+    async def get_saga_writes(
+        self, kind: SagaWrite, recorded_before: dt.datetime, limit: int = 500
+    ) -> list[PendingSagaWrite]:
+        old = [w for (k, _), w in self._saga_writes.items() if k == kind and w.recorded_at < recorded_before]
+        return sorted(old, key=lambda w: w.recorded_at)[:limit]
 
     async def init_fan_in(
         self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: object, ttl: int | None = None
@@ -340,6 +366,10 @@ class AtomicDummyTaskState(DummyTaskState):
     def stage_remove_heartbeat(self, pipe: object, task: Task) -> None:
         pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))  # type: ignore[union-attr]
         self._heartbeats.pop(task.id, None)
+        self._cancel_requests.discard(task.id)
+
+    def stage_record_saga_write(self, pipe: object, write: PendingSagaWrite) -> None:
+        self._saga_writes[(write.kind, write.task_id)] = write
 
     def stage_reopen_scope_task(self, pipe: object, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
         self.scope_calls.append(("reopen", scope_id, task_id))

@@ -88,12 +88,14 @@ If the process crashes between the commit and those writes, the Cleaner reconcil
 - **SUBMITTED tasks not in any queue**: the Cleaner's `--unclaimed-task-age` check finds tasks stored SUBMITTED in no queue and puts them back.
 - **DLQ entries for tasks that were resubmitted**: the Cleaner cross-references DLQ entries against task status; tasks in SUBMITTED or STARTED state are removed from the DLQ.
 - **Scheduler entries for tasks that were cancelled**: the scheduler's `next_due_bulk` skips tasks whose status is CANCELLED when popped.
+- **Scheduler and DLQ adds that never ran**: a lost add would strand its task (`SCHEDULED` and never dispatched, or failed and out of the DLQ), and nothing else redoes it. So `_UnitOfWork` records each one (`PendingSagaWrite`, `jobbers/models/saga.py`) in the task state's transaction, and clears the record once the add ran. The Cleaner's `--saga-write-age` redoes an add still recorded, from the stored task and only while the task is still `SCHEDULED` (a scheduler add) or stuck (a DLQ add). Records live in the task state: a hash per kind on Redis (`saga-writes:{kind}`), the `task_saga_writes` table on SQL. They hold only unfinished writes, so the check reads no history. Atomic mode records nothing.
 
 Saga mode makes the following consistency tradeoffs explicit:
 
 | Operation | Risk window | Cleaner compensation |
 | --- | --- | --- |
-| Fail task → add to DLQ | Blob saved FAILED, DLQ write not yet executed | Not cleaned — task stays FAILED but is invisible in DLQ until next retry |
+| Fail task → add to DLQ | Blob saved FAILED, DLQ write not yet executed | `--saga-write-age` redoes the add recorded with the commit |
+| Schedule a task or a delayed retry | Blob saved SCHEDULED, scheduler entry not yet written | `--saga-write-age` redoes the add recorded with the commit |
 | Submit, requeue, resubmit from DLQ (separate queue) | Blob saved SUBMITTED, queue entry not yet written | `--unclaimed-task-age` finds the SUBMITTED task in no queue and requeues it |
 | Cancel submitted task | Blob saved CANCELLED, queue entry never removed | Worker pops the task, fails its claim (stored status is not SUBMITTED), discards |
 | Dispatch scheduled task | Compare-and-set applied, scheduler remove not yet executed | Scheduler pops the task again; the compare-and-set from SCHEDULED finds it SUBMITTED and skips it |

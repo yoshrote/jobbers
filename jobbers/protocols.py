@@ -48,6 +48,7 @@ if TYPE_CHECKING:
         ScopeCloseResult,
     )
     from jobbers.models.queue_config import QueueConfig
+    from jobbers.models.saga import PendingSagaWrite, SagaWrite
     from jobbers.models.task import Task, TaskPagination
     from jobbers.models.task_status import TaskStatus
 
@@ -318,6 +319,44 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         ...
 
     async def remove_task_heartbeat(self, task: Task) -> None: ...
+
+    async def request_task_cancel(self, task: Task) -> bool:
+        """
+        Record a user's cancel request on *task*'s heartbeat lease; return whether it has one.
+
+        The request lives exactly as long as the lease: it is written only while the task
+        holds a heartbeat (in one step with that check), and removed with the heartbeat by
+        the write that takes the task out of ``STARTED``. So it can neither outlive the
+        attempt it was meant for nor reach the next one. The pub/sub broadcast is the fast
+        path; this is what a worker that missed it finds (``get_cancel_requests``).
+        """
+        ...
+
+    async def get_cancel_requests(
+        self, task_ids: Sequence[ULID], dag_run_ids: Sequence[ULID]
+    ) -> tuple[set[ULID], set[ULID]]:
+        """
+        Return which of *task_ids* hold a cancel request, and which of *dag_run_ids* are being cancelled.
+
+        One round trip however many ids: a worker asks this for its running tasks every
+        cancel-poll interval (``StateManager.poll_stored_cancellations``).
+        """
+        ...
+
+    async def clear_saga_write(self, write: PendingSagaWrite) -> None:
+        """Remove *write*'s record, only if it is still the one stored (same token)."""
+        ...
+
+    async def get_saga_writes(
+        self, kind: SagaWrite, recorded_before: dt.datetime, limit: int = 500
+    ) -> list[PendingSagaWrite]:
+        """
+        Return recorded writes of *kind* older than the cutoff, oldest first.
+
+        Only writes that never ran, or whose clear was lost, are still recorded, so this
+        reads what a crash or a store error left behind, not history.
+        """
+        ...
 
     # Fan-in tracking (scoped per DAG run — consolidated into per-run structures on
     # Redis backends so key count stays flat regardless of collector/nesting count;
@@ -650,7 +689,20 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         """Stage writing *task*'s heartbeat (``task.heartbeat_at``): the claim's lease."""
         ...
 
-    def stage_remove_heartbeat(self, pipe: TransactionHandle, task: Task) -> None: ...
+    def stage_remove_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
+        """Stage removing *task*'s heartbeat lease, and with it any cancel request on it."""
+        ...
+
+    def stage_record_saga_write(self, pipe: TransactionHandle, write: PendingSagaWrite) -> None:
+        """
+        Stage recording *write*, replacing any earlier one of its kind for its task.
+
+        ``_UnitOfWork`` stages it with the task-state change a saga write follows, and
+        clears it once the write ran; the Cleaner redoes one still recorded
+        (``StateManager.clean(saga_write_age=...)``).
+        """
+        ...
+
     def stage_reopen_scope_task(
         self, pipe: TransactionHandle, dag_run_id: ULID, scope_id: ULID, task_id: ULID
     ) -> None:

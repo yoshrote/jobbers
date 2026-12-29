@@ -39,6 +39,7 @@ from redis.exceptions import WatchError
 from ulid import ULID
 
 from jobbers.models.dag import ScopeCloseResult, dag_run_in_progress
+from jobbers.models.saga import PendingSagaWrite, SagaWrite
 from jobbers.models.task import TaskAlreadyExistsError, stored_task_matches
 from jobbers.models.task_status import TaskStatus
 
@@ -96,6 +97,12 @@ class SharedTaskAdapterMixin(ABC):
     # sets or clears the flag; a member whose record no longer qualifies (deleted, cleared by a
     # path that does not index) is skipped and dropped by the reader.
     CONTINUATION_PENDING_IDX = "continuation-pending-idx"
+    # Ids of running tasks a user asked to cancel: part of the heartbeat lease, written only
+    # while the task holds one (request_task_cancel) and removed with it.
+    CANCEL_REQUESTS = "task-cancel-requests"
+    # Saga writes recorded with the commit they follow, per kind: task id -> token and times.
+    # Holds only writes not yet run or not yet cleared, so the Cleaner reads it whole.
+    SAGA_WRITES = "saga-writes:{kind}".format
     QUEUE_RATE_LIMITER = "rate-limiter:{queue}".format
     DLQ_MISSING_DATA = "dlq-missing-data"
     # Per-DAG-run structures — flat key count regardless of task count or fan-out nesting depth.
@@ -249,8 +256,26 @@ class SharedTaskAdapterMixin(ABC):
         return fanout
     """
 
+    # Record a cancel request only while the task holds its heartbeat lease.
+    _REQUEST_CANCEL_SCRIPT = """
+        if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+            redis.call('SADD', KEYS[2], ARGV[1])
+            return 1
+        end
+        return 0
+    """
+    # Clear a saga write only if it is still the one recorded.
+    _CLEAR_SAGA_WRITE_SCRIPT = """
+        if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then
+            return redis.call('HDEL', KEYS[1], ARGV[1])
+        end
+        return 0
+    """
+
     def __init__(self, data_store: Redis) -> None:
         self.data_store: Redis = data_store
+        self._request_cancel_script = self.data_store.register_script(self._REQUEST_CANCEL_SCRIPT)
+        self._clear_saga_write_script = self.data_store.register_script(self._CLEAR_SAGA_WRITE_SCRIPT)
         self._close_dag_run_task_source = self._CLOSE_DAG_RUN_TASK_TEMPLATE.replace(
             "__COMPLETE_RUN__", self._COMPLETE_RUN_LUA
         )
@@ -693,6 +718,7 @@ return 1
             for task in tasks:
                 pipe.delete(self.TASK_DETAILS(task_id=task.id))
                 pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
+                pipe.srem(self.CANCEL_REQUESTS, bytes(task.id))
                 pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
                 pipe.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
                 # Only reachable with include_in_progress: a still-queued task whose
@@ -731,6 +757,7 @@ return 1
             pipe = self.data_store.pipeline(transaction=True)
             pipe.delete(key_str)
             pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task_id))
+            pipe.srem(self.CANCEL_REQUESTS, bytes(task_id))
             pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task_id))
             await pipe.execute()
 
@@ -740,6 +767,7 @@ return 1
         pipe = self.data_store.pipeline(transaction=True)
         pipe.delete(key_str)
         pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
+        pipe.srem(self.CANCEL_REQUESTS, bytes(task.id))
         pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
         pipe.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
         await pipe.execute()
@@ -781,10 +809,11 @@ return 1
         p.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
 
     def stage_set_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
-        """Queue ZADD heartbeat-scores onto pipe: the claim's lease (no execute)."""
+        """Queue ZADD heartbeat-scores onto pipe: the claim's lease, with no cancel request (no execute)."""
         assert task.heartbeat_at  # noqa: S101
         p: Any = pipe
         p.zadd(self.HEARTBEAT_SCORES(queue=task.queue), {bytes(task.id): task.heartbeat_at.timestamp()})
+        p.srem(self.CANCEL_REQUESTS, bytes(task.id))
 
     async def refresh_task_heartbeat(self, task: Task) -> None:
         """Move the task's heartbeat score if it has one (ZADD XX): a beat never creates the lease."""
@@ -794,9 +823,10 @@ return 1
         )
 
     def stage_remove_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
-        """Queue ZREM heartbeat-scores command onto pipe (no execute)."""
+        """Queue ZREM heartbeat-scores, and the lease's cancel request, onto pipe (no execute)."""
         p: Any = pipe
         p.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
+        p.srem(self.CANCEL_REQUESTS, bytes(task.id))
 
     async def update_task_heartbeat(self, task: Task) -> None:
         """Update the heartbeat for a task."""
@@ -806,8 +836,58 @@ return 1
         await pipe.execute()
 
     async def remove_task_heartbeat(self, task: Task) -> None:
-        """Remove a task from the heartbeat sorted set."""
-        await self.data_store.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
+        """Remove a task from the heartbeat sorted set, with any cancel request on its lease."""
+        pipe = self.data_store.pipeline(transaction=True)
+        self.stage_remove_heartbeat(pipe, task)
+        await pipe.execute()
+
+    async def request_task_cancel(self, task: Task) -> bool:
+        """Record a cancel request on the task's heartbeat lease, if it holds one."""
+        found = await self._request_cancel_script(
+            keys=[self.HEARTBEAT_SCORES(queue=task.queue), self.CANCEL_REQUESTS], args=[bytes(task.id)]
+        )
+        return bool(found)
+
+    async def get_cancel_requests(
+        self, task_ids: Sequence[ULID], dag_run_ids: Sequence[ULID]
+    ) -> tuple[set[ULID], set[ULID]]:
+        """SMISMEMBER the cancel requests and EXISTS each run's cancel flag, in one round trip."""
+        if not task_ids and not dag_run_ids:
+            return set(), set()
+        pipe = self.data_store.pipeline(transaction=False)
+        if task_ids:
+            pipe.smismember(self.CANCEL_REQUESTS, [bytes(t) for t in task_ids])
+        for run in dag_run_ids:
+            pipe.exists(self.DAG_RUN_CANCELLING(dag_run_id=run))
+        replies = list(await pipe.execute())
+        requested = set()
+        if task_ids:
+            requested = {t for t, hit in zip(task_ids, replies.pop(0), strict=True) if hit}
+        cancelling = {r for r, hit in zip(dag_run_ids, replies, strict=True) if hit}
+        return requested, cancelling
+
+    def stage_record_saga_write(self, pipe: TransactionHandle, write: PendingSagaWrite) -> None:
+        """Queue HSET saga-writes:{kind} onto pipe (no execute)."""
+        p: Any = pipe
+        p.hset(self.SAGA_WRITES(kind=write.kind.value), str(write.task_id), write.dumps())
+
+    async def clear_saga_write(self, write: PendingSagaWrite) -> None:
+        """HDEL the write's record if it is still the one stored."""
+        await self._clear_saga_write_script(
+            keys=[self.SAGA_WRITES(kind=write.kind.value)], args=[str(write.task_id), write.dumps()]
+        )
+
+    async def get_saga_writes(
+        self, kind: SagaWrite, recorded_before: dt.datetime, limit: int = 500
+    ) -> list[PendingSagaWrite]:
+        """HGETALL the kind's records (only unfinished writes) and keep the old ones."""
+        raw = cast("dict[bytes, bytes]", await self.data_store.hgetall(self.SAGA_WRITES(kind=kind.value)))
+        writes = [
+            PendingSagaWrite.loads(kind, ULID.from_str(k.decode() if isinstance(k, bytes) else k), v)
+            for k, v in raw.items()
+        ]
+        old = sorted((w for w in writes if w.recorded_at < recorded_before), key=lambda w: w.recorded_at)
+        return old[:limit]
 
     async def get_tasks_bulk(self, task_ids: list[ULID]) -> list[Task | None]:
         """Fetch multiple tasks in 2 batched round-trips instead of 2N individual calls."""

@@ -27,6 +27,7 @@ def _make_args(**kwargs: object) -> argparse.Namespace:
         "report_stranded_scheduled": False,
         "frozen_continuation_age": None,
         "unclaimed_task_age": None,
+        "saga_write_age": None,
     }
     defaults.update(kwargs)
     return argparse.Namespace(**defaults)
@@ -57,6 +58,7 @@ async def test_cleaner_calls_state_manager_clean():
         report_stranded_scheduled=False,
         frozen_continuation_age=None,
         unclaimed_task_age=None,
+        saga_write_age=None,
     )
 
 
@@ -282,6 +284,25 @@ async def test_cleaner_passes_unclaimed_task_age():
 
     _, kwargs = state_manager.clean.call_args
     assert kwargs["unclaimed_task_age"] == age
+
+
+@pytest.mark.asyncio
+async def test_cleaner_passes_saga_write_age():
+    state_manager = MagicMock()
+    state_manager.clean = AsyncMock()
+    age = dt.timedelta(seconds=300)
+
+    with patch("jobbers.db.init_state_manager", return_value=state_manager):
+        await cleaner(_make_args(saga_write_age=age))
+
+    _, kwargs = state_manager.clean.call_args
+    assert kwargs["saga_write_age"] == age
+
+
+def test_saga_write_age_parses_seconds():
+    from jobbers.runners.cleaner_proc import parser
+
+    assert parser.parse_args(["--saga-write-age", "300"]).saga_write_age == dt.timedelta(seconds=300)
 
 
 def test_unclaimed_task_age_parses_seconds():

@@ -53,6 +53,18 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--saga-write-age",
+    type=lambda x: dt.timedelta(seconds=int(x)),
+    default=None,
+    help=(
+        "Redo any scheduler or dead-letter-queue add recorded more than this many seconds ago "
+        "that never finished: with that store on another datastore than the task state, its "
+        "write follows the task state's commit, and a crash in between would leave a task "
+        "scheduled but never dispatched, or failed but out of the DLQ. Safe at any value "
+        "(both adds overwrite); 300 is a reasonable start."
+    ),
+)
+parser.add_argument(
     "--dlq-age",
     type=lambda x: dt.timedelta(seconds=int(x)),
     default=None,
@@ -145,6 +157,7 @@ async def cleaner(args: argparse.Namespace) -> None:
         report_stranded_scheduled=args.report_stranded_scheduled,
         frozen_continuation_age=args.frozen_continuation_age,
         unclaimed_task_age=args.unclaimed_task_age,
+        saga_write_age=args.saga_write_age,
     )
 
 

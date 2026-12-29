@@ -174,7 +174,7 @@ A DAG run is a group of tasks, so cancelling it by calling `POST /tasks/cancel` 
 | Status at cancel time | What happens |
 | --- | --- |
 | `submitted` / `scheduled` | Cancelled directly in the same sweep — removed from the queue/scheduler, marked `cancelled` immediately. |
-| `started` | Not cancelled individually. A single `publish_dag_cancellation` pub/sub broadcast is sent for the whole run; each worker running one of the run's tasks interrupts it at the next `await`. |
+| `started` | Not cancelled individually. A single `publish_dag_cancellation` pub/sub broadcast is sent for the whole run; each worker running one of the run's tasks interrupts it at the next `await`. A worker that missed the broadcast finds the run's stored cancel flag on its next cancel poll (`--cancel-poll-interval`, default 5 seconds). |
 | already terminal | Left alone, reported as `already_terminal`. |
 | a fan-out collector still waiting on its arms | Left alone and not reported: it is not queued. If its last arm closes during the cancel, it is recorded `cancelled` then (below). |
 
