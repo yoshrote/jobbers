@@ -194,9 +194,6 @@ class DummyTaskState:
     async def record_dag_run_task_terminal(self, dag_run_id: ULID, task_id: ULID, outcome: object) -> None:
         """No-op: saga-mode tests exercising this only assert on the task-save sequence."""
 
-    async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
-        raise NotImplementedError("DummyTaskState.mark_dag_run_complete")
-
     async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
         self._cancelling.add(dag_run_id)
 

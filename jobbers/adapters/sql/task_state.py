@@ -1290,22 +1290,6 @@ class SQLTaskState:
             async with session.begin():
                 await self._outcomes_in_session(session, dag_run_id, "forget", task_ids)
 
-    async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
-        """
-        Set the run's status to 'complete' iff failed_count == 0. No-op if the record is missing.
-
-        A single conditional UPDATE (see record_dag_run_task_terminal's docstring for
-        why the row lock from a bare UPDATE is sufficient here too).
-        """
-        dag_run_id_str = str(dag_run_id)
-        async with self._sf() as session:
-            async with session.begin():
-                await session.execute(
-                    update(dag_runs)
-                    .where(dag_runs.c.dag_run_id == dag_run_id_str, dag_runs.c.failed_count == 0)
-                    .values(status=DagRunStatus.COMPLETE.value)
-                )
-
     # ── Lifecycle ───────────────────────────────────────────────────────────
 
     async def ensure_index(self) -> None:

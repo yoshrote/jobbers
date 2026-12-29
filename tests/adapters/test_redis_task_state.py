@@ -443,7 +443,6 @@ async def test_clean_dag_runs_removes_stale_entries_from_sorted_set(redis_task_a
     old_task.completed_at = FROZEN_TIME - dt.timedelta(days=9)
     await state.save_task(old_task)
     await state.close_dag_run_task(ULID1, old_task.id)
-    await state.mark_dag_run_complete(ULID1)
     await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
     assert await state.data_store.zscore(state.DAG_RUNS, bytes(ULID1)) is None
 
@@ -1005,3 +1004,78 @@ async def test_clean_orphaned_entries_preserves_concurrently_added_valid_member(
 
     assert removed == 1
     assert await dq.data_store.smembers(dq.DLQ_QUEUE(queue="q1")) == {bytes(new_task.id)}
+
+
+# ── _watched_transaction: a write between the WATCHed read and EXEC reruns the check ──
+
+
+async def _write_during_first_read(state, task_id, write):
+    """Patch ``read_for_watch`` so another client's *write* lands after the first read."""
+    original = state.read_for_watch
+    calls = 0
+
+    async def read(pipe, tid):
+        nonlocal calls
+        current = await original(pipe, tid)
+        calls += 1
+        if calls == 1:
+            await write()
+        return current
+
+    return patch.object(state, "read_for_watch", side_effect=read), lambda: calls
+
+
+@pytest.mark.asyncio
+async def test_atomic_save_if_status_rechecks_after_a_concurrent_write(redis_task_adapter):
+    """A status change between the read and the commit aborts the save, and the retry sees it."""
+    state, _ = redis_task_adapter
+    await state.save_task(make_task(status=TaskStatus.STARTED))
+    stalled = make_task(status=TaskStatus.STALLED)
+    patcher, calls = await _write_during_first_read(state, ULID1, lambda: state.save_task(stalled))
+
+    with patcher:
+        applied = await state.atomic_save_if_status(
+            make_task(status=TaskStatus.COMPLETED), TaskStatus.STARTED, lambda pipe: None
+        )
+
+    assert applied is False
+    assert calls() == 2  # the first EXEC was aborted, the retry read STALLED
+    assert (await state.get_task(ULID1)).status == TaskStatus.STALLED
+
+
+@pytest.mark.asyncio
+async def test_atomic_save_if_status_applies_on_retry_when_the_check_still_holds(redis_task_adapter):
+    """A concurrent write that leaves the expected status in place is retried and then applied."""
+    state, _ = redis_task_adapter
+    await state.save_task(make_task(status=TaskStatus.STARTED))
+    patcher, calls = await _write_during_first_read(
+        state, ULID1, lambda: state.save_task(make_task(status=TaskStatus.STARTED))
+    )
+
+    with patcher:
+        applied = await state.atomic_save_if_status(
+            make_task(status=TaskStatus.COMPLETED), TaskStatus.STARTED, lambda pipe: None
+        )
+
+    assert applied is True
+    assert calls() == 2
+    assert (await state.get_task(ULID1)).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_submit_tasks_if_new_skips_a_task_submitted_concurrently(redis_task_adapter):
+    """A task another client submits between the read and the commit is not submitted twice."""
+    state, _ = redis_task_adapter
+    other = make_task(task_id=ULID2, status=TaskStatus.SUBMITTED)
+    patcher, calls = await _write_during_first_read(state, ULID1, lambda: state.save_task(other))
+
+    with patcher:
+        fresh = await state.submit_tasks_if_new(
+            [
+                make_task(status=TaskStatus.UNSUBMITTED),
+                make_task(task_id=ULID2, status=TaskStatus.UNSUBMITTED),
+            ]
+        )
+
+    assert [t.id for t in fresh] == [ULID1]
+    assert calls() > 2  # the first attempt read both tasks, then reran

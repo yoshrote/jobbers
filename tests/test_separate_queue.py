@@ -36,8 +36,10 @@ from jobbers.adapters.sql import (
     SQLTaskState,
     SQLTaskSubmit,
 )
-from jobbers.models.dag import DagRunStatus
+from jobbers.models.cron_dag import ConcurrencyPolicy, CronDAGEntry
+from jobbers.models.dag import DagRunStatus, DAGTaskSpec
 from jobbers.models.task import Task, TaskStatus
+from jobbers.models.task_config import DeadLetterPolicy
 from jobbers.registry import register_task, reset_registry
 from jobbers.state_manager import StateManager
 from jobbers.task_processor import TaskProcessor
@@ -268,3 +270,77 @@ async def test_a_retry_and_a_resume_requeue_into_the_queue(sm):
 
     assert await _run_status(sm, dag_run_id) == DagRunStatus.COMPLETE
     assert CALLS == {"work": 1, "next": 2}
+
+
+@pytest.mark.asyncio
+async def test_the_cleaner_dead_letters_a_stalled_task_once(sm):
+    """A stall with dead_letter_policy=SAVE writes its DLQ entry once, from the transition's unit of work."""
+    task = Task(id=ULID(), name="work", version=0, queue="default", status=TaskStatus.STARTED)
+    task.max_heartbeat_interval = dt.timedelta(minutes=5)
+    task.dead_letter_policy = DeadLetterPolicy.SAVE
+    await sm.task_state.save_task(task)
+    task.heartbeat_at = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)
+    await sm.task_state.update_task_heartbeat(task)
+
+    adds = Counter[ULID]()
+    original = sm.dead_queue.add_to_dlq
+
+    async def add_to_dlq(t, *args, **kwargs):
+        adds[t.id] += 1
+        return await original(t, *args, **kwargs)
+
+    sm.dead_queue.add_to_dlq = add_to_dlq
+    await sm.clean(stale_time=dt.timedelta(minutes=30))
+
+    assert (await sm.task_state.get_task(task.id)).status == TaskStatus.STALLED
+    assert adds == Counter({task.id: 1})
+    assert [t.id for t in await sm.dead_queue.get_by_ids([str(task.id)])] == [task.id]
+
+
+# ── cron dispatch: the run commits first, the reschedule follows ─────────────────
+
+
+def _cron_entry() -> CronDAGEntry:
+    return CronDAGEntry(
+        name="hourly",
+        cron_expr="0 * * * *",
+        dag_spec=DAGTaskSpec(name="work", version=0, queue="default"),
+        concurrency_policy=ConcurrencyPolicy.SKIP_IF_RUNNING,
+    )
+
+
+@pytest.mark.asyncio
+async def test_cron_dispatch_submits_the_run_and_reschedules_the_entry(sm):
+    entry = _cron_entry()
+    run_at = dt.datetime(2026, 1, 1, 12, tzinfo=dt.UTC)
+    await sm.cron_dag_scheduler.add(entry, run_at)
+
+    await sm.dispatch_cron_dag(entry, run_at)
+
+    active = await sm.cron_dag_scheduler.get_active_run(entry.id)
+    assert active is not None
+    root = await sm.task_state.get_task(ULID.from_str(active))
+    assert root.status == TaskStatus.SUBMITTED
+    assert root.cron_id == entry.id
+    assert (
+        await sm.task_submit.get_next_task(["default"], pop_timeout=1) is not None
+    )  # queued after the commit
+    assert await sm.cron_dag_scheduler.get_next_run_at(entry.id) == dt.datetime(2026, 1, 1, 13, tzinfo=dt.UTC)
+
+
+@pytest.mark.asyncio
+async def test_cron_dispatch_crashing_before_the_reschedule_fires_again_not_never(sm):
+    """A crash after the run committed leaves the entry due: the occurrence repeats, the schedule survives."""
+    entry = _cron_entry()
+    run_at = dt.datetime(2026, 1, 1, 12, tzinfo=dt.UTC)
+    await sm.cron_dag_scheduler.add(entry, run_at)
+
+    def crash(*args: Any, **kwargs: Any) -> Any:
+        raise ConnectionError("cron store lost")
+
+    sm.cron_dag_scheduler.pipeline = crash
+    with pytest.raises(ConnectionError):
+        await sm.dispatch_cron_dag(entry, run_at)
+
+    assert await sm.cron_dag_scheduler.get_next_run_at(entry.id) == run_at  # still due
+    assert await sm.task_submit.get_next_task(["default"], pop_timeout=1) is not None  # the run exists

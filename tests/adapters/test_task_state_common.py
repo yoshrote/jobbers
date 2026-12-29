@@ -1104,7 +1104,6 @@ async def test_clean_dag_runs_removes_old_finished_run(task_adapter):
     state, submit = task_adapter
     task = await _submit_old(submit, ULID1)
     await _settle(state, task, TaskStatus.COMPLETED)
-    await state.mark_dag_run_complete(RUN)
     await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
     runs, total = await state.get_dag_runs(DAGRunPagination())
     assert total == 0
@@ -1230,7 +1229,6 @@ async def test_clean_dag_runs_removes_fan_in_tracking(task_adapter):
     task = await _submit_old(submit, ULID1)
     await state.init_fan_in(RUN, "fan-in:swept", {ULID2})
     await _settle(state, task, TaskStatus.COMPLETED)
-    await state.mark_dag_run_complete(RUN)
     await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
     assert await state.get_fan_in_members(RUN, "fan-in:swept") == []
     assert await state.fan_in_complete(RUN, "fan-in:swept", ULID2) == -1
@@ -1432,41 +1430,6 @@ async def test_record_dag_run_task_terminal_failed_then_completed_yields_partial
 
 
 @pytest.mark.asyncio
-async def test_mark_dag_run_complete_sets_complete_when_failed_count_zero(task_adapter):
-    """mark_dag_run_complete sets status='complete' when the run has never recorded a failure."""
-    state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
-
-    await state.record_dag_run_task_terminal(ULID1, task.id, "completed")
-    await state.mark_dag_run_complete(ULID1)
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.COMPLETE
-
-
-@pytest.mark.asyncio
-async def test_mark_dag_run_complete_noop_when_failed_count_nonzero(task_adapter):
-    """mark_dag_run_complete does not overwrite a failed/partial_failure status."""
-    state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
-
-    await state.record_dag_run_task_terminal(ULID1, task.id, "failed")
-    await state.mark_dag_run_complete(ULID1)
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.FAILED
-
-
-# ── mark_dag_run_cancelling / is_dag_run_cancelling ────────────────────────────
-
-
-@pytest.mark.asyncio
 async def test_is_dag_run_cancelling_false_before_requested(task_adapter):
     """is_dag_run_cancelling returns False until mark_dag_run_cancelling has been called."""
     state, submit = task_adapter
@@ -1605,6 +1568,11 @@ async def _outcome_run(submit) -> None:
     await submit.submit_task(task)
 
 
+async def _close_pending(state) -> None:
+    """Close the run's one pending task (``_outcome_run``'s): the run completes iff no failure counts."""
+    await state.close_dag_run_task(ULID1, ULID1)
+
+
 @pytest.mark.asyncio
 async def test_recording_a_tasks_outcome_twice_counts_it_once(task_adapter):
     """A task's failure recorded twice (its worker and the Cleaner) is still one failure."""
@@ -1614,7 +1582,7 @@ async def test_recording_a_tasks_outcome_twice_counts_it_once(task_adapter):
     await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
     await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
     await state.forget_dag_run_task_outcomes(ULID1, [ULID2])
-    await state.mark_dag_run_complete(ULID1)
+    await _close_pending(state)
 
     assert await _run_status(state) == DagRunStatus.COMPLETE
 
@@ -1629,7 +1597,7 @@ async def test_a_tasks_later_outcome_replaces_its_earlier_one(task_adapter):
     await state.record_dag_run_task_terminal(ULID1, ULID2, "completed")
     assert await _run_status(state) == DagRunStatus.RUNNING
 
-    await state.mark_dag_run_complete(ULID1)
+    await _close_pending(state)
     assert await _run_status(state) == DagRunStatus.COMPLETE
 
 
@@ -1642,12 +1610,11 @@ async def test_forget_drops_only_the_named_tasks_outcomes(task_adapter):
     await state.record_dag_run_task_terminal(ULID1, ULID3, "failed")
 
     await state.forget_dag_run_task_outcomes(ULID1, [ULID2])
-    await state.mark_dag_run_complete(ULID1)
+    await _close_pending(state)  # ULID3's failure still counts: the close does not complete it
     assert await _run_status(state) == DagRunStatus.FAILED
 
     await state.forget_dag_run_task_outcomes(ULID1, [ULID3])
-    await state.mark_dag_run_complete(ULID1)
-    assert await _run_status(state) == DagRunStatus.COMPLETE
+    assert await _run_status(state) == DagRunStatus.RUNNING
 
 
 @pytest.mark.asyncio

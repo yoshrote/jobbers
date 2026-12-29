@@ -48,9 +48,17 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class _Attempt:
-    """What ``TaskProcessor._running`` learned about an attempt; ``cancelled`` is set by a shutdown."""
+    """
+    What ``TaskProcessor._running`` learned about an attempt.
+
+    ``cancelled`` is set by a shutdown. ``outcome_lost`` is set by any outcome write that
+    lost its compare-and-set (the Cleaner marked the task STALLED first), whichever
+    coroutine made it: the attempt's own, or the cancellation monitor's. The stored
+    STALLED then stands, and the attempt does no follow-on work.
+    """
 
     cancelled: asyncio.CancelledError | None = None
+    outcome_lost: bool = False
 
 
 def _stored_to_fanout(stored: StoredFanOut | None) -> DynamicFanOut | None:
@@ -405,9 +413,9 @@ class TaskProcessor:
     def __init__(self, state_manager: StateManager) -> None:
         self.state_manager = state_manager
         self._current_promise: Awaitable[Any] | None = None
-        # Tasks whose outcome write lost its compare-and-set (the Cleaner marked them
-        # STALLED first). process() then leaves the stored STALLED, and its run, alone.
-        self._outcome_lost: set[ULID] = set()
+        # The attempt in progress for each task this processor is running (see _running),
+        # so an outcome written from the cancellation monitor reaches the attempt too.
+        self._attempts: dict[ULID, _Attempt] = {}
 
     async def run(self, task: Task) -> None:
         with self.state_manager.cancel_event(task.id, task.dag_run_id):
@@ -426,7 +434,7 @@ class TaskProcessor:
 
     @asynccontextmanager
     async def _running(
-        self, task: Task, *, on_cancel: Callable[[Task], Awaitable[None]]
+        self, task: Task, *, on_cancel: Callable[[Task], Awaitable[object]]
     ) -> AsyncIterator[_Attempt]:
         """
         Run the body of a claimed attempt: the one lifecycle for a first attempt and a continuation redo.
@@ -446,19 +454,23 @@ class TaskProcessor:
           outcome) keeps its heartbeat, so the Cleaner's stall check can still find it.
         """
         attempt = _Attempt()
-        with self.state_manager.task_in_registry(task):
-            try:
-                yield attempt
-            except asyncio.CancelledError as exc:
-                if task.status == TaskStatus.CANCELLED:
-                    pass  # user cancellation: the monitor saved CANCELLED
-                elif self.state_manager.cancel_reason(task.id) == CancelReason.STALE:
-                    pass  # the Cleaner already marked this task STALLED; nothing to persist
-                else:
-                    attempt.cancelled = exc
-                    await on_cancel(task)
-            if task.status != TaskStatus.STARTED:
-                await self.state_manager.remove_task_heartbeat(task)
+        self._attempts[task.id] = attempt
+        try:
+            with self.state_manager.task_in_registry(task):
+                try:
+                    yield attempt
+                except asyncio.CancelledError as exc:
+                    if task.status == TaskStatus.CANCELLED:
+                        pass  # user cancellation: the monitor saved CANCELLED
+                    elif self.state_manager.cancel_reason(task.id) == CancelReason.STALE:
+                        pass  # the Cleaner already marked this task STALLED; nothing to persist
+                    else:
+                        attempt.cancelled = exc
+                        await on_cancel(task)
+                if task.status != TaskStatus.STARTED:
+                    await self.state_manager.remove_task_heartbeat(task)
+        finally:
+            self._attempts.pop(task.id, None)
 
     async def process(self, task: Task) -> Task:
         """Process the task and return the result."""
@@ -469,7 +481,6 @@ class TaskProcessor:
         ex: asyncio.CancelledError | None = None
 
         dynamic_fanout: DynamicFanOut | None = None
-        result_kept = True
         if task.task_config is None:
             if not await self.handle_dropped_task(task):
                 return task
@@ -519,17 +530,16 @@ class TaskProcessor:
                         task.continuation_pending = True
                         if dynamic_fanout is not None:
                             task.pending_fanout = StoredFanOut.from_fanout(dynamic_fanout)
-                    result_kept = await self.handle_success(task)
+                    await self.handle_success(task)
                 finally:
                     _current_task_cv.reset(_token)
             ex = attempt.cancelled
 
-            if not result_kept or task.id in self._outcome_lost:
+            if attempt.outcome_lost:
                 # The Cleaner marked the task STALLED while it ran, and that stored status
                 # stands: the worker's own outcome (success, failure, cancel, retry) was
                 # not written. Its follow-on work would build on a result the run never
                 # keeps, and the stall was already recorded against its run, so stop here.
-                self._outcome_lost.discard(task.id)
                 if ex is not None:
                     raise ex
                 return task
@@ -866,9 +876,7 @@ class TaskProcessor:
                 if not await self.state_manager.finish_redo(task):
                     logger.warning("Task %s finished its redo after being marked stale; discarding.", task.id)
                     return task
-        if task.id in self._outcome_lost:
-            self._outcome_lost.discard(task.id)  # the Cleaner's STALLED stands; see process
-        else:
+        if not attempt.outcome_lost:  # else the Cleaner's STALLED stands; see process
             tasks_processed.add(1, {"queue": task.queue, "task": task.name, "status": task.status})
             if task.status in TaskStatus.terminal_statuses():
                 await self._maybe_cleanup(task)
@@ -1267,13 +1275,21 @@ class TaskProcessor:
         tasks_claim_lost.add(1, {"queue": task.queue, "task": task.name})
         return False
 
-    def _discard_outcome(self, task: Task, what: str) -> None:
-        """Note that *task*'s outcome write lost to the Cleaner's STALLED (see ``process``)."""
+    def _lose_outcome(self, task: Task) -> bool:
+        """Mark *task*'s attempt as having lost its outcome write (see ``_Attempt``); returns False."""
+        attempt = self._attempts.get(task.id)
+        if attempt is not None:
+            attempt.outcome_lost = True
+        return False
+
+    def _discard_outcome(self, task: Task, what: str) -> bool:
+        """Log and count an outcome write lost to the Cleaner's STALLED, and mark the attempt; returns False."""
         logger.warning("Task %s %s after being marked stale; discarding this result.", task.id, what)
         tasks_completed_after_stale.add(1, {"queue": task.queue, "task": task.name})
-        self._outcome_lost.add(task.id)
+        return self._lose_outcome(task)
 
-    async def handle_system_cancelled_task(self, task: Task) -> None:
+    async def handle_system_cancelled_task(self, task: Task) -> bool:
+        """Apply the task's shutdown policy. Returns whether its write applied."""
         logger.info("Task %s was cancelled.", task.id)
         task.shutdown()
         if task.status == TaskStatus.SUBMITTED:
@@ -1281,21 +1297,22 @@ class TaskProcessor:
             applied = await self.state_manager.requeue_if_started(task)
         else:
             applied = await self.state_manager.save_started_task_outcome(task)
-        if not applied:
-            self._discard_outcome(task, "was shut down")
+        return applied or self._discard_outcome(task, "was shut down")
 
-    async def handle_user_cancelled_task(self, task: Task) -> None:
+    async def handle_user_cancelled_task(self, task: Task) -> bool:
+        """Save the task CANCELLED. Returns whether the write applied."""
         logger.info("Task %s was cancelled by user.", task.id)
         task.set_status(TaskStatus.CANCELLED)
-        if not await self.state_manager.save_started_task_outcome(task):
-            self._discard_outcome(task, "was cancelled")
+        return await self.state_manager.save_started_task_outcome(task) or self._discard_outcome(
+            task, "was cancelled"
+        )
 
-    async def handle_unexpected_exception(self, task: Task, exc: Exception) -> None:
+    async def handle_unexpected_exception(self, task: Task, exc: Exception) -> bool:
+        """Save the task FAILED. Returns whether the write applied (``fail_task`` reports a loss)."""
         logger.exception("Exception occurred while processing task %s: %s", task.id, exc)
         task.set_status(TaskStatus.FAILED)
         task.errors.append(str(exc))
-        if not await self.state_manager.fail_task(task):
-            self._outcome_lost.add(task.id)  # fail_task logged and counted it
+        return await self.state_manager.fail_task(task) or self._lose_outcome(task)
 
     async def _handle_retry(self, task: Task, error_message: str) -> Task:
         task.errors.append(error_message)
@@ -1306,8 +1323,7 @@ class TaskProcessor:
             return task
         if not task.should_retry():
             task.set_status(TaskStatus.FAILED)
-            if not await self.state_manager.fail_task(task):
-                self._outcome_lost.add(task.id)  # fail_task logged and counted it
+            await self.state_manager.fail_task(task) or self._lose_outcome(task)
             return task
 
         tasks_retried.add(1, {"queue": task.queue, "task": task.name, "version": task.version})
@@ -1335,8 +1351,4 @@ class TaskProcessor:
         """Save the task COMPLETED. Returns False if its result was discarded because it had been marked stalled."""
         logger.info("Task %s completed.", task.id)
         task.set_status(TaskStatus.COMPLETED)
-        if not await self.state_manager.complete_task(task):
-            logger.warning("Task %s completed after being marked stale; discarding this result.", task.id)
-            tasks_completed_after_stale.add(1, {"queue": task.queue, "task": task.name})
-            return False
-        return True
+        return await self.state_manager.complete_task(task) or self._discard_outcome(task, "completed")

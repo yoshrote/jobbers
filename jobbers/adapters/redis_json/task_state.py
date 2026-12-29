@@ -29,54 +29,18 @@ from jobbers.models.dag import DAGRunDetail, DagRunStatus, DAGRunSummary
 from jobbers.models.task import PaginationOrder, Task, TaskPagination
 
 if TYPE_CHECKING:
-    from redis.asyncio.client import Pipeline, Redis
+    from redis.asyncio.client import Pipeline
 
     from jobbers.models.dag import DAGRunPagination
-    from jobbers.protocols import TransactionHandle
 
 
-# Records or forgets per-task outcomes in the run's two outcome sets (see
-# SharedTaskAdapterMixin._OUTCOMES_SCRIPT) and rewrites the meta record's failed/completed
-# counts and status from the sets' sizes. Never itself produces 'complete' -- that's
-# written by the close that empties the run's pending set (_COMPLETE_RUN_LUA).
-_OUTCOMES_SCRIPT = """
-    if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-    local mode = ARGV[1]
-    local changed = 0
-    for i = 2, #ARGV do
-        local id = ARGV[i]
-        if mode == 'failed' then
-            changed = changed + redis.call('SADD', KEYS[2], id) + redis.call('SREM', KEYS[3], id)
-        elseif mode == 'completed' then
-            changed = changed + redis.call('SADD', KEYS[3], id) + redis.call('SREM', KEYS[2], id)
-        else
-            changed = changed + redis.call('SREM', KEYS[2], id) + redis.call('SREM', KEYS[3], id)
-        end
-    end
-    if changed == 0 then return 1 end
-    local failed = redis.call('SCARD', KEYS[2])
-    local completed = redis.call('SCARD', KEYS[3])
-    local status = 'running'
-    if failed > 0 then
-        if completed > 0 then status = 'partial_failure' else status = 'failed' end
-    end
-    redis.call('JSON.SET', KEYS[1], '$.failed', failed)
-    redis.call('JSON.SET', KEYS[1], '$.completed', completed)
-    redis.call('JSON.SET', KEYS[1], '$.status', cjson.encode(status))
-    return 1
-"""
-
-# Sets status='complete' iff failed_count == 0. No-op (returns 0) if the doc is missing.
-# Idempotent: safe to call more than once, e.g. under concurrent last-completer races.
-_MARK_DAG_RUN_COMPLETE_SCRIPT = """
-    if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-    local failed = cjson.decode(redis.call('JSON.GET', KEYS[1], '$.failed'))[1]
-    if failed == 0 then
-        redis.call('JSON.SET', KEYS[1], '$.status', cjson.encode('complete'))
-    end
-    return 1
-"""
-
+# The outcomes script's meta write (SharedTaskAdapterMixin._OUTCOMES_TEMPLATE): the run's
+# counts and status, from locals ``failed``, ``completed`` and ``status``. KEYS[1] is the meta.
+_WRITE_RUN_COUNTS_LUA = (
+    "redis.call('JSON.SET', KEYS[1], '$.failed', failed) "
+    "redis.call('JSON.SET', KEYS[1], '$.completed', completed) "
+    "redis.call('JSON.SET', KEYS[1], '$.status', cjson.encode(status))"
+)
 
 # The meta write of the close that empties a run's pending set with no failure recorded
 # (SharedTaskAdapterMixin._CLOSE_DAG_RUN_TASK_TEMPLATE).
@@ -97,12 +61,8 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
     DAG_RUNS = "dag-runs"
     # JSON doc per run: {name, status, completed, failed}.
     DAG_RUN_META = "dag-run:{dag_run_id}:meta".format
-    _OUTCOMES_SCRIPT = _OUTCOMES_SCRIPT
+    _WRITE_RUN_COUNTS_LUA = _WRITE_RUN_COUNTS_LUA
     _COMPLETE_RUN_LUA = _COMPLETE_RUN_LUA
-
-    def __init__(self, data_store: Redis) -> None:
-        super().__init__(data_store)
-        self._mark_dag_run_complete_script = data_store.register_script(_MARK_DAG_RUN_COMPLETE_SCRIPT)
 
     # -- Storage primitives --------------------------------------------------
 
@@ -197,14 +157,9 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
 
     # -- DAG run index --------------------------------------------------------
 
-    def stage_register_dag_run(self, pipe: TransactionHandle, task: Task) -> None:
-        """Stage DAG run index + metadata registration onto pipe if the task belongs to a DAG run."""
-        if task.dag_run_id is None or task.submitted_at is None:
-            return
-        score = task.submitted_at.timestamp()
-        p: Any = pipe
-        p.zadd(self.DAG_RUNS, {bytes(task.dag_run_id): score}, nx=True)
-        p.sadd(self.DAG_RUN_PENDING(dag_run_id=task.dag_run_id), bytes(task.id))
+    def _stage_seed_run_meta(self, p: Any, task: Task) -> None:
+        """Create the run's meta record if it has none (see ``stage_register_dag_run``)."""
+        assert task.dag_run_id is not None  # noqa: S101
         p.json().set(
             self.DAG_RUN_META(dag_run_id=task.dag_run_id),
             "$",
@@ -215,6 +170,19 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
                 "failed": 0,
             },
             nx=True,
+        )
+
+    @staticmethod
+    def _lua_store_blob(key: str, value: str) -> str:
+        """Lua writing the task blob *value* under *key* (the submit scripts)."""
+        return f"redis.call('JSON.SET', {key}, '$', {value})"
+
+    @staticmethod
+    def _lua_seed_run_meta(key: str, name: str) -> str:
+        """Lua creating the run meta record *key*, named *name*, if it has none (the submit scripts)."""
+        return (
+            f"redis.call('JSON.SET', {key}, '$', "
+            f"cjson.encode({{name={name}, status='running', completed=0, failed=0}}), 'NX')"
         )
 
     async def get_dag_runs(self, pagination: DAGRunPagination) -> tuple[list[DAGRunSummary], int]:
@@ -306,7 +274,3 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
     async def clear_dag_run_cancellation(self, dag_run_id: ULID) -> None:
         """Clear a previously-set cancellation marker (JSON.DEL). No-op if it wasn't set."""
         await self.data_store.json().delete(self.DAG_RUN_META(dag_run_id=dag_run_id), "$.cancelled_at")
-
-    async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
-        """Set status='complete' iff failed_count == 0. No-op if the run's record is missing."""
-        await self._mark_dag_run_complete_script(keys=[self.DAG_RUN_META(dag_run_id=dag_run_id)], args=[])

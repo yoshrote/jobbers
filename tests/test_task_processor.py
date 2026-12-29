@@ -1931,11 +1931,11 @@ async def test_handle_user_cancelled_task_drops_write_and_counts_when_task_marke
     processor = TaskProcessor(state_manager)
 
     with patch("jobbers.task_processor.tasks_completed_after_stale") as mock_counter:
-        await processor.handle_user_cancelled_task(task)
+        applied = await processor.handle_user_cancelled_task(task)
 
     state_manager.save_started_task_outcome.assert_awaited_once_with(task)
     mock_counter.add.assert_called_once_with(1, {"queue": task.queue, "task": task.name})
-    assert task.id in processor._outcome_lost  # the worker skips its follow-on cleanup
+    assert applied is False  # the worker skips its follow-on cleanup
 
 
 @pytest.mark.asyncio

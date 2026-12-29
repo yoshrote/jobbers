@@ -476,16 +476,6 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         """
         ...
 
-    async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
-        """
-        Set status='complete' iff failed_count == 0. No-op if the run's record is missing.
-
-        StateManager does not call this: the close that empties a run's pending set
-        (``close_dag_run_task`` / ``stage_close_dag_run_task``) writes the same status in its
-        own script or transaction, so no crash can separate the two.
-        """
-        ...
-
     # DAG run cancellation — a persisted marker, since "cancelling" can't be derived
     # from the completed/failed counters alone (a run can be cancelling with zero
     # failures recorded yet).

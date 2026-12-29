@@ -9,7 +9,6 @@ from ulid import ULID
 from jobbers.adapters.redis import RedisCronDAGScheduler
 from jobbers.models.cron_dag import ConcurrencyPolicy, CronDAGEntry
 from jobbers.models.dag import DAGTaskSpec
-from jobbers.state_manager import ConcurrencyStager
 
 PAST = dt.datetime(2020, 1, 1, tzinfo=dt.UTC)
 FUTURE = dt.datetime(2099, 1, 1, tzinfo=dt.UTC)
@@ -31,19 +30,6 @@ async def scheduler(redis):
 
 async def add_entry(s: RedisCronDAGScheduler, entry: CronDAGEntry, next_run_at: dt.datetime) -> None:
     await s.add(entry, next_run_at)
-
-
-# ── ConcurrencyStager ─────────────────────────────────────────────────────────
-
-
-def test_concurrency_stager_calls_stage_fn():
-    """stage_active_run delegates to the injected _stage_fn."""
-    calls: list[tuple] = []
-    pipe_sentinel = object()
-    task_id = ULID()
-    stager = ConcurrencyStager(skipped=False, _stage_fn=lambda p, t: calls.append((p, t)))
-    stager.stage_active_run(pipe_sentinel, task_id)
-    assert calls == [(pipe_sentinel, task_id)]
 
 
 # ── stage_add / get ────────────────────────────────────────────────────────────

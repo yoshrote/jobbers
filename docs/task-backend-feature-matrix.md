@@ -123,16 +123,16 @@ The task state's transaction commits first; the separate store's write runs afte
 
 ### Cron atomic sub-mode
 
-Cron DAG dispatch has an additional check independent of `_atomic_mode`. The cron scheduler is folded into the *same* pipeline as task-state ops only when both share a backend, detected via `backend_key` equality:
+Cron DAG dispatch follows the same per-store rule. The cron scheduler is folded into the *same* transaction as task-state ops only when both share a datastore connection, detected via `backend_key` equality; its writes are `_UnitOfWork.cron_dispatched`:
 
 | Cron scheduler | Task-state adapter | Cron sub-mode |
 | --- | --- | --- |
 | `RedisCronDAGScheduler` | `RedisTaskState` or `RedisJSONTaskState` | ✅ same pipeline: reschedule + fan-in init + (optional) submit in one MULTI/EXEC |
 | `SQLCronDAGScheduler` | `SQLTaskState` | ✅ same pipeline: reschedule + fan-in init + submit in one transaction |
-| `RedisCronDAGScheduler` | `SQLTaskState` | ❌ cross-backend: cron pipeline fires first (`stage_reschedule` + `stage_set_active_run`), then task-state ops separately |
-| `StaticCronDAGScheduler` | any | ❌ no pipeline: sequential `reschedule` → fan-in init → `submit_task` calls |
+| `RedisCronDAGScheduler` | `SQLTaskState` | ❌ another datastore: fan-in init + submit commit first, then the reschedule and active-run marker in the cron scheduler's own transaction |
+| `StaticCronDAGScheduler` | any | ❌ no transactions: fan-in init + submit commit first, then sequential `reschedule` and `set_active_run` calls |
 
-The write ordering in cron dispatch is intentional: reschedule + fan-in init are committed **before** the root task is submitted. A crash between those two writes means the cron entry fires again on the next poll (a tolerable duplicate), but the cron schedule is never silently lost.
+The write ordering in cron dispatch is intentional: the run is committed **before** the entry is rescheduled. A crash between the two means the cron entry fires again on the next poll (a tolerable duplicate), but the cron schedule is never silently lost. A rate-limited root is submitted through `submit_task` after the commit; a rejection skips that one occurrence.
 
 ---
 

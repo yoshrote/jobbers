@@ -5,27 +5,25 @@ Shared base classes for Redis-backed task adapters.
 and ``AtomicTaskStateProtocol`` logic identical across the plain-Redis and RedisJSON
 backends. It is not part of the public adapter API.
 
-DAG-run-index methods (``stage_register_dag_run``, ``get_dag_runs``, ``get_dag_run``,
-``clean_dag_runs``) are *not* here — they live per-backend in ``redis/task_state.py``
-and ``redis_json/task_state.py``, since the two backends store DAG-run name/status
-metadata in genuinely different native shapes. Fan-in tracking and the pending/closed
-completion counter (``close_dag_run_task`` and friends) are unaffected by that and
-remain shared here.
+The two backends store a run's name/status metadata in different native shapes (a hash,
+a JSON document), so the reads of it (``get_dag_runs``, ``get_dag_run``) live per
+backend. The writes are shared here, with the backend's shape supplied as a small hook
+or Lua snippet: ``_stage_seed_run_meta``, ``_WRITE_RUN_COUNTS_LUA`` (spliced into the
+outcomes script), ``_COMPLETE_RUN_LUA`` (the close script), and ``_lua_store_blob`` /
+``_lua_seed_run_meta`` (the submit scripts).
 
 ``_SharedRedisTaskSubmitBase`` is an internal base that implements ``TaskSubmitProtocol``
-(submit_task, submit_rate_limited_task, get_next_task) shared across both Redis backends.
-It requires a ``pack`` callable and a ``get_task`` callable supplied at construction time,
-so the state and submit classes remain independent objects.
+(submit_task, submit_rate_limited_task, get_next_task) for both Redis backends, over the
+paired task state on the same client.
 
 Concrete adapters inherit ``SharedTaskAdapterMixin`` and implement:
   - Storage primitives: ``_load_raw``, ``_load_raw_watch``, ``_stage_store``,
     ``_stage_load``
   - Serialization: ``pack``, ``unpack``
-  - Backend-specific queries: ``ensure_index``, ``get_all_tasks``
-
-Concrete submit classes inherit ``_SharedRedisTaskSubmitBase`` and define:
-  - Lua script class attributes: ``SUBMIT_SCRIPT``, ``SUBMIT_RATE_LIMITED_SCRIPT``
-  - ``_extra_submit_keys``, ``_extra_rate_limited_keys`` if needed
+  - Run metadata: ``_stage_seed_run_meta``, ``_lua_store_blob``, ``_lua_seed_run_meta``,
+    ``_WRITE_RUN_COUNTS_LUA``, ``_COMPLETE_RUN_LUA``
+  - Backend-specific queries: ``ensure_index``, ``get_all_tasks``, ``get_dag_runs``,
+    ``get_dag_run``
 """
 
 from __future__ import annotations
@@ -34,7 +32,7 @@ import datetime as dt
 import json
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from opentelemetry import metrics
 from redis.exceptions import WatchError
@@ -121,7 +119,7 @@ class SharedTaskAdapterMixin(ABC):
     DAG_RUN_FANOUTS = "dag-run:{dag_run_id}:fanouts".format
     # Per-task run outcomes: Set of task ids whose recorded outcome is failed (a stuck
     # status) or completed. The run's ``failed``/``completed`` counts are these sets'
-    # sizes, kept in its meta record by ``_OUTCOMES_SCRIPT`` in the same script call.
+    # sizes, kept in its meta record by the outcomes script in the same script call.
     DAG_RUN_FAILED_TASKS = "dag-run:{dag_run_id}:failed-tasks".format
     DAG_RUN_COMPLETED_TASKS = "dag-run:{dag_run_id}:completed-tasks".format
 
@@ -129,8 +127,34 @@ class SharedTaskAdapterMixin(ABC):
     # meta) then rewrites the run's counts and status. KEYS: meta, failed set, completed
     # set. ARGV[1]: 'failed', 'completed' or 'forget'; ARGV[2..]: task ids. A call that
     # changes no set leaves the meta record alone, so recording an outcome twice is a
-    # no-op. Returns 0 if the run's meta record is missing (swept), 1 otherwise.
-    _OUTCOMES_SCRIPT: str
+    # no-op. Returns 0 if the run's meta record is missing (swept), 1 otherwise. Never
+    # itself produces 'complete': the close that empties the pending set writes that.
+    # The meta write is the backend's (_WRITE_RUN_COUNTS_LUA), spliced in at __WRITE_COUNTS__.
+    _OUTCOMES_TEMPLATE = """
+        if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+        local mode = ARGV[1]
+        local changed = 0
+        for i = 2, #ARGV do
+            local id = ARGV[i]
+            if mode == 'failed' then
+                changed = changed + redis.call('SADD', KEYS[2], id) + redis.call('SREM', KEYS[3], id)
+            elseif mode == 'completed' then
+                changed = changed + redis.call('SADD', KEYS[3], id) + redis.call('SREM', KEYS[2], id)
+            else
+                changed = changed + redis.call('SREM', KEYS[2], id) + redis.call('SREM', KEYS[3], id)
+            end
+        end
+        if changed == 0 then return 1 end
+        local failed = redis.call('SCARD', KEYS[2])
+        local completed = redis.call('SCARD', KEYS[3])
+        local status = 'running'
+        if failed > 0 then
+            if completed > 0 then status = 'partial_failure' else status = 'failed' end
+        end
+        __WRITE_COUNTS__
+        return 1
+    """
+    _WRITE_RUN_COUNTS_LUA: str
 
     # Atomically remove task_id from the run's pending set, record it as closed, and
     # return the remaining pending count. Returns {removed=0, remaining=-1} if the ID
@@ -224,12 +248,38 @@ class SharedTaskAdapterMixin(ABC):
         self._fan_in_hash_script = self.data_store.register_script(self._FAN_IN_HASH_SCRIPT)
         self._register_scope_tasks_script = self.data_store.register_script(self._REGISTER_SCOPE_TASKS_SCRIPT)
         self._close_scope_task_script = self.data_store.register_script(self._CLOSE_SCOPE_TASK_SCRIPT)
-        self._outcomes_script = self.data_store.register_script(self._OUTCOMES_SCRIPT)
+        self._outcomes_source = self._OUTCOMES_TEMPLATE.replace(
+            "__WRITE_COUNTS__", self._WRITE_RUN_COUNTS_LUA
+        )
+        self._outcomes_script = self.data_store.register_script(self._outcomes_source)
 
     @property
     def backend_key(self) -> str:
         """Stable identifier for the backend instance — same object → same key."""
         return str(id(self.data_store))
+
+    def stage_register_dag_run(self, pipe: TransactionHandle, task: Task) -> None:
+        """Stage DAG run index + metadata registration onto pipe if the task belongs to a DAG run."""
+        if task.dag_run_id is None or task.submitted_at is None:
+            return
+        p: Any = pipe
+        p.zadd(self.DAG_RUNS, {bytes(task.dag_run_id): task.submitted_at.timestamp()}, nx=True)
+        p.sadd(self.DAG_RUN_PENDING(dag_run_id=task.dag_run_id), bytes(task.id))
+        self._stage_seed_run_meta(p, task)
+
+    @abstractmethod
+    def _stage_seed_run_meta(self, p: Any, task: Task) -> None:
+        """Create the run's meta record if it has none (backend's native shape)."""
+
+    @staticmethod
+    @abstractmethod
+    def _lua_store_blob(key: str, value: str) -> str:
+        """Lua writing the task blob *value* under *key*, for the submit scripts."""
+
+    @staticmethod
+    @abstractmethod
+    def _lua_seed_run_meta(key: str, name: str) -> str:
+        """Lua creating the run meta record *key*, named *name*, if it has none, for the submit scripts."""
 
     def pipeline(self, transaction: bool = True) -> Pipeline:
         """Return a Redis pipeline for atomic staging (satisfies AtomicTaskStateProtocol)."""
@@ -271,13 +321,9 @@ class SharedTaskAdapterMixin(ABC):
     async def get_all_tasks(self, pagination: TaskPagination) -> list[Task]:
         """Return a page of tasks matching the pagination filters."""
 
-    # DAG-run-index primitives — backend-specific because RedisTaskState and
-    # RedisJSONTaskState store run name/status/counters in different native shapes
-    # (a flat-field Hash vs. a JSON document per run).
-    @abstractmethod
-    def stage_register_dag_run(self, pipe: TransactionHandle, task: Task) -> None:
-        """Stage DAG run index + metadata registration onto pipe if task belongs to a DAG run."""
-
+    # DAG-run reads — backend-specific because RedisTaskState and RedisJSONTaskState
+    # store run name/status/counters in different native shapes (a flat-field Hash vs.
+    # a JSON document per run).
     @abstractmethod
     async def get_dag_runs(self, pagination: DAGRunPagination) -> tuple[list[DAGRunSummary], int]:
         """Return a paginated list of DAG runs ordered by submission time (oldest first)."""
@@ -310,7 +356,7 @@ class SharedTaskAdapterMixin(ABC):
         NOSCRIPT handling a registered script's EVALSHA needs.
         """
         p: Any = pipe
-        p.eval(self._OUTCOMES_SCRIPT, 3, *self._outcome_keys(dag_run_id), outcome, str(task_id))
+        p.eval(self._outcomes_source, 3, *self._outcome_keys(dag_run_id), outcome, str(task_id))
 
     async def forget_dag_run_task_outcomes(self, dag_run_id: ULID, task_ids: list[ULID]) -> None:
         """Drop the recorded outcomes of tasks about to run again, and recompute the run's status."""
@@ -326,16 +372,12 @@ class SharedTaskAdapterMixin(ABC):
         if task_ids:
             p: Any = pipe
             p.eval(
-                self._OUTCOMES_SCRIPT,
+                self._outcomes_source,
                 3,
                 *self._outcome_keys(dag_run_id),
                 "forget",
                 *(str(t) for t in task_ids),
             )
-
-    @abstractmethod
-    async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
-        """Set status='complete' iff failed_count == 0. No-op if the run's record is missing."""
 
     @abstractmethod
     async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
@@ -410,25 +452,23 @@ class SharedTaskAdapterMixin(ABC):
         require: Callable[[Task], bool] | None = None,
     ) -> list[Any] | None:
         """``atomic_save_if_status``, returning the transaction's results (save first), or None if not applied."""
-        task_key = self.TASK_DETAILS(task_id=task.id)
-        while True:
-            pipe = self.data_store.pipeline()
-            await pipe.watch(task_key)
+
+        async def plan(pipe: Pipeline) -> Callable[[Pipeline], None] | None:
             current = await self.read_for_watch(pipe, task.id)
             if (
                 current is None
                 or current.status != expected
                 or (require is not None and not require(current))
             ):
-                await pipe.unwatch()  # type: ignore[no-untyped-call]
                 return None
-            pipe.multi()  # type: ignore[no-untyped-call]
-            self.stage_save(pipe, task)
-            stage_extra(pipe)
-            try:
-                return await pipe.execute()
-            except WatchError:
-                continue
+
+            def stage(p: Pipeline) -> None:
+                self.stage_save(p, task)
+                stage_extra(p)
+
+            return stage
+
+        return await self._watched_transaction([self.TASK_DETAILS(task_id=task.id)], plan)
 
     async def submit_tasks_if_new(self, tasks: list[Task], *, enqueue: bool = True) -> list[Task]:
         """
@@ -440,30 +480,57 @@ class SharedTaskAdapterMixin(ABC):
         """
         if not tasks:
             return []
-        keys = [self.TASK_DETAILS(task_id=t.id) for t in tasks]
-        while True:
-            pipe = self.data_store.pipeline()
-            await pipe.watch(*keys)
-            fresh: list[Task] = []
+        fresh: list[Task] = []
+
+        async def plan(pipe: Pipeline) -> Callable[[Pipeline], None] | None:
+            fresh.clear()
             for t in tasks:
                 current = await self.read_for_watch(pipe, t.id)
                 if current is None or current.status == TaskStatus.UNSUBMITTED:
                     fresh.append(t)
             if not fresh:
-                await pipe.unwatch()  # type: ignore[no-untyped-call]
-                return []
-            pipe.multi()  # type: ignore[no-untyped-call]
-            for t in fresh:
-                t.set_status(TaskStatus.SUBMITTED)
-                if enqueue:
-                    self.stage_submit_task(pipe, t)
-                else:
-                    self.stage_save(pipe, t)
-            try:
-                await pipe.execute()
-                return fresh
-            except WatchError:
-                continue
+                return None
+
+            def stage(p: Pipeline) -> None:
+                for t in fresh:
+                    t.set_status(TaskStatus.SUBMITTED)
+                    if enqueue:
+                        self.stage_submit_task(p, t)
+                    else:
+                        self.stage_save(p, t)
+
+            return stage
+
+        applied = await self._watched_transaction([self.TASK_DETAILS(task_id=t.id) for t in tasks], plan)
+        return fresh if applied is not None else []
+
+    async def _watched_transaction(
+        self,
+        keys: list[str],
+        plan: Callable[[Pipeline], Awaitable[Callable[[Pipeline], None] | None]],
+    ) -> list[Any] | None:
+        """
+        Run an optimistic WATCH/MULTI/EXEC transaction over *keys*, retrying on ``WatchError``.
+
+        ``plan(pipe)`` reads under WATCH (``read_for_watch``) and returns either None, to
+        abandon the transaction, or a function that stages its writes once MULTI has
+        begun. A concurrent write to any watched key between the read and the EXEC makes
+        the whole attempt rerun from the read, so every check ``plan`` makes holds at
+        commit. Returns the EXEC results, or None if ``plan`` abandoned.
+        """
+        while True:
+            async with self.data_store.pipeline() as pipe:
+                await pipe.watch(*keys)
+                stage = await plan(pipe)
+                if stage is None:
+                    await pipe.unwatch()  # type: ignore[no-untyped-call]
+                    return None
+                pipe.multi()  # type: ignore[no-untyped-call]
+                stage(pipe)
+                try:
+                    return await pipe.execute()
+                except WatchError:
+                    continue
 
     async def _fetch_task_data_bulk(self, task_ids: list[ULID]) -> list[Any]:
         pipe = self.data_store.pipeline(transaction=False)
@@ -1077,17 +1144,106 @@ class SharedTaskAdapterMixin(ABC):
         return results
 
 
+# Atomically enqueue a new task (no rate limiting). The blob write and the run-meta seed
+# are the paired task state's (_lua_store_blob, _lua_seed_run_meta).
+# KEYS[1] = task-queues:{queue}
+# KEYS[2] = task:{task_id}
+# KEYS[3] = task-type-idx:{name}
+# KEYS[4] = dag-runs
+# KEYS[5] = dag-run:{dag_run_id}:pending (placeholder key when task has no DAG run)
+# KEYS[6] = dag-run:{dag_run_id}:meta (placeholder key when task has no DAG run)
+# KEYS[7] = task-submitted-idx:{queue} (last KEY: the scripts read it as KEYS[#KEYS])
+# ARGV[1] = submitted_at timestamp
+# ARGV[2] = task_id bytes
+# ARGV[3] = '1' to SADD the type index, '0' to SREM
+# ARGV[4] = encoded task blob
+# ARGV[5] = dag_run_id bytes (empty string if task is not part of a DAG run)
+# ARGV[6] = dag_run_name (empty string if task is not part of a DAG run)
+_SUBMIT_TEMPLATE = """
+    local exists = redis.call('EXISTS', KEYS[2])
+    if exists == 0 then
+        redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2])
+    end
+    __STORE_BLOB__
+    redis.call('ZADD', KEYS[#KEYS], ARGV[1], ARGV[2])
+    if ARGV[3] == '1' then
+        redis.call('SADD', KEYS[3], ARGV[2])
+    else
+        redis.call('SREM', KEYS[3], ARGV[2])
+    end
+    if ARGV[5] ~= '' then
+        redis.call('ZADD', KEYS[4], 'NX', ARGV[1], ARGV[5])
+        redis.call('SADD', KEYS[5], ARGV[2])
+        __SEED_RUN_META__
+    end
+    return 1
+"""
+
+# Atomically check the rate limit and enqueue.
+# KEYS[1] = rate-limiter:{queue}
+# KEYS[2] = task-queues:{queue}
+# KEYS[3] = task:{task_id}
+# KEYS[4] = task-type-idx:{name}
+# KEYS[5] = dag-runs
+# KEYS[6] = dag-run:{dag_run_id}:pending (placeholder key when task has no DAG run)
+# KEYS[7] = dag-run:{dag_run_id}:meta (placeholder key when task has no DAG run)
+# KEYS[8] = task-submitted-idx:{queue} (last KEY: the scripts read it as KEYS[#KEYS])
+# ARGV[1] = earliest_time
+# ARGV[2] = rate_numerator
+# ARGV[3] = submitted_at timestamp
+# ARGV[4] = task_id bytes
+# ARGV[5] = '1'/'0' for type index
+# ARGV[6] = encoded task blob
+# ARGV[7] = dag_run_id bytes (empty string if task is not part of a DAG run)
+# ARGV[8] = dag_run_name (empty string if task is not part of a DAG run)
+# Returns: 1 if enqueued, 0 if rate-limited
+_SUBMIT_RATE_LIMITED_TEMPLATE = """
+    local enqueued = 0
+    local numerator = tonumber(ARGV[2])
+    redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+    local already_tracked = redis.call('ZSCORE', KEYS[1], ARGV[4]) ~= false
+    if already_tracked then
+        -- Idempotent resubmit of an ID still inside the current rate-limit window:
+        -- refresh its window entry + blob, but don't consume a new slot or touch
+        -- the actual queue (mirrors submit_task()'s guard -- a resubmit must not
+        -- re-queue a task that may already be running or done).
+        redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
+        __STORE_BLOB__
+        enqueued = 1
+    else
+        local count = redis.call('ZCARD', KEYS[1])
+        if numerator ~= 0 and count < numerator then
+            redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
+            redis.call('ZADD', KEYS[2], ARGV[3], ARGV[4])
+            __STORE_BLOB__
+            enqueued = 1
+        end
+    end
+    if enqueued == 1 then
+        redis.call('ZADD', KEYS[#KEYS], ARGV[3], ARGV[4])
+    end
+    if enqueued == 1 and ARGV[5] == '1' then
+        redis.call('SADD', KEYS[4], ARGV[4])
+    else
+        redis.call('SREM', KEYS[4], ARGV[4])
+    end
+    if enqueued == 1 and ARGV[7] ~= '' then
+        redis.call('ZADD', KEYS[5], 'NX', ARGV[3], ARGV[7])
+        redis.call('SADD', KEYS[6], ARGV[4])
+        __SEED_RUN_META__
+    end
+    return enqueued
+"""
+
+
 class _SharedRedisTaskSubmitBase:
     """
     Shared TaskSubmitProtocol implementation for both Redis backends.
 
-    Concrete submit classes define ``SUBMIT_SCRIPT`` and ``SUBMIT_RATE_LIMITED_SCRIPT``
-    as class attributes and override ``_extra_submit_keys`` / ``_extra_rate_limited_keys``
-    when the backend needs additional Lua KEYS arguments.
+    Built over its paired task state on the same client: the submit scripts are
+    ``_SUBMIT_TEMPLATE`` and ``_SUBMIT_RATE_LIMITED_TEMPLATE`` with the state's blob write
+    and run-meta seed spliced in, and records are encoded and read through the state.
     """
-
-    SUBMIT_SCRIPT: ClassVar[str]
-    SUBMIT_RATE_LIMITED_SCRIPT: ClassVar[str]
 
     # Key constants — identical to SharedTaskAdapterMixin's constants.
     TASKS_BY_QUEUE = "task-queues:{queue}".format
@@ -1101,28 +1257,30 @@ class _SharedRedisTaskSubmitBase:
     DAG_RUN_META = "dag-run:{dag_run_id}:meta".format
     DLQ_MISSING_DATA = "dlq-missing-data"
 
-    def __init__(
-        self,
-        data_store: Redis,
-        pack: Callable[[Task], str | bytes],
-        get_task: Callable[[ULID], Awaitable[Task | None]],
-    ) -> None:
+    def __init__(self, data_store: Redis, state: SharedTaskAdapterMixin) -> None:
         self._data_store = data_store
-        self._pack_fn = pack
-        self._get_task_fn = get_task
+        self._state = state
+        self._submit_source = _SUBMIT_TEMPLATE.replace(
+            "__STORE_BLOB__", state._lua_store_blob("KEYS[2]", "ARGV[4]")
+        ).replace("__SEED_RUN_META__", state._lua_seed_run_meta("KEYS[6]", "ARGV[6]"))
+        self._submit_rate_limited_source = _SUBMIT_RATE_LIMITED_TEMPLATE.replace(
+            "__STORE_BLOB__", state._lua_store_blob("KEYS[3]", "ARGV[6]")
+        ).replace("__SEED_RUN_META__", state._lua_seed_run_meta("KEYS[7]", "ARGV[8]"))
 
     @property
     def backend_key(self) -> str:
         """Same key as the task state on this client (``SharedTaskAdapterMixin.backend_key``)."""
         return str(id(self._data_store))
 
-    def _extra_submit_keys(self, task: Task) -> list[str]:
-        """Extra KEYS[] args for SUBMIT_SCRIPT beyond the base 4 keys."""
-        return []
-
-    def _extra_rate_limited_keys(self, task: Task) -> list[str]:
-        """Extra KEYS[] args for SUBMIT_RATE_LIMITED_SCRIPT beyond the base 5 keys."""
-        return []
+    def _run_keys(self, task: Task) -> list[str]:
+        """Return the run's pending and meta keys (placeholders outside a run), then the submitted index."""
+        dag_run_id = task.dag_run_id if task.dag_run_id is not None else ""
+        return [
+            self.DAG_RUN_PENDING(dag_run_id=dag_run_id),
+            self.DAG_RUN_META(dag_run_id=dag_run_id),
+            # Always the last KEY, so each script finds it as KEYS[#KEYS].
+            self.TASK_SUBMITTED_IDX(queue=task.queue),
+        ]
 
     async def enqueue(self, task: Task) -> None:
         """
@@ -1138,26 +1296,19 @@ class _SharedRedisTaskSubmitBase:
         assert task.submitted_at  # noqa: S101
         pipe = self._data_store.pipeline(transaction=True)
         pipe.zadd(self.TASKS_BY_QUEUE(queue=task.queue), {bytes(task.id): task.submitted_at.timestamp()})
-        if task.dag_run_id is not None:
-            pipe.zadd(self.DAG_RUNS, {bytes(task.dag_run_id): task.submitted_at.timestamp()}, nx=True)
-            pipe.sadd(self.DAG_RUN_PENDING(dag_run_id=task.dag_run_id), bytes(task.id))
-            self._stage_dag_run_meta_seed(pipe, task)
+        self._state.stage_register_dag_run(pipe, task)
         await pipe.execute()
-
-    def _stage_dag_run_meta_seed(self, pipe: Pipeline, task: Task) -> None:
-        """Backend-specific DAG-run meta seeding; no-op by default (overridden per backend)."""
 
     async def submit_task(self, task: Task) -> bool:
         """Atomically enqueue a new task with no rate limiting. Status must already be SUBMITTED."""
         assert task.submitted_at  # noqa: S101
         is_active = "1" if task.status in TaskStatus.active_statuses() else "0"
         dag_run_id_bytes = bytes(task.dag_run_id) if task.dag_run_id is not None else b""
-        # The submitted index is always the last KEY, so each script finds it as KEYS[#KEYS].
-        extra_keys = [*self._extra_submit_keys(task), self.TASK_SUBMITTED_IDX(queue=task.queue)]
+        extra_keys = self._run_keys(task)
         result: int = await cast(
             "Awaitable[int]",
             self._data_store.eval(
-                self.SUBMIT_SCRIPT,
+                self._submit_source,
                 4 + len(extra_keys),
                 self.TASKS_BY_QUEUE(queue=task.queue),
                 self.TASK_DETAILS(task_id=task.id),
@@ -1167,7 +1318,7 @@ class _SharedRedisTaskSubmitBase:
                 task.submitted_at.timestamp(),
                 bytes(task.id),
                 is_active,
-                self._pack_fn(task),
+                self._state.pack(task),
                 dag_run_id_bytes,
                 task.dag_run_name or "",
             ),
@@ -1181,11 +1332,11 @@ class _SharedRedisTaskSubmitBase:
         earliest_time = now - dt.timedelta(seconds=queue_config.period_in_seconds() or 0)
         is_active = "1" if task.status in TaskStatus.active_statuses() else "0"
         dag_run_id_bytes = bytes(task.dag_run_id) if task.dag_run_id is not None else b""
-        extra_keys = [*self._extra_rate_limited_keys(task), self.TASK_SUBMITTED_IDX(queue=task.queue)]
+        extra_keys = self._run_keys(task)
         result: int = await cast(
             "Awaitable[int]",
             self._data_store.eval(
-                self.SUBMIT_RATE_LIMITED_SCRIPT,
+                self._submit_rate_limited_source,
                 5 + len(extra_keys),
                 self.QUEUE_RATE_LIMITER(queue=task.queue),
                 self.TASKS_BY_QUEUE(queue=task.queue),
@@ -1198,7 +1349,7 @@ class _SharedRedisTaskSubmitBase:
                 task.submitted_at.timestamp(),
                 bytes(task.id),
                 is_active,
-                self._pack_fn(task),
+                self._state.pack(task),
                 dag_run_id_bytes,
                 task.dag_run_name or "",
             ),
@@ -1227,7 +1378,7 @@ class _SharedRedisTaskSubmitBase:
         while pop_result := await self._data_store.bzpopmin(task_queues, timeout=pop_timeout):
             queue_name, task_id_bytes, _ = cast("tuple[bytes, bytes, float]", pop_result)
             logger.debug("Popped task %s from %s", task_id_bytes, queue_name)
-            task = await self._get_task_fn(ULID.from_bytes(task_id_bytes))
+            task = await self._state.get_task(ULID.from_bytes(task_id_bytes))
             if task:
                 return task
             logger.error(

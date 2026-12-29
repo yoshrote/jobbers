@@ -271,5 +271,40 @@ scheduler dispatch, a retry and a resume). Dropping any of the after-commit enqu
 requeue's outcome forget, fails them. `saga_state_manager` now runs `AtomicDummyTaskState`
 with `force_saga=True`.
 
-Issue 6 (the stall path's own `dlq_saga_tasks` list, a duplicate DLQ add in saga mode) is
-untouched and still open, as are issues 3, 5, 7, 8 and 9.
+## Remaining refactor review issues (3, 5, 6, 7, 8, 9; done)
+
+- **6. One DLQ write per stall; one shape for the Cleaner's detectors.** The stall check's
+  own `dlq_saga_tasks` list added a second DLQ entry in saga mode on top of
+  `_mark_task_stale`'s unit of work. It is gone; the stall check is
+  `_mark_stalled_tasks`, and it, `_mark_frozen_continuations` and
+  `_requeue_unclaimed_tasks` share `_repair_each` (one guarded write per candidate,
+  concurrently). Test: `test_the_cleaner_dead_letters_a_stalled_task_once` in
+  `tests/test_separate_queue.py`, which fails against the previous commit (2 adds).
+- **7. A lost outcome is carried on the attempt.** `TaskProcessor._outcome_lost` (a set the
+  outcome handlers added to and `process`/the redo discarded by hand) is replaced by
+  `_Attempt.outcome_lost`. `_running` registers the attempt in `TaskProcessor._attempts`,
+  so the cancellation monitor's write reaches it, and every outcome handler returns
+  whether its write applied.
+- **5. One Redis WATCH/MULTI helper.** `atomic_save_if_status_results` and
+  `submit_tasks_if_new` go through `SharedTaskAdapterMixin._watched_transaction`. Tests in
+  `tests/adapters/test_redis_task_state.py` land a write between the WATCHed read and EXEC
+  on both Redis backends; replacing the retry with a give-up fails 6 of them.
+- **3. Cron dispatch is one unit of work.** Its three branches (shared cron store, cron
+  store with its own transactions, static) are one path: `_UnitOfWork.cron_dispatched`
+  stages the reschedule and active-run marker, or runs them after the commit (in the cron
+  store's own transaction where it has one). `_concurrency_guard`/`ConcurrencyStager` are
+  replaced by `_previous_cron_run_active`. **Ordering change:** with the cron store on
+  another datastore, the run now commits first and the reschedule follows (it used to be
+  the reverse), so a crash in between fires the occurrence again rather than silently
+  skipping it; the documented guarantee ("fires again, never lost") now holds. The queue
+  entry is written before the reschedule. Tests: two cron tests in
+  `tests/test_separate_queue.py`, one crashing the cron store after the commit.
+- **8. Redis and RedisJSON share their scripts.** The submit, rate-limited submit and
+  outcomes scripts are templates in `_shared.py`; each backend supplies its blob write,
+  run-meta seed and count write as Lua snippets (`_lua_store_blob`, `_lua_seed_run_meta`,
+  `_WRITE_RUN_COUNTS_LUA`), and `stage_register_dag_run` is shared over
+  `_stage_seed_run_meta`. The two submit classes are now just constructors over
+  `_SharedRedisTaskSubmitBase`, which reads `pack`/`get_task` from the paired state. The
+  generated scripts are identical (whitespace aside) to the hand-written ones they replace.
+- **9. Dead code.** `mark_dag_run_complete` (protocol, three implementations, two Lua
+  scripts, the dummy) is removed; its tests now close the run's last task instead.
