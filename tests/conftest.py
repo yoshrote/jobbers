@@ -114,6 +114,11 @@ class DummyTaskState:
         task.set_status(new)  # type: ignore[arg-type]
         return True
 
+    async def get_unqueued_submitted_tasks(self, queues: object, submitted_before: dt.datetime) -> list[Task]:
+        # The dummy keeps no queue membership of its own; the real backends are tested in
+        # test_task_state_common.py and test_unclaimed_tasks.py.
+        return []
+
     async def get_frozen_continuations(self, completed_before: dt.datetime) -> list[Task]:
         return [
             t
@@ -323,6 +328,9 @@ class AtomicDummyTaskState(DummyTaskState):
 
     def stage_remove_heartbeat(self, pipe: object, task: Task) -> None:
         pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))  # type: ignore[union-attr]
+
+    def stage_reopen_scope_task(self, pipe: object, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
+        pass
 
     async def atomic_dispatch_scheduled(self, task: Task, stage_extra: object) -> bool:
         watched_task = self._store.get(task.id)
@@ -739,8 +747,8 @@ async def cron_saga_state_manager(redis, dummy_routing_backend):
 
     _atomic_cron is None (DummyCronDAGScheduler is non-atomic) while
     _atomic_state is not None.  This exercises the non-pipeline cron dispatch
-    and complete_cron_task paths (the ``elif self._atomic_state is not None``
-    branch in complete_cron_task and the ``else`` branch in dispatch_cron_dag).
+    and complete_task paths (a cron root task's active-run clear run after the commit
+    in complete_task and the ``else`` branch in dispatch_cron_dag).
     """
     task_state = AtomicDummyTaskState(redis)
     task_submit = DummyTaskSubmit(task_state._store)

@@ -533,6 +533,24 @@ class SQLTaskState:
             for row in result.all():
                 yield _row_to_task(row)
 
+    async def get_unqueued_submitted_tasks(
+        self, queues: set[str], submitted_before: dt.datetime
+    ) -> list[Task]:
+        """Find SUBMITTED tasks in *queues*, submitted before the cutoff, with no ``task_queue`` row."""
+        if not queues:
+            return []
+        queued = select(task_queue.c.task_id).where(task_queue.c.task_id == tasks.c.id).exists()
+        async with self._sf() as session:
+            result = await session.execute(
+                select(tasks).where(
+                    tasks.c.queue.in_(queues),
+                    tasks.c.status == TaskStatus.SUBMITTED.value,
+                    tasks.c.submitted_at < submitted_before,
+                    ~queued,
+                )
+            )
+            return [_row_to_task(row) for row in result.all()]
+
     async def get_all_tasks(self, pagination: TaskPagination) -> list[Task]:
         """Return a paginated list of tasks matching the filter criteria."""
         stmt = select(tasks).where(tasks.c.queue == pagination.queue)
@@ -890,14 +908,28 @@ class SQLTaskState:
 
     async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
         """Clear the stuck task's registrant mark ahead of a resume."""
-        scope_str, task_str = str(scope_id), str(task_id)
         async with self._sf() as session:
             async with session.begin():
-                await session.execute(
-                    update(dag_scope_members)
-                    .where(dag_scope_members.c.scope_id == scope_str, dag_scope_members.c.task_id == task_str)
-                    .values(marked=False)
-                )
+                await self._reopen_in_session(session, scope_id, task_id)
+
+    def stage_reopen_scope_task(
+        self, pipe: TransactionHandle, dag_run_id: ULID, scope_id: ULID, task_id: ULID
+    ) -> None:
+        """Stage ``reopen_scope_task`` onto *pipe* (no execute)."""
+        assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
+
+        async def _reopen(s: AsyncSession) -> None:
+            await self._reopen_in_session(s, scope_id, task_id)
+
+        pipe.add_op(_reopen)
+
+    @staticmethod
+    async def _reopen_in_session(session: AsyncSession, scope_id: ULID, task_id: ULID) -> None:
+        await session.execute(
+            update(dag_scope_members)
+            .where(dag_scope_members.c.scope_id == str(scope_id), dag_scope_members.c.task_id == str(task_id))
+            .values(marked=False)
+        )
 
     # ── DAG run index ───────────────────────────────────────────────────────
 
@@ -1009,14 +1041,15 @@ class SQLTaskState:
 
     async def clean_dag_runs(
         self, now: dt.datetime, max_age: dt.timedelta, *, include_in_progress: bool = False
-    ) -> None:
+    ) -> list[tuple[ULID, str]]:
         """
         Delete each idle DAG run whose last task finished more than ``max_age`` ago, whole.
 
         Same rules as the Redis backends (``SharedTaskAdapterMixin.clean_dag_runs``): the
         run's own rows, its tracking and its tasks' rows go together, and a run is kept
         while a pending task is in flight or until ``max_age`` has passed since its last
-        task finished. ``include_in_progress`` goes by submission age alone.
+        task finished. ``include_in_progress`` goes by submission age alone. Returns the
+        scheduled tasks deleted (see ``TaskStateProtocol.clean_dag_runs``).
         """
         cutoff = now - max_age
         async with self._sf() as session:
@@ -1026,7 +1059,7 @@ class SQLTaskState:
                 )
                 aged_ids = [row.dag_run_id for row in aged.all()]
                 if not aged_ids:
-                    return
+                    return []
                 held: set[str] = set()
                 if not include_in_progress:
                     # A pending member with no tasks row reads as None: a lost record, not in flight.
@@ -1054,7 +1087,13 @@ class SQLTaskState:
                     held.update(row.dag_run_id for row in recent.all())
                 stale_ids = [run_id for run_id in aged_ids if run_id not in held]
                 if not stale_ids:
-                    return
+                    return []
+                scheduled_rows = await session.execute(
+                    select(tasks.c.id, tasks.c.queue).where(
+                        tasks.c.dag_run_id.in_(stale_ids), tasks.c.status == TaskStatus.SCHEDULED.value
+                    )
+                )
+                scheduled = [(ULID.from_str(row.id), row.queue) for row in scheduled_rows.all()]
                 for table in (
                     dag_runs,
                     dag_run_pending,
@@ -1068,6 +1107,7 @@ class SQLTaskState:
                     tasks,  # task_queue rows cascade
                 ):
                     await session.execute(delete(table).where(table.c.dag_run_id.in_(stale_ids)))
+        return scheduled
 
     async def register_dag_run_task(self, dag_run_id: ULID, task_id: ULID, *, closed: bool) -> None:
         """Add task_id straight to the run's membership rows (see TaskStateProtocol)."""
@@ -1112,7 +1152,9 @@ class SQLTaskState:
 
         Shared by ``close_dag_run_task`` (its own transaction) and
         ``stage_close_dag_run_task`` (a caller's batch), so the two cannot drift.
-        Returns -1 if task_id was not pending.
+        Returns -1 if task_id was not pending. The close that leaves nothing pending also
+        marks the run complete when it recorded no failure, in the same transaction, so
+        no crash can leave a run with nothing pending still reporting 'running'.
         """
         dag_run_id_str = str(dag_run_id)
         # Lock the run's single dag_runs row as a mutex before reading/writing
@@ -1148,7 +1190,14 @@ class SQLTaskState:
                 dag_run_pending.c.closed == False,  # noqa: E712
             )
         )
-        return count_result.scalar() or 0
+        remaining = count_result.scalar() or 0
+        if remaining == 0:
+            await session.execute(
+                update(dag_runs)
+                .where(dag_runs.c.dag_run_id == dag_run_id_str, dag_runs.c.failed_count == 0)
+                .values(status=DagRunStatus.COMPLETE.value)
+            )
+        return remaining
 
     async def close_dag_run_task(self, dag_run_id: ULID, task_id: ULID) -> int:
         """

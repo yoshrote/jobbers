@@ -408,3 +408,58 @@ async def test_paused_round_trips(queue_config_adapter):
     created = await queue_config_adapter.get_queue_config("born_paused")
     assert created is not None
     assert created.paused is True
+
+
+# ── configs stored before the stricter rules still load ─────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_config_stored_before_the_stricter_rules_still_loads(queue_config_adapter):
+    """
+    A queue saved before the name rule and the all-or-none rate rule existed is still readable.
+
+    Refusing to read it would break every worker whose role holds it and every submission
+    to it. A hyphenated name is kept; a zero or partial rate limit reads as none.
+    """
+    legacy = QueueConfig.model_construct(
+        name="email-out",
+        max_concurrent=5,
+        rate_numerator=0,
+        rate_denominator=1,
+        rate_period=RatePeriod.MINUTE,
+        paused=False,
+        priority=0,
+    )
+    await queue_config_adapter.save_queue_config(legacy)
+
+    loaded = await queue_config_adapter.get_queue_config("email-out")
+
+    assert loaded is not None
+    assert loaded.name == "email-out"
+    assert loaded.max_concurrent == 5
+    assert not loaded.is_rate_limited()
+    assert (loaded.rate_numerator, loaded.rate_denominator, loaded.rate_period) == (None, None, None)
+    assert "email-out" in await queue_config_adapter.get_all_queues()
+
+
+def test_from_stored_reads_a_partial_rate_limit_as_none():
+    loaded = QueueConfig.from_stored(
+        {"name": "q", "rate_numerator": 5, "rate_denominator": None, "rate_period": None}
+    )
+    assert not loaded.is_rate_limited()
+
+
+def test_from_stored_keeps_a_valid_rate_limit():
+    loaded = QueueConfig.from_stored(
+        {"name": "q", "rate_numerator": 5, "rate_denominator": 2, "rate_period": "minute"}
+    )
+    assert (loaded.rate_numerator, loaded.rate_denominator, loaded.rate_period) == (5, 2, RatePeriod.MINUTE)
+
+
+def test_from_stored_reads_a_negative_max_concurrent_as_unlimited():
+    assert QueueConfig.from_stored({"name": "q", "max_concurrent": -1}).max_concurrent == 0
+
+
+def test_writes_stay_strict():
+    with pytest.raises(ValueError, match="Hyphens"):
+        QueueConfig(name="email-out")

@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import logging
 import re
 from enum import StrEnum
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+logger = logging.getLogger(__name__)
 
 # A queue name must be addressable from a mermaid edge label, so it shares the
 # identifier rule used for task and router names in jobbers/utils/mermaid_dag.py.
@@ -94,15 +100,62 @@ class QueueConfig(BaseModel):
                 return 86400 * self.rate_denominator
 
     @classmethod
+    def from_stored(cls, data: Mapping[str, Any]) -> Self:
+        """
+        Load a stored queue config, accepting what was valid when it was written.
+
+        Validation is strict where a config is written (the API, ``save_queue_config``),
+        but stored configs may predate a rule, and refusing to read one would break every
+        worker whose role holds the queue and every submission to it. So a stored config
+        that fails the current rules is read as follows, with a warning naming the queue:
+
+        - a name the identifier rule rejects (a hyphen) is kept as it is: tasks can still
+          be submitted to the queue by name, but no DAG edge can name it, so rename it;
+        - an incomplete or unusable rate limit (only some of the three fields, or a zero
+          numerator or denominator, which used to mean "no limit") is read as no limit;
+        - a negative ``max_concurrent`` is read as unlimited, as 0 is.
+        """
+        try:
+            return cls.model_validate(data)
+        except ValidationError:
+            pass
+        fixed = dict(data)
+        name = str(fixed.get("name"))
+        rate = (fixed.get("rate_numerator"), fixed.get("rate_denominator"), fixed.get("rate_period"))
+        usable = all(v is not None for v in rate) and all(isinstance(v, int) and v >= 1 for v in rate[:2])
+        if not usable:
+            if any(v is not None for v in rate):
+                logger.warning(
+                    "Queue %r has an incomplete or zero rate limit %r stored; reading it as no limit. "
+                    "Save the queue again to fix it.",
+                    name,
+                    rate,
+                )
+            fixed.update(rate_numerator=None, rate_denominator=None, rate_period=None)
+        max_concurrent = fixed.get("max_concurrent")
+        if isinstance(max_concurrent, int) and max_concurrent < 0:
+            fixed["max_concurrent"] = 0
+        if not QUEUE_NAME_RE.match(name):
+            logger.warning(
+                "Queue %r has a name DAG edges cannot address (hyphens are not allowed); "
+                "it still takes tasks submitted by name. Rename it with underscores.",
+                name,
+            )
+        # Validate everything but the name, then put the stored name back.
+        return cls.model_validate({**fixed, "name": "_"}).model_copy(update={"name": name})
+
+    @classmethod
     def from_row(cls, row: Any) -> Self:
         """Construct from a row (name, max_concurrent, rate_numerator, rate_denominator, rate_period, paused, priority)."""
         name, max_concurrent, rate_numerator, rate_denominator, rate_period, paused, priority = row
-        return cls(
-            name=name,
-            max_concurrent=max_concurrent,
-            rate_numerator=rate_numerator,
-            rate_denominator=rate_denominator,
-            rate_period=RatePeriod(rate_period) if rate_period else None,
-            paused=bool(paused),
-            priority=priority or 0,
+        return cls.from_stored(
+            {
+                "name": name,
+                "max_concurrent": max_concurrent,
+                "rate_numerator": rate_numerator,
+                "rate_denominator": rate_denominator,
+                "rate_period": RatePeriod(rate_period) if rate_period else None,
+                "paused": bool(paused),
+                "priority": priority or 0,
+            }
         )

@@ -887,7 +887,8 @@ class DAGCancelResult(BaseModel):
     Result of StateManager.request_dag_cancellation.
 
     ``already_terminal`` + ``cancelled_immediately`` + ``signalled_running`` always
-    equals ``len(tasks)``. ``signalled_running`` tasks were not individually cancelled
+    equals ``len(tasks)``. A fan-out's collector still waiting on its arms is not among
+    them: it is not queued, so there is nothing to cancel. ``signalled_running`` tasks were not individually cancelled
     here -- a single ``publish_dag_cancellation`` broadcast was sent for the whole run
     regardless of how many tasks were STARTED, so this count does not imply that many
     pub/sub messages were published.

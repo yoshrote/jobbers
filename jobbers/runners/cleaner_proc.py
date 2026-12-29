@@ -42,6 +42,17 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--unclaimed-task-age",
+    type=lambda x: dt.timedelta(seconds=int(x)),
+    default=None,
+    help=(
+        "Put back in its queue any task stored SUBMITTED more than this many seconds ago that "
+        "is in no queue: a worker popped it and was killed before claiming it, so nothing "
+        "would ever run it. Safe at any value (a worker's claim and the put-back cannot both "
+        "apply); 300 is a reasonable start."
+    ),
+)
+parser.add_argument(
     "--dlq-age",
     type=lambda x: dt.timedelta(seconds=int(x)),
     default=None,
@@ -133,6 +144,7 @@ async def cleaner(args: argparse.Namespace) -> None:
         clear_scheduled_and_dlq=args.clear_scheduled_and_dlq,
         report_stranded_scheduled=args.report_stranded_scheduled,
         frozen_continuation_age=args.frozen_continuation_age,
+        unclaimed_task_age=args.unclaimed_task_age,
     )
 
 

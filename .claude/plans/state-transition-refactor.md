@@ -1,0 +1,232 @@
+# State transitions, attempts and continuations: removing race classes structurally
+
+Status: in progress. Written after the eight-finding `/code-review` of the `decision-nodes`
+branch (findings numbered as in that review, "R1".."R8" below).
+
+## Why
+
+The review's findings, and most bugs fixed earlier on this branch, fall into four classes.
+Each class has several instances because the fix lived in one call site and nothing stopped
+the next one from repeating the mistake.
+
+| Class | Instances | Root cause |
+|---|---|---|
+| A status write that does not compare-and-set on the stored status | R4 (resume/DLQ resubmit requeue twice), R6 (cron completion overwrites STALLED); earlier: retry overwriting STALLED, cancel/claim race, slow worker closing a task the Cleaner marked | `save_task` is open to every caller; compare-and-set is a convention. |
+| A second copy of the attempt lifecycle | R1 (cancelled redo left STARTED, heartbeat removed), R7 (redo not counted against `max_concurrent`); earlier: a failure before the function runs left the task STARTED | `_redo_continuation` re-implements part of `process()`. |
+| An early return that skips bookkeeping | R2 (cancelling run skips the scope close); earlier: a stalled result still running post-processing | `post_process` mixes "what to spawn" with "close out of scope", so a shortcut skips both. |
+| Cleanup that touches only some stores holding a task | R5 (DLQ entry deleted for a missing record), R8 (dev sweep leaves scheduler entries) | Each operation decides by hand which stores to touch and whether they share a transaction. |
+
+R3 (stricter queue-config validation rejecting stored data) is a one-off: read and write
+validation are the same code.
+
+## Phase 1: one way to change a status, over a unit of work
+
+### 1a. `StateManager._UnitOfWork`
+
+A small object that collects the writes accompanying a status change and routes each one
+either into the task state's transaction or to a list run after it commits, decided once by
+the `_atomic_*` attributes (themselves decided by `backend_key`, see "Atomic mode per store"
+in CLAUDE.md):
+
+```python
+uow = self._unit_of_work()
+uow.dlq_add(task, now)          # staged if _atomic_dlq, else after commit
+uow.dlq_remove(task)
+uow.scheduler_add(task, run_at)
+uow.requeue(task)               # stage_requeue, or enqueue + forget outcome after commit
+uow.remove_heartbeat(task)
+uow.reopen_scope(task)          # stage_reopen_scope_task, or reopen_scope_task first
+uow.cron_clear_active_run(cron_id)
+```
+
+It replaces the `if self._atomic_x is not None: ... else: ...` pairs in the write paths it
+covers. Saga ordering stays what it is today: the task record is written first, the other
+stores after it, so a crash leaves a record that the Cleaner or a resume can act on.
+Operations that must precede the record in saga mode (`reopen_scope`) are run before it.
+
+### 1b. `StateManager.transition`
+
+```python
+async def transition(task, *, expected: TaskStatus, uow=None, require=None) -> bool
+```
+
+The generalisation of `_save_if_status`: save `task` only if its stored status is still
+`expected` (and `require` accepts the stored record), with the unit of work's staged ops in
+the same transaction and its after-commit ops run only if the write applied. The run
+outcome follows from the target status, as it already does in `_save_if_status`. Returns
+whether the write applied.
+
+`ALLOWED_TRANSITIONS` (in `models/task_status.py`) lists every `expected -> new` pair;
+`transition` asserts the pair is listed. A test enumerates the table so a new pair is a
+deliberate change.
+
+Paths moved onto it:
+
+- `_retry_stuck_dag_tasks` (resume and DLQ resubmit): per task, compare-and-set from the
+  stuck status it read, with requeue, DLQ removal, outcome forget and the scope reopen in one
+  transaction. A task whose write does not apply is skipped and not reported as resubmitted.
+  **Fixes R4.** The scope reopen moves into the transaction so a second, losing resume can no
+  longer clear the mark of a task the first one already requeued.
+- `complete_cron_task`: compare-and-set from `STARTED`, cron active-run clear in the unit of
+  work, returns whether it applied; `handle_success` honours it for cron tasks. **Fixes R6.**
+- `fail_task`, `fail_continuation`, `_save_failure`, `_mark_task_stale`,
+  `schedule_retry_task`, `requeue_if_started`, `save_started_task_outcome`: rewritten over
+  `transition`/unit of work, no behaviour change.
+
+### 1c. Enforcement
+
+An AST test over `jobbers/` fails if `save_task(` or `stage_save(` is called outside a short
+allowlist of functions, each of which writes a task that does not exist yet or is the
+transition machinery itself. A future plain status write then has to be justified in the
+allowlist.
+
+### 1d. DLQ resubmit (R5)
+
+One path for every entry, decided by the stored record:
+
+- stored and stuck: retried through `transition` (DAG tasks via `_retry_stuck_dag_tasks`);
+- stored and not stuck: the entry is stale and removed (a resume or resubmit already ran);
+- not stored, standalone task: resubmitted from the DLQ copy, as before;
+- not stored, DAG task: **kept**, and reported as not resubmittable (its run's tracking is
+  gone, so there is nothing to rejoin). **Fixes R5.**
+
+## Phase 2: one attempt lifecycle (R1, R7)
+
+`TaskProcessor._attempt(task)`, an async context manager used by both `process()` and
+`_redo_continuation`. It owns:
+
+- the claim (compare-and-set `SUBMITTED -> STARTED`);
+- the heartbeat and `task_in_registry` (so `max_concurrent` counts a redo: **R7**);
+- `CancelledError`: user cancel, stale cancel and the shutdown policy, exactly as `process()`
+  handles them today, written once;
+- the exit rule: the heartbeat is removed only if the attempt wrote a non-`STARTED` status.
+  An attempt that leaves by any other route keeps its heartbeat, so the Cleaner's stall check
+  finds it. **Fixes R1.**
+
+## Phase 3: a completed task stays completed; what it spawns is cancelled (R2)
+
+Decided: a task that completed before the cancel reached it is `COMPLETED`; the cancel does
+not rewrite that. What it would start is cancelled. So `post_process` has no cancelling
+shortcut and runs in full (joins, arm close), and the cancel is applied where work is
+spawned: `submit_tasks_batch` and `dispatch_fanout` record each task spawned into a
+cancelling run `CANCELLED` (stuck, no DLQ entry) instead of queueing it. The run halts where
+the cancel caught it, and a resume continues from those tasks. **Fixes R2.**
+
+## Phase 4: systematic tests
+
+- **Crash points.** A test wrapper around the real adapters (FakeRedis and SQLite) that, at
+  the Nth awaited store call, raises a `BaseException` and fails every later call too (a
+  process that died there: no `finally` gets to write). Each DAG scenario (chain, join,
+  fan-out, router) runs once per N, then the Cleaner (stall and frozen-continuation checks)
+  and resumes until the run completes. Asserts: the run completes; no task function runs
+  again after its result was stored; every successor and collector is submitted exactly once;
+  the collector's parents are exactly the arms' terminals.
+- **Invariants**, checked after each scenario and offered as a Cleaner audit later:
+  every pending task is in flight or stuck; a run is resumable exactly when it has a stuck
+  task; the outcome sets match stored statuses; a queue entry exists only for a `SUBMITTED`
+  task; a heartbeat exists only for a `STARTED` task.
+
+Hypothesis is not a dependency today; the crash-point sweep is deterministic and does not
+need it. A `RuleBasedStateMachine` over the same invariants is a later addition.
+
+## Phase 5: lenient reads (R3), sweep cleanup (R8)
+
+- `QueueConfig` validation stays strict at the API. Adapters load stored rows through a
+  lenient path that accepts data written before the stricter rules (a hyphenated name,
+  `rate_numerator=0`, partial rate fields), reads "no usable rate limit" as none, and logs the
+  queue by name. **Fixes R3.**
+- `clean_dag_runs` with `include_in_progress` reports the `SCHEDULED` tasks it deleted, and
+  `StateManager.clean` removes their scheduler entries. **Fixes R8.**
+
+## Not in scope
+
+- Splitting `StateManager` into separate services. It follows naturally once phases 1-3
+  land; doing it first would be churn without a fix.
+- Removing the `redo` flag from post-processing. Phase 3 narrows where it matters; most
+  uses stay, because the `-1` ambiguity of fan-in and scope reports is real.
+- Context variables for correctness state. `current_task` stays for task code; the unit of
+  work is passed explicitly.
+
+## Progress
+
+- [x] Phase 1 (R4, R5, R6). `StateManager.transition` + `_UnitOfWork`; `ALLOWED_TRANSITIONS`
+  and the AST allowlist in `tests/test_transitions.py`. Also moved onto it: claim, cancel,
+  `requeue_task` (now a compare-and-set from SUBMITTED), the close's saga save, cron
+  completion (`complete_task`), the redo's finish (`finish_redo`). Found on the way: a resume
+  decided whether to keep a task's scope mark by its status (`CONTINUATION_FAILED`), but a
+  redo the Cleaner or a shutdown left `STALLED` has its continuation pending too; it now goes
+  by `continuation_pending`. The scope reopen is staged into the requeue's transaction
+  (`stage_reopen_scope_task`), so a losing retry clears nothing.
+- [x] Phase 2 (R1, R7). `TaskProcessor._running`; a redo's shutdown follows the task's
+  `on_shutdown` policy, or fails the continuation when the task's code is not loaded.
+- [x] Phase 3 (R2). Spawn-time cancel in `submit_tasks_batch`/`dispatch_fanout`; tests in
+  `tests/test_review_round2.py` (top-level successor, an arm closing, the last arm's
+  collector, a fan-out dispatched during the cancel), each failing on both backends with the
+  old early return or without the spawn-time cancel. Found on the way and fixed: a DAG
+  cancel cancelled SQL's pre-saved collector (below).
+- [x] Phase 4. `tests/test_crash_points.py` sweeps chain, join, fan-out and router scenarios
+  on Redis and SQL, and every kill point recovers, after the two fixes below. Its blind spot:
+  it hands tasks to `TaskProcessor.process` directly, so a pop is never killed (below).
+- [x] Phase 5 (R3, R8). `QueueConfig.from_stored` on every dynamic backend's read path;
+  `clean_dag_runs` returns the scheduled tasks it deleted and `StateManager._clean_dag_runs`
+  removes their scheduler entries.
+
+## Decisions taken
+
+### A DAG cancel cancelled SQL's pre-saved collector (fixed)
+
+A fan-out saves its collector `UNSUBMITTED` at dispatch, to be submitted when the last arm
+closes. SQL lists that record among the run's tasks (Redis does not), so
+`request_dag_cancellation` cancels it with the queued tasks (`UNSUBMITTED -> CANCELLED`; its
+docstring calls that case "practically unreachable"). The collector is then stuck, and a
+resume queues it at once beside the arms it should wait for, so it runs on partial results.
+`tests/test_review_round2.py` covers it.
+
+Done: the DAG cancel leaves an `UNSUBMITTED` task alone, and does not report it. Nothing is queued
+to stop, and if the collector comes due during the cancel, the spawn-time cancel records it
+`CANCELLED` then, so it is stuck only when it was actually due. `UNSUBMITTED -> CANCELLED`
+leaves `ALLOWED_TRANSITIONS`.
+
+### Found by the crash-point sweep (both fixed)
+
+1. **Killed between the claim and the heartbeat write.** Done: `StateManager.claim_task`
+   writes the heartbeat entry first and removes it if the claim loses (unless the task is now
+   `STARTED` under another claim).
+   Was: The claim (`SUBMITTED -> STARTED`)
+   and `update_task_heartbeat` are separate writes. In between, the task is `STARTED` with no
+   heartbeat entry, so the Cleaner never stalls it. Options: write the heartbeat entry first
+   and drop it if the claim loses (simplest; a lost claim leaves a momentary entry), or stage
+   the heartbeat into the claim's transaction (needs a staged heartbeat write on Redis; SQL's
+   `heartbeat_at` is a column the save already writes).
+2. **Killed between the last close and `mark_dag_run_complete`.** Done: the close that
+   empties the pending set writes `complete` itself (Redis/RedisJSON close script, SQL
+   `_close_in_session`), gated on no failed outcome; StateManager no longer calls
+   `mark_dag_run_complete`.
+   Was: The last task's close
+   leaves nothing pending, but the run's `complete` status is a separate write after it.
+   Options: set the run's status in the close's script/transaction when it empties the
+   pending set (the outcome sets are already there to decide complete vs failed), or have the
+   Cleaner finish runs with nothing pending whose status is not final.
+
+## Found later
+
+### A worker killed between popping a task and claiming it loses the task (fixed)
+
+Done as a Cleaner check rather than a combined pop-and-heartbeat (which would have meant
+polling on Redis, since a blocking pop cannot run inside a script):
+`--unclaimed-task-age` requeues a task stored `SUBMITTED` in no queue with a new
+`submitted_at`, and the claim is guarded on the `submitted_at` it popped, so a put-back
+racing a live claim lets exactly one apply. SQL finds candidates by query; both Redis
+backends keep a per-queue sorted set of `SUBMITTED` ids (`TASK_SUBMITTED_IDX`). Tests:
+`tests/test_unclaimed_tasks.py`, and contract tests in `tests/adapters/test_task_submit_common.py`.
+
+The original finding:
+
+
+`get_next_task` takes the task off its queue (`BZPOPMIN` on Redis), and the claim is a
+later write. A worker killed in between leaves the task stored `SUBMITTED`, in no queue,
+with no heartbeat: no worker will pop it, the Cleaner's stall check never sees it, and a
+resume does not see it either (it is not stuck). In a DAG run it also keeps the run "in
+progress" forever, so the run is never aged out. Not covered by the crash-point sweep, which
+does not go through the queue.
+

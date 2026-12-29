@@ -73,7 +73,7 @@ async def test_task_processor_success():
     assert result_task.results == {"result": "success"}
     # claimed (CAS from SUBMITTED) when starting; the CAS-guarded save_task_if_status when done
     state_manager.claim_task.assert_awaited_once_with(task)
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    state_manager.complete_task.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -488,7 +488,7 @@ async def test_task_processor_cancelled_with_continue_policy_uses_shield():
 
     # save_task called when starting; the CAS-guarded save_task_if_status when done
     state_manager.claim_task.assert_awaited_once_with(task)
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    state_manager.complete_task.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -530,7 +530,7 @@ async def test_task_processor_cancelled_with_stop_policy_no_shield():
 
     # save_task called when starting; the CAS-guarded save_task_if_status when done
     state_manager.claim_task.assert_awaited_once_with(task)
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    state_manager.complete_task.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -572,7 +572,7 @@ async def test_task_processor_cancelled_with_resubmit_policy_no_shield():
 
     # save_task called when starting; the CAS-guarded save_task_if_status when done
     state_manager.claim_task.assert_awaited_once_with(task)
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    state_manager.complete_task.assert_awaited_once_with(task)
 
 
 # ── scheduled-retry tests (TaskScheduler present + retry_delay configured) ───
@@ -1549,8 +1549,13 @@ async def test_post_process_triggers_dag_callbacks():
 
 
 @pytest.mark.asyncio
-async def test_post_process_skipped_when_dag_run_cancelling():
-    """post_process spawns no descendants when the task's DAG run is marked cancelling."""
+async def test_post_process_runs_in_full_when_dag_run_cancelling():
+    """
+    A task that completed before the cancel reached it runs its post-processing as usual.
+
+    StateManager records what it spawns into a cancelling run CANCELLED instead of queueing
+    it (see test_review_round2.py); the processor does not skip anything itself.
+    """
     dag_run_id = ULID()
     child_spec = DAGTaskSpec(name="child_task", queue="default")
     parent = Task(
@@ -1568,7 +1573,7 @@ async def test_post_process_skipped_when_dag_run_cancelling():
     processor = TaskProcessor(state_manager)
     await processor.post_process(parent)
 
-    state_manager.submit_in_scope.assert_not_awaited()
+    state_manager.submit_in_scope.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1827,8 +1832,8 @@ async def test_run_treats_stale_task_cancelled_error_as_clean_exit():
 
 
 @pytest.mark.asyncio
-async def test_handle_success_without_cron_id_calls_save_task_if_status():
-    """handle_success CAS-guards the save against the task's prior STARTED status when cron_id is None."""
+async def test_handle_success_without_cron_id_calls_complete_task():
+    """handle_success saves through complete_task, the compare-and-set from STARTED."""
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
         name="test_task",
@@ -1841,13 +1846,13 @@ async def test_handle_success_without_cron_id_calls_save_task_if_status():
     processor = TaskProcessor(state_manager)
     await processor.handle_success(task)
 
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    state_manager.complete_task.assert_awaited_once_with(task)
     assert task.status == TaskStatus.COMPLETED
 
 
 @pytest.mark.asyncio
 async def test_handle_success_drops_write_and_counts_when_task_marked_stale():
-    """When save_task_if_status's CAS fails (task marked STALLED meanwhile), the result is dropped and counted."""
+    """When complete_task's CAS fails (task marked STALLED meanwhile), the result is dropped and counted."""
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
         name="test_task",
@@ -1857,19 +1862,19 @@ async def test_handle_success_drops_write_and_counts_when_task_marked_stale():
         cron_id=None,
     )
     state_manager = _make_state_manager()
-    state_manager.task_state.save_task_if_status.return_value = False
+    state_manager.complete_task.return_value = False
     processor = TaskProcessor(state_manager)
 
     with patch("jobbers.task_processor.tasks_completed_after_stale") as mock_counter:
         await processor.handle_success(task)
 
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    state_manager.complete_task.assert_awaited_once_with(task)
     mock_counter.add.assert_called_once_with(1, {"queue": task.queue, "task": task.name})
 
 
 @pytest.mark.asyncio
-async def test_handle_success_with_cron_id_uses_complete_cron_task():
-    """handle_success delegates to complete_cron_task (not save_task) when cron_id is set."""
+async def test_handle_success_with_cron_id_uses_complete_task():
+    """handle_success saves a cron task through complete_task too, which clears its active run."""
     cron_id = ULID()
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
@@ -1885,7 +1890,7 @@ async def test_handle_success_with_cron_id_uses_complete_cron_task():
     await processor.handle_success(task)
 
     state_manager.save_task.assert_not_awaited()
-    state_manager.complete_cron_task.assert_awaited_once_with(task)
+    state_manager.complete_task.assert_awaited_once_with(task)
     assert task.status == TaskStatus.COMPLETED
 
 

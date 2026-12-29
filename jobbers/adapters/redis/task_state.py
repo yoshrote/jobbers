@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 # Records or forgets per-task outcomes in the run's two outcome sets (see
 # SharedTaskAdapterMixin._OUTCOMES_SCRIPT) and rewrites the meta record's failed/completed
 # counts and status from the sets' sizes. Never itself produces 'complete' -- that's
-# written separately by mark_dag_run_complete, gated on failed == 0.
+# written by the close that empties the run's pending set (_COMPLETE_RUN_LUA).
 _OUTCOMES_SCRIPT = """
     if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
     local mode = ARGV[1]
@@ -66,6 +66,11 @@ _MARK_DAG_RUN_COMPLETE_SCRIPT = """
 """
 
 
+# The meta write of the close that empties a run's pending set with no failure recorded
+# (SharedTaskAdapterMixin._CLOSE_DAG_RUN_TASK_TEMPLATE).
+_COMPLETE_RUN_LUA = "redis.call('HSET', KEYS[3], 'status', 'complete')"
+
+
 class RedisTaskState(SharedTaskAdapterMixin):
     """
     TaskStateProtocol + AtomicTaskStateProtocol backed by plain Redis (msgpack encoding).
@@ -79,6 +84,7 @@ class RedisTaskState(SharedTaskAdapterMixin):
     # Hash per run: name, status, completed (int), failed (int).
     DAG_RUN_META = "dag-run:{dag_run_id}:meta".format
     _OUTCOMES_SCRIPT = _OUTCOMES_SCRIPT
+    _COMPLETE_RUN_LUA = _COMPLETE_RUN_LUA
 
     def __init__(self, data_store: Redis) -> None:
         super().__init__(data_store)

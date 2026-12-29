@@ -1,7 +1,10 @@
 import asyncio
 import datetime as dt
 import logging
-from typing import TYPE_CHECKING, Annotated, Any, get_args, get_origin, get_type_hints
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Annotated, Any, get_args, get_origin, get_type_hints
 
 from opentelemetry import metrics
 from ulid import ULID
@@ -40,11 +43,14 @@ from jobbers.state_manager import (
 from jobbers.utils.di import DependencyResolver
 from jobbers.utils.di import Depends as _Depends
 
-if TYPE_CHECKING:
-    from collections.abc import Awaitable
-
-
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _Attempt:
+    """What ``TaskProcessor._running`` learned about an attempt; ``cancelled`` is set by a shutdown."""
+
+    cancelled: asyncio.CancelledError | None = None
 
 
 def _stored_to_fanout(stored: StoredFanOut | None) -> DynamicFanOut | None:
@@ -418,13 +424,49 @@ class TaskProcessor:
                     if not isinstance(exc, (UserCancellationError, StaleTaskCancelledError)):
                         raise  # Re-raise to exit the TaskGroup in run()
 
+    @asynccontextmanager
+    async def _running(
+        self, task: Task, *, on_cancel: Callable[[Task], Awaitable[None]]
+    ) -> AsyncIterator[_Attempt]:
+        """
+        Run the body of a claimed attempt: the one lifecycle for a first attempt and a continuation redo.
+
+        Owns what every attempt needs between its claim and its outcome:
+
+        - the task counts against its queue's ``max_concurrent`` (``task_in_registry``);
+        - it has a heartbeat entry, which is what lets the Cleaner find it if the worker
+          dies (written by the claim, before the STARTED save: ``StateManager.claim_task``);
+        - a cancellation is handled here, once: a user cancel (the monitor already saved
+          ``CANCELLED``) and a stale cancel (the Cleaner already saved ``STALLED``) need no
+          write; any other is a shutdown, handed to *on_cancel*, and reported in
+          ``_Attempt.cancelled`` for the caller to re-raise after its own bookkeeping;
+        - the exit rule: the heartbeat is removed only when the attempt leaves normally
+          having set a status other than ``STARTED``. One that ends ``STARTED`` (a
+          shutdown under the CONTINUE policy) or that raises (a store error writing the
+          outcome) keeps its heartbeat, so the Cleaner's stall check can still find it.
+        """
+        attempt = _Attempt()
+        with self.state_manager.task_in_registry(task):
+            try:
+                yield attempt
+            except asyncio.CancelledError as exc:
+                if task.status == TaskStatus.CANCELLED:
+                    pass  # user cancellation: the monitor saved CANCELLED
+                elif self.state_manager.cancel_reason(task.id) == CancelReason.STALE:
+                    pass  # the Cleaner already marked this task STALLED; nothing to persist
+                else:
+                    attempt.cancelled = exc
+                    await on_cancel(task)
+            if task.status != TaskStatus.STARTED:
+                await self.state_manager.remove_task_heartbeat(task)
+
     async def process(self, task: Task) -> Task:
         """Process the task and return the result."""
         logger.debug("Task %s details: %s", task.id, task)
         task.attach_config(get_task_config(task.name, task.version))
         if task.continuation_pending:
             return await self._redo_continuation(task)
-        ex: BaseException | None = None
+        ex: asyncio.CancelledError | None = None
 
         dynamic_fanout: DynamicFanOut | None = None
         result_kept = True
@@ -436,8 +478,7 @@ class TaskProcessor:
             if not await self._claim(task):
                 return task
 
-            with self.state_manager.task_in_registry(task):
-                await self.state_manager.update_task_heartbeat(task)
+            async with self._running(task, on_cancel=self.handle_system_cancelled_task) as attempt:
                 task._adapter = self.state_manager.task_state
                 _token = _current_task_cv.set(task)
 
@@ -445,6 +486,7 @@ class TaskProcessor:
                 # this try, so a failure before the function runs (a FromParent shape
                 # error, a dependency raising, a TypeError from the call) fails the task
                 # like any other exception, instead of escaping with it left STARTED.
+                # A cancellation (user, stale or shutdown) is handled by _running.
                 try:
                     raw_result = await self._call_task_function(task)
                     if isinstance(raw_result, TaskResult):
@@ -458,14 +500,6 @@ class TaskProcessor:
                         task.results = raw_result or {}
                 except TimeoutError:
                     task = await self.handle_timeout_exception(task)
-                except asyncio.CancelledError as exc:
-                    if task.status == TaskStatus.CANCELLED:
-                        pass  # user cancellation already handled; keep CANCELLED status
-                    elif self.state_manager.cancel_reason(task.id) == CancelReason.STALE:
-                        pass  # cleaner already marked this task STALLED; nothing to persist
-                    else:
-                        ex = exc
-                        await self.handle_system_cancelled_task(task)
                 except Exception as exc:
                     if (
                         task.task_config
@@ -488,8 +522,8 @@ class TaskProcessor:
                     result_kept = await self.handle_success(task)
                 finally:
                     _current_task_cv.reset(_token)
+            ex = attempt.cancelled
 
-            await self.state_manager.remove_task_heartbeat(task)
             if not result_kept or task.id in self._outcome_lost:
                 # The Cleaner marked the task STALLED while it ran, and that stored status
                 # stands: the worker's own outcome (success, failure, cancel, retry) was
@@ -647,12 +681,11 @@ class TaskProcessor:
         already failed into a placeholder is left to that placeholder, and a join or
         collector whose submission was lost is submitted if it is due.
         """
-        if task.dag_run_id and await self.state_manager.is_dag_run_cancelling(task.dag_run_id):
-            # Run is being cancelled; don't spawn new descendants (fan-out arms,
-            # fan-in collectors, SimpleCallback chains). The task's own terminal
-            # bookkeeping (finalize_dag_run_task) still runs normally afterwards.
-            return
-
+        # In a run being cancelled this runs in full too: the task completed before the
+        # cancel reached it, so it reports to its joins and closes in its arm as usual. What
+        # the cancel stops is the work it spawns: StateManager records every successor, router
+        # choice, fan-out arm and collector of a cancelling run CANCELLED instead of queueing
+        # it, so the run halts where it is and a resume carries on from there.
         # Declarative DynamicFanOutCallbacks embedded in the task spec are produced by the
         # mermaid parser; task functions that return DynamicFanOut directly use the
         # dynamic_fanout path instead. Neither touches this task's own join obligations:
@@ -814,8 +847,7 @@ class TaskProcessor:
         self.mark_task_as_started(task)
         if not await self._claim(task):
             return task
-        await self.state_manager.update_task_heartbeat(task)
-        try:
+        async with self._running(task, on_cancel=self._redo_shut_down) as attempt:
             try:
                 await self._post_process_retrying(task, fanout, redo=True)
             except Exception as exc:
@@ -831,14 +863,36 @@ class TaskProcessor:
                 # A DAG task keeps both until it closes out of its run, as on a first
                 # attempt (see process): finalize_dag_run_task clears them with the close.
                 task.set_status(TaskStatus.COMPLETED)
-                if not await self.state_manager.task_state.save_task_if_status(task, TaskStatus.STARTED):
+                if not await self.state_manager.finish_redo(task):
                     logger.warning("Task %s finished its redo after being marked stale; discarding.", task.id)
                     return task
-        finally:
-            await self.state_manager.remove_task_heartbeat(task)
-        tasks_processed.add(1, {"queue": task.queue, "task": task.name, "status": task.status})
-        await self._maybe_cleanup(task)
+        if task.id in self._outcome_lost:
+            self._outcome_lost.discard(task.id)  # the Cleaner's STALLED stands; see process
+        else:
+            tasks_processed.add(1, {"queue": task.queue, "task": task.name, "status": task.status})
+            if task.status in TaskStatus.terminal_statuses():
+                await self._maybe_cleanup(task)
+        if attempt.cancelled is not None:
+            raise attempt.cancelled
         return task
+
+    async def _redo_shut_down(self, task: Task) -> None:
+        """
+        Handle a shutdown during a continuation redo: follow the task's policy, or fail the continuation.
+
+        With its config loaded the task's ``on_shutdown`` policy applies, as on a first
+        attempt; ``continuation_pending`` stays set, so whichever way the task comes back
+        (a requeue, a resume of the STALLED task) it is redone again, not re-run. Without
+        its config (the task type was removed; a redo does not need it) the redo is marked
+        ``CONTINUATION_FAILED``, which a resume picks up at once.
+        """
+        if task.task_config is not None:
+            await self.handle_system_cancelled_task(task)
+            return
+        task.errors.append("post_process redo interrupted by a worker shutdown")
+        task.set_status(TaskStatus.CONTINUATION_FAILED)
+        if not await self.state_manager.fail_continuation(task, expected=TaskStatus.STARTED):
+            self._discard_outcome(task, "was shut down")
 
     def _select_candidate(
         self,
@@ -1281,12 +1335,8 @@ class TaskProcessor:
         """Save the task COMPLETED. Returns False if its result was discarded because it had been marked stalled."""
         logger.info("Task %s completed.", task.id)
         task.set_status(TaskStatus.COMPLETED)
-        if task.cron_id is not None:
-            await self.state_manager.complete_cron_task(task)
-        else:
-            applied = await self.state_manager.task_state.save_task_if_status(task, TaskStatus.STARTED)
-            if not applied:
-                logger.warning("Task %s completed after being marked stale; discarding this result.", task.id)
-                tasks_completed_after_stale.add(1, {"queue": task.queue, "task": task.name})
-                return False
+        if not await self.state_manager.complete_task(task):
+            logger.warning("Task %s completed after being marked stale; discarding this result.", task.id)
+            tasks_completed_after_stale.add(1, {"queue": task.queue, "task": task.name})
+            return False
         return True

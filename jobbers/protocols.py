@@ -269,6 +269,22 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         """
         ...
 
+    async def get_unqueued_submitted_tasks(
+        self, queues: set[str], submitted_before: dt.datetime
+    ) -> list[Task]:
+        """
+        Tasks in *queues* stored SUBMITTED, submitted before the cutoff, that are in no queue.
+
+        Every way into a queue stores SUBMITTED, and a task leaves its queue only when a
+        worker pops it, which it then claims (SUBMITTED -> STARTED). A task stored
+        SUBMITTED in no queue was popped by a worker that died before its claim (or saved
+        by a saga path that died before enqueueing it): nothing would ever run it. The
+        Cleaner puts them back (``StateManager.clean(unclaimed_task_age=...)``). The cutoff
+        only keeps the scan small: a just-popped task about to be claimed can still be
+        returned, which the claim's guard makes harmless (``StateManager.claim_task``).
+        """
+        ...
+
     async def get_all_tasks(self, pagination: TaskPagination) -> list[Task]: ...
 
     async def compare_and_set_status(self, task_id: ULID, expected: TaskStatus, new: TaskStatus) -> bool:
@@ -428,12 +444,15 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     async def get_dag_run(self, dag_run_id: ULID) -> DAGRunDetail | None: ...
     async def clean_dag_runs(
         self, now: dt.datetime, max_age: dt.timedelta, *, include_in_progress: bool = False
-    ) -> None:
+    ) -> list[tuple[ULID, str]]:
         """
         Delete runs submitted more than ``max_age`` ago, with all their tracking.
 
         Keeps a run that still has a task in flight (``dag_run_in_progress`` over its
-        pending tasks' statuses) unless ``include_in_progress`` is set.
+        pending tasks' statuses) unless ``include_in_progress`` is set. Returns the id and
+        queue of every ``SCHEDULED`` task deleted (only possible with
+        ``include_in_progress``), whose scheduler entries live in another store and are
+        the caller's to remove.
         """
         ...
 
@@ -472,7 +491,13 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         ...
 
     async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
-        """Set status='complete' iff failed_count == 0. No-op if the run's record is missing."""
+        """
+        Set status='complete' iff failed_count == 0. No-op if the run's record is missing.
+
+        StateManager does not call this: the close that empties a run's pending set
+        (``close_dag_run_task`` / ``stage_close_dag_run_task``) writes the same status in its
+        own script or transaction, so no crash can separate the two.
+        """
         ...
 
     # DAG run cancellation — a persisted marker, since "cancelling" can't be derived
@@ -490,9 +515,9 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         """
         Clear a previously-set cancellation marker (see "Resuming DAG runs" in docs/interacting-with-dags.md).
 
-        Required before resuming a cancelled run: TaskProcessor's is_dag_run_cancelling
-        gates in post_process/_handle_retry would otherwise keep suppressing the
-        resumed task's own descendants/retries. No-op if the run isn't cancelling.
+        Required before resuming a cancelled run: otherwise the resumed task's own
+        descendants would be recorded CANCELLED as they are spawned and its retries
+        turned into cancels. No-op if the run isn't cancelling.
         """
         ...
 
@@ -596,6 +621,12 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
     def stage_submit_task(self, pipe: TransactionHandle, task: Task) -> None: ...
     def stage_remove_from_queue(self, pipe: TransactionHandle, task: Task) -> None: ...
     def stage_remove_heartbeat(self, pipe: TransactionHandle, task: Task) -> None: ...
+    def stage_reopen_scope_task(
+        self, pipe: TransactionHandle, dag_run_id: ULID, scope_id: ULID, task_id: ULID
+    ) -> None:
+        """Stage ``reopen_scope_task`` onto *pipe*, so a retry's reopen commits with its requeue."""
+        ...
+
     def stage_init_fan_in(
         self,
         pipe: TransactionHandle,
@@ -805,7 +836,7 @@ class AtomicCronDAGSchedulerProtocol(CronDAGSchedulerProtocol, Protocol):  # pra
     a backend with the task-state adapter and fold cron ops into the same pipeline.
     The three ``stage_*`` methods cover the two hot dispatch-path touch points:
     - ``dispatch_cron_dag``: ``stage_reschedule`` + ``stage_set_active_run`` (+ fan-in)
-    - ``complete_cron_task``: ``stage_clear_active_run`` (+ task save)
+    - ``complete_task`` (a cron root task): ``stage_clear_active_run`` (+ task save)
     """
 
     @property

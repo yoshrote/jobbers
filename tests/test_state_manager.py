@@ -2365,9 +2365,10 @@ async def test_submit_tasks_batch_saga_mode(saga_state_manager):
 @pytest.mark.asyncio
 async def test_requeue_task_saga_mode(saga_state_manager):
     """requeue_task saves the blob and actually enqueues the task in saga mode."""
-    task = Task(id=ULID1, name="my_task", queue="default", status=TaskStatus.STARTED)
+    task = Task(id=ULID1, name="my_task", queue="default", status=TaskStatus.SUBMITTED)
+    await saga_state_manager.task_state.save_task(task)
 
-    await saga_state_manager.requeue_task(task)
+    assert await saga_state_manager.requeue_task(task)
 
     saved = await saga_state_manager.task_state.get_task(ULID1)
     assert saved is not None
@@ -2719,8 +2720,8 @@ async def test_dispatch_cron_dag_no_pipeline(cron_saga_state_manager):
 
 
 @pytest.mark.asyncio
-async def test_complete_cron_task_same_backend_atomic_pipeline(state_manager_real_ta):
-    """When cron and task-state share a backend, complete_cron_task folds both ops into one pipeline."""
+async def test_complete_task_for_a_cron_task_same_backend_atomic_pipeline(state_manager_real_ta):
+    """When cron and task-state share a backend, complete_task folds both ops into one pipeline."""
     sm = state_manager_real_ta
     # Sanity: RedisTaskState and RedisCronDAGScheduler share the same Redis client here,
     # so backend_key matches and _atomic_cron is set -- this is the "same pipeline" mode.
@@ -2736,7 +2737,8 @@ async def test_complete_cron_task_same_backend_atomic_pipeline(state_manager_rea
 
     task = Task(id=task_id, name="my_job", queue="default", status=TaskStatus.COMPLETED, cron_id=entry.id)
 
-    await sm.complete_cron_task(task)
+    await sm.task_state.save_task(task.model_copy(update={"status": TaskStatus.STARTED}))
+    assert await sm.complete_task(task)
 
     saved = await sm.task_state.get_task(task_id)
     assert saved is not None
@@ -2768,8 +2770,8 @@ async def test_reschedule_cron_entries_bulk_atomic_pipeline(state_manager_real_t
 
 
 @pytest.mark.asyncio
-async def test_complete_cron_task_atomic_state_separate_cron_backend(cron_saga_state_manager):
-    """complete_cron_task saves via pipeline and calls clear_active_run separately on a non-atomic cron."""
+async def test_complete_task_for_a_cron_task_atomic_state_separate_cron_backend(cron_saga_state_manager):
+    """complete_task saves via pipeline and calls clear_active_run separately on a non-atomic cron."""
     cron_sched = cron_saga_state_manager.cron_dag_scheduler
     assert isinstance(cron_sched, DummyCronDAGScheduler)
 
@@ -2783,7 +2785,8 @@ async def test_complete_cron_task_atomic_state_separate_cron_backend(cron_saga_s
 
     task = Task(id=task_id, name="my_job", queue="default", status=TaskStatus.COMPLETED, cron_id=entry.id)
 
-    await cron_saga_state_manager.complete_cron_task(task)
+    await cron_saga_state_manager.task_state.save_task(task.model_copy(update={"status": TaskStatus.STARTED}))
+    assert await cron_saga_state_manager.complete_task(task)
 
     saved = await cron_saga_state_manager.task_state.get_task(task_id)
     assert saved is not None
@@ -2792,8 +2795,8 @@ async def test_complete_cron_task_atomic_state_separate_cron_backend(cron_saga_s
 
 
 @pytest.mark.asyncio
-async def test_complete_cron_task_full_saga_mode(saga_state_manager):
-    """complete_cron_task uses save_task + clear_active_run sequentially when state is also non-atomic."""
+async def test_complete_task_for_a_cron_task_full_saga_mode(saga_state_manager):
+    """complete_task uses save_task + clear_active_run sequentially when state is also non-atomic."""
     from jobbers.models.dag import DAGTaskSpec
 
     spec = DAGTaskSpec(name="my_job", queue="default")
@@ -2805,7 +2808,8 @@ async def test_complete_cron_task_full_saga_mode(saga_state_manager):
 
     task = Task(id=task_id, name="my_job", queue="default", status=TaskStatus.COMPLETED, cron_id=entry.id)
 
-    await saga_state_manager.complete_cron_task(task)
+    await saga_state_manager.task_state.save_task(task.model_copy(update={"status": TaskStatus.STARTED}))
+    assert await saga_state_manager.complete_task(task)
 
     saved = await saga_state_manager.task_state.get_task(task_id)
     assert saved is not None

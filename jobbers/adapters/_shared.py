@@ -86,6 +86,12 @@ class SharedTaskAdapterMixin(ABC):
     TASK_DETAILS = "task:{task_id}".format
     HEARTBEAT_SCORES = "task-heartbeats:{queue}".format
     TASK_BY_TYPE_IDX = "task-type-idx:{name}".format
+    # Sorted set per queue of the tasks stored SUBMITTED, scored by submitted_at. Every
+    # SUBMITTED task should also be in its queue; one that is not was popped by a worker
+    # that died before claiming it (or saved by a saga path that died before enqueueing).
+    # get_unqueued_submitted_tasks finds those for the Cleaner. Kept by stage_save, the
+    # submit scripts (as their last KEY) and every delete.
+    TASK_SUBMITTED_IDX = "task-submitted-idx:{queue}".format
     QUEUE_RATE_LIMITER = "rate-limiter:{queue}".format
     DLQ_MISSING_DATA = "dlq-missing-data"
     # Per-DAG-run structures — flat key count regardless of task count or fan-out nesting depth.
@@ -129,14 +135,26 @@ class SharedTaskAdapterMixin(ABC):
     # Atomically remove task_id from the run's pending set, record it as closed, and
     # return the remaining pending count. Returns {removed=0, remaining=-1} if the ID
     # was not pending (already closed, or the run's pending key expired/was swept).
-    _CLOSE_DAG_RUN_TASK_SCRIPT = """
+    # KEYS: pending, closed, meta, failed outcomes. The close that empties the pending set
+    # also marks the run complete when it recorded no failure, in the same script, so no
+    # crash can leave a run with nothing pending still reporting 'running'. The meta write
+    # is the backend's (_COMPLETE_RUN_LUA), spliced in at __COMPLETE_RUN__.
+    _CLOSE_DAG_RUN_TASK_TEMPLATE = """
         local removed = redis.call('SREM', KEYS[1], ARGV[1])
         if removed == 0 then
             return {0, -1}
         end
         redis.call('SADD', KEYS[2], ARGV[1])
-        return {removed, redis.call('SCARD', KEYS[1])}
+        local remaining = redis.call('SCARD', KEYS[1])
+        if remaining == 0 and redis.call('SCARD', KEYS[4]) == 0
+            and redis.call('EXISTS', KEYS[3]) == 1 then
+            __COMPLETE_RUN__
+        end
+        return {removed, remaining}
     """
+
+    # Lua that sets the run's meta record (KEYS[3]) to status 'complete'.
+    _COMPLETE_RUN_LUA: str
 
     # Atomically close one predecessor for one fan_in_key within the run's shared fan-in
     # Hash. HDEL on the per-predecessor "pending" field mirrors the old per-collector
@@ -199,7 +217,10 @@ class SharedTaskAdapterMixin(ABC):
 
     def __init__(self, data_store: Redis) -> None:
         self.data_store: Redis = data_store
-        self._close_dag_run_task_script = self.data_store.register_script(self._CLOSE_DAG_RUN_TASK_SCRIPT)
+        self._close_dag_run_task_source = self._CLOSE_DAG_RUN_TASK_TEMPLATE.replace(
+            "__COMPLETE_RUN__", self._COMPLETE_RUN_LUA
+        )
+        self._close_dag_run_task_script = self.data_store.register_script(self._close_dag_run_task_source)
         self._fan_in_hash_script = self.data_store.register_script(self._FAN_IN_HASH_SCRIPT)
         self._register_scope_tasks_script = self.data_store.register_script(self._REGISTER_SCOPE_TASKS_SCRIPT)
         self._close_scope_task_script = self.data_store.register_script(self._CLOSE_SCOPE_TASK_SCRIPT)
@@ -336,6 +357,10 @@ class SharedTaskAdapterMixin(ABC):
             p.sadd(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
         else:
             p.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
+        if task.status == TaskStatus.SUBMITTED and task.submitted_at is not None:
+            p.zadd(self.TASK_SUBMITTED_IDX(queue=task.queue), {bytes(task.id): task.submitted_at.timestamp()})
+        else:
+            p.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
 
     async def get_task(self, task_id: ULID) -> Task | None:
         raw_data = await self._load_raw(self.TASK_DETAILS(task_id=task_id))
@@ -531,7 +556,7 @@ class SharedTaskAdapterMixin(ABC):
 
     async def clean_dag_runs(
         self, now: dt.datetime, max_age: dt.timedelta, *, include_in_progress: bool = False
-    ) -> None:
+    ) -> list[tuple[ULID, str]]:
         """
         Delete each idle DAG run whose last task finished more than ``max_age`` ago, whole.
 
@@ -550,7 +575,8 @@ class SharedTaskAdapterMixin(ABC):
         ``dag_run_in_progress``), and until ``max_age`` has passed since its last task
         finished, so a long run is not deleted the moment it goes idle and a failed run's
         resume window starts at the failure. ``include_in_progress`` drops both checks and
-        goes by submission age alone, for developer environments.
+        goes by submission age alone, for developer environments. Returns the scheduled
+        tasks deleted (see ``TaskStateProtocol.clean_dag_runs``).
         """
         cutoff = now - max_age
         aged = cast(
@@ -600,9 +626,10 @@ class SharedTaskAdapterMixin(ABC):
                 stale.append((raw_id, dag_run_id, tasks))
 
         if not stale and not malformed:
-            return
+            return []
         if malformed:
             await self.data_store.zrem(self.DAG_RUNS, *malformed)
+        scheduled: list[tuple[ULID, str]] = []
         for raw_id, dag_run_id, tasks in stale:
             # One transaction per run: a run is either still all there or all gone.
             pipe = self.data_store.pipeline(transaction=True)
@@ -621,10 +648,14 @@ class SharedTaskAdapterMixin(ABC):
                 pipe.delete(self.TASK_DETAILS(task_id=task.id))
                 pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
                 pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
+                pipe.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
                 # Only reachable with include_in_progress: a still-queued task whose
                 # record is gone must not be popped.
                 pipe.zrem(self.TASKS_BY_QUEUE(queue=task.queue), bytes(task.id))
+                if task.status == TaskStatus.SCHEDULED:
+                    scheduled.append((task.id, task.queue))
             await pipe.execute()
+        return scheduled
 
     async def clean_terminal_tasks(self, now: dt.datetime, max_age: dt.timedelta) -> None:
         """
@@ -664,6 +695,7 @@ class SharedTaskAdapterMixin(ABC):
         pipe.delete(key_str)
         pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
         pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
+        pipe.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
         await pipe.execute()
 
     def stage_requeue(self, pipe: TransactionHandle, task: Task) -> None:
@@ -700,6 +732,7 @@ class SharedTaskAdapterMixin(ABC):
         p: Any = pipe
         p.zrem(self.TASKS_BY_QUEUE(queue=task.queue), bytes(task.id))
         p.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
+        p.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
 
     def stage_remove_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
         """Queue ZREM heartbeat-scores command onto pipe (no execute)."""
@@ -789,6 +822,46 @@ class SharedTaskAdapterMixin(ABC):
                 ):
                     frozen.append(task)
         return frozen
+
+    # KEYS: submitted index, queue. ARGV: cutoff. The SUBMITTED tasks submitted before the
+    # cutoff that are not in the queue. Server-side, so the cost is the number of old
+    # SUBMITTED tasks, not the whole backlog, and one round trip per queue.
+    _UNQUEUED_SUBMITTED_SCRIPT = """
+        local out = {}
+        for _, id in ipairs(redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', '(' .. ARGV[1])) do
+            if redis.call('ZSCORE', KEYS[2], id) == false then
+                table.insert(out, id)
+            end
+        end
+        return out
+    """
+
+    async def get_unqueued_submitted_tasks(
+        self, queues: set[str], submitted_before: dt.datetime
+    ) -> list[Task]:
+        """Read the submitted index (see ``TASK_SUBMITTED_IDX``) against each queue."""
+        ids: list[ULID] = []
+        for queue in sorted(queues):
+            found = cast(
+                "list[bytes]",
+                await self.data_store.eval(
+                    self._UNQUEUED_SUBMITTED_SCRIPT,
+                    2,
+                    self.TASK_SUBMITTED_IDX(queue=queue),
+                    self.TASKS_BY_QUEUE(queue=queue),
+                    submitted_before.timestamp(),
+                ),
+            )
+            ids.extend(ULID.from_bytes(b) for b in found)
+        # The index is only a lead: the record decides.
+        return [
+            t
+            for t in await self.get_tasks_bulk(ids)
+            if t is not None
+            and t.status == TaskStatus.SUBMITTED
+            and t.submitted_at is not None
+            and t.submitted_at < submitted_before
+        ]
 
     async def get_stale_tasks(self, queues: set[str], stale_time: dt.timedelta) -> AsyncGenerator[Task, None]:
         """Get tasks that have not had a heartbeat update in the stale time."""
@@ -1017,6 +1090,13 @@ class SharedTaskAdapterMixin(ABC):
         """Clear the stuck task's registrant mark ahead of a resume (see TaskStateProtocol)."""
         await self.data_store.srem(self.DAG_RUN_SCOPE_MARKED(dag_run_id=dag_run_id), f"{scope_id}|{task_id}")
 
+    def stage_reopen_scope_task(
+        self, pipe: TransactionHandle, dag_run_id: ULID, scope_id: ULID, task_id: ULID
+    ) -> None:
+        """Stage ``reopen_scope_task`` onto *pipe* (no execute)."""
+        p: Any = pipe
+        p.srem(self.DAG_RUN_SCOPE_MARKED(dag_run_id=dag_run_id), f"{scope_id}|{task_id}")
+
     async def register_dag_run_task(self, dag_run_id: ULID, task_id: ULID, *, closed: bool) -> None:
         """Add task_id straight to the run's pending or closed set (see TaskStateProtocol)."""
         key = (
@@ -1041,14 +1121,21 @@ class SharedTaskAdapterMixin(ABC):
     async def close_dag_run_task(self, dag_run_id: ULID, task_id: ULID) -> int:
         """Atomically move task_id from the DAG run's pending set to closed; return the remaining count."""
         results: list[int] = await self._close_dag_run_task_script(
-            keys=[self.DAG_RUN_PENDING(dag_run_id=dag_run_id), self.DAG_RUN_CLOSED(dag_run_id=dag_run_id)],
-            args=[bytes(task_id)],
+            keys=self._close_keys(dag_run_id), args=[bytes(task_id)]
         )
         return int(results[1])
 
+    def _close_keys(self, dag_run_id: ULID) -> list[str]:
+        return [
+            self.DAG_RUN_PENDING(dag_run_id=dag_run_id),
+            self.DAG_RUN_CLOSED(dag_run_id=dag_run_id),
+            self.DAG_RUN_META(dag_run_id=dag_run_id),
+            self.DAG_RUN_FAILED_TASKS(dag_run_id=dag_run_id),
+        ]
+
     def stage_close_dag_run_task(self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID) -> None:
         """
-        Stage close_dag_run_task's SREM/SADD/SCARD move onto pipe (part of AtomicDagRunProtocol).
+        Stage close_dag_run_task's script onto pipe (part of AtomicDagRunProtocol).
 
         Synchronous, so it can be staged from an ``atomic_save_if_status`` callback: an
         EVAL of the script source queues on the pipeline (a registered script object's
@@ -1056,13 +1143,8 @@ class SharedTaskAdapterMixin(ABC):
         the eventual ``pipe.execute()``.
         """
         p: Any = pipe
-        p.eval(
-            self._CLOSE_DAG_RUN_TASK_SCRIPT,
-            2,
-            self.DAG_RUN_PENDING(dag_run_id=dag_run_id),
-            self.DAG_RUN_CLOSED(dag_run_id=dag_run_id),
-            bytes(task_id),
-        )
+        keys = self._close_keys(dag_run_id)
+        p.eval(self._close_dag_run_task_source, len(keys), *keys, bytes(task_id))
 
     async def task_exists(self, task_id: ULID) -> bool:
         does_exists: int = await self.data_store.exists(self.TASK_DETAILS(task_id=task_id))
@@ -1091,6 +1173,7 @@ class _SharedRedisTaskSubmitBase:
     TASKS_BY_QUEUE = "task-queues:{queue}".format
     TASK_DETAILS = "task:{task_id}".format
     TASK_BY_TYPE_IDX = "task-type-idx:{name}".format
+    TASK_SUBMITTED_IDX = "task-submitted-idx:{queue}".format  # see SharedTaskAdapterMixin
     QUEUE_RATE_LIMITER = "rate-limiter:{queue}".format
     DAG_RUNS = "dag-runs"
     DAG_RUN_PENDING = "dag-run:{dag_run_id}:pending".format
@@ -1144,7 +1227,8 @@ class _SharedRedisTaskSubmitBase:
         assert task.submitted_at  # noqa: S101
         is_active = "1" if task.status in TaskStatus.active_statuses() else "0"
         dag_run_id_bytes = bytes(task.dag_run_id) if task.dag_run_id is not None else b""
-        extra_keys = self._extra_submit_keys(task)
+        # The submitted index is always the last KEY, so each script finds it as KEYS[#KEYS].
+        extra_keys = [*self._extra_submit_keys(task), self.TASK_SUBMITTED_IDX(queue=task.queue)]
         result: int = await cast(
             "Awaitable[int]",
             self._data_store.eval(
@@ -1172,7 +1256,7 @@ class _SharedRedisTaskSubmitBase:
         earliest_time = now - dt.timedelta(seconds=queue_config.period_in_seconds() or 0)
         is_active = "1" if task.status in TaskStatus.active_statuses() else "0"
         dag_run_id_bytes = bytes(task.dag_run_id) if task.dag_run_id is not None else b""
-        extra_keys = self._extra_rate_limited_keys(task)
+        extra_keys = [*self._extra_rate_limited_keys(task), self.TASK_SUBMITTED_IDX(queue=task.queue)]
         result: int = await cast(
             "Awaitable[int]",
             self._data_store.eval(

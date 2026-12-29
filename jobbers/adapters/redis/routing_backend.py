@@ -47,7 +47,7 @@ class RedisQueueConfigAdapter:
         raw = cast("bytes | None", await self._client.get(self.QUEUE_KEY(name=queue)))
         if raw is None:
             return None
-        return QueueConfig.model_validate(deserialize(raw))
+        return QueueConfig.from_stored(deserialize(raw))
 
     async def save_queue_config(self, queue_config: QueueConfig) -> None:
         payload = _pack(queue_config)
@@ -152,7 +152,7 @@ class RedisQueueConfigAdapter:
             if raw is None:
                 result[name] = None
             else:
-                cfg = QueueConfig.model_validate(deserialize(raw))
+                cfg = QueueConfig.from_stored(deserialize(raw))
                 result[name] = cfg.max_concurrent
         return result
 

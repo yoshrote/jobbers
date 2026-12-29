@@ -313,3 +313,78 @@ async def test_clean_rate_limiter_removes_expired_entries(task_adapter):
 
     tasks_in_queue = await state.get_all_tasks(TaskPagination(queue="default"))
     assert len(tasks_in_queue) == 1
+
+
+# ── get_unqueued_submitted_tasks (a task popped by a worker that never claimed it) ──
+
+
+def _unclaimed_task(task_id: ULID) -> Task:
+    task = Task(id=task_id, name="my_task", version=1, queue="default", status=TaskStatus.SUBMITTED)
+    task.submitted_at = FROZEN_TIME
+    return task
+
+
+async def _unclaimed_ids(state) -> list[ULID]:
+    cutoff = FROZEN_TIME + dt.timedelta(seconds=1)
+    return sorted(t.id for t in await state.get_unqueued_submitted_tasks({"default"}, cutoff))
+
+
+@pytest.mark.asyncio
+async def test_a_popped_unclaimed_task_is_found_and_a_queued_one_is_not(task_adapter):
+    state, submit = task_adapter
+    await submit.submit_task(_unclaimed_task(ULID1))
+    assert await _unclaimed_ids(state) == []  # queued
+
+    assert (await submit.get_next_task(queues={"default"}, pop_timeout=1)).id == ULID1
+    assert await _unclaimed_ids(state) == [ULID1]
+
+
+@pytest.mark.asyncio
+async def test_a_popped_rate_limited_submission_is_found(task_adapter):
+    """The rate-limited submit path keeps the same record of SUBMITTED tasks as the plain one."""
+    state, submit = task_adapter
+    assert await submit.submit_rate_limited_task(_unclaimed_task(ULID1), _rate_limited_queue())
+    await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    assert await _unclaimed_ids(state) == [ULID1]
+
+
+@pytest.mark.asyncio
+async def test_a_claimed_or_cancelled_task_is_not_found(task_adapter):
+    state, submit = task_adapter
+    for task_id in (ULID1, ULID2):
+        await submit.submit_task(_unclaimed_task(task_id))
+        await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    started = await state.get_task(ULID1)
+    started.set_status(TaskStatus.STARTED)
+    await state.save_task(started)
+    cancelled = await state.get_task(ULID2)
+    cancelled.set_status(TaskStatus.CANCELLED)
+    await state.save_task(cancelled)
+
+    assert await _unclaimed_ids(state) == []
+
+
+@pytest.mark.asyncio
+async def test_an_unclaimed_task_submitted_after_the_cutoff_is_not_found(task_adapter):
+    state, submit = task_adapter
+    await submit.submit_task(_unclaimed_task(ULID1))
+    await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    assert await state.get_unqueued_submitted_tasks({"default"}, FROZEN_TIME) == []
+
+
+@pytest.mark.asyncio
+async def test_an_unclaimed_task_requeued_is_no_longer_found(task_adapter):
+    state, submit = task_adapter
+    await submit.submit_task(_unclaimed_task(ULID1))
+    await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    await submit.enqueue(await state.get_task(ULID1))
+    assert await _unclaimed_ids(state) == []
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_unclaimed_task_is_not_found(task_adapter):
+    state, submit = task_adapter
+    await submit.submit_task(_unclaimed_task(ULID1))
+    await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    await state.delete_task(await state.get_task(ULID1))
+    assert await _unclaimed_ids(state) == []

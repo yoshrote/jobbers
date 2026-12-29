@@ -176,8 +176,13 @@ A DAG run is a group of tasks, so cancelling it by calling `POST /tasks/cancel` 
 | `submitted` / `scheduled` | Cancelled directly in the same sweep — removed from the queue/scheduler, marked `cancelled` immediately. |
 | `started` | Not cancelled individually. A single `publish_dag_cancellation` pub/sub broadcast is sent for the whole run; each worker running one of the run's tasks interrupts it at the next `await`. |
 | already terminal | Left alone, reported as `already_terminal`. |
+| a fan-out collector still waiting on its arms | Left alone and not reported: it is not queued. If its last arm closes during the cancel, it is recorded `cancelled` then (below). |
 
-The run is marked `cancelling` before any task is touched, so in-flight `TaskProcessor` callbacks stop generating new descendants or retries for the run as early as possible — a task completing mid-cancellation won't spawn its normal successor.
+The run is marked `cancelling` before any task is touched. From then on nothing new starts in the run:
+
+- **A task that completes during the cancel stays `completed`.** Its function finished before the cancel reached it, so its result stands and it reports to its joins and closes in its fan-out arm as usual.
+- **What it would have started is recorded `cancelled`, not queued.** Successors, router choices, fan-out arms and a collector that comes due are all saved `cancelled` the moment they are spawned, with the error "not started: its DAG run was being cancelled when it was spawned". They are stuck tasks like any other cancelled one, so the run halts exactly where the cancel caught it and a resume carries on from there without running the completed task again.
+- **A task that fails during the cancel is cancelled, not retried.**
 
 ### HTTP
 
@@ -194,7 +199,7 @@ POST /dags/{dag_run_id}/cancel
 }
 ```
 
-`already_terminal + cancelled_immediately + signalled_running` always equals the number of tasks in the run. A task a worker picks up between the sweep's read and its cancel is counted as `signalled`, not `cancelled`: the cancel only applies to a task still queued or scheduled (see the race note in [interacting-with-tasks.md](interacting-with-tasks.md#3-cancelling-tasks)). Pass `?verbose=true` to get a per-task breakdown instead of just the counts:
+`already_terminal + cancelled_immediately + signalled_running` always equals the number of tasks in the run, not counting a collector still waiting on its arms. A task a worker picks up between the sweep's read and its cancel is counted as `signalled`, not `cancelled`: the cancel only applies to a task still queued or scheduled (see the race note in [interacting-with-tasks.md](interacting-with-tasks.md#3-cancelling-tasks)). Pass `?verbose=true` to get a per-task breakdown instead of just the counts:
 
 ```http
 POST /dags/{dag_run_id}/cancel?verbose=true
@@ -226,7 +231,7 @@ A stuck task holds back everything that waits on it. A fan-in or a fan-out's col
 
 When one or more tasks in a run end up `FAILED`, `STALLED`, `CANCELLED`, `DROPPED` or `CONTINUATION_FAILED`, `POST /dags/{dag_run_id}/resume` resubmits each of those tasks from its stored parameters — same `dag_callbacks` and `parent_ids`, fresh attempt. Once a resumed task completes, the normal `post_process` → `generate_callbacks()` path continues the DAG exactly as it would have on a first attempt; no separate graph-replay logic is involved.
 
-> **DLQ resubmit takes the same path for a DAG task.** [Resubmitting a DAG task from the DLQ](interacting-with-tasks.md#4-resubmitting-from-the-dead-letter-queue) retries it exactly as resume would: from its stored record, with its arm reopened and its failure taken off the run. The difference is scope: resume retries every stuck task in the run, DLQ resubmit only the entries you pick. A DLQ entry whose task is no longer stuck is removed rather than resubmitted, so it can't run a task a second time. Resume removes a task's DLQ entry itself when it requeues the task, so this only comes up for an entry written some other way.
+> **DLQ resubmit takes the same path for a DAG task.** [Resubmitting a DAG task from the DLQ](interacting-with-tasks.md#4-resubmitting-from-the-dead-letter-queue) retries it exactly as resume would: from its stored record, with its arm reopened and its failure taken off the run. The difference is scope: resume retries every stuck task in the run, DLQ resubmit only the entries you pick. A DLQ entry whose task is no longer stuck is removed rather than resubmitted, so it can't run a task a second time. Resume removes a task's DLQ entry itself when it requeues the task, so this only comes up for an entry written some other way. Each retry is a compare-and-set on the stuck status it read, so a resume and a DLQ resubmit racing on the same task (or a double-clicked resume) requeue it once. An entry whose run has been aged out is kept and not resubmitted: there is nothing left for the task to rejoin, and the entry may be the only record of the failure.
 
 A **continuation failure** is resumed without re-running the task. `CONTINUATION_FAILED` means the task's function succeeded but its post-processing did not finish: a store error while submitting its successors, reporting to a join, dispatching a fan-out or submitting a collector. The results are kept, and the task carries `continuation_pending` (plus `pending_fanout`, a copy of any fan-out the function returned, which otherwise exists only in the worker's memory). Resuming requeues it like any stuck task; the worker sees the marker, skips the function, and redoes only the post-processing from the stored results. The task's code isn't needed for that, so a task type removed since is still recoverable.
 
@@ -294,7 +299,7 @@ A run's status and its `failed`/`completed` counts come from each task's latest 
 
 `resume_dag_run` re-derives the same resumability checks itself rather than trusting an earlier `resume-check` call, since the two are separate round trips and state could change in between — so a `409 Conflict` with the current `reason` is still possible even right after a `resume-check` reported `resumable: true`. `404` means the run does not exist.
 
-If the run is still flagged `cancelling` from an earlier `POST /dags/{dag_run_id}/cancel`, resume clears that flag before resubmitting anything. Otherwise the resumed tasks would complete into a run that `TaskProcessor` still treats as cancelling, and their descendants/retries would be silently suppressed by the same gate that stops a cancelled run from spawning more work.
+If the run is still flagged `cancelling` from an earlier `POST /dags/{dag_run_id}/cancel`, resume clears that flag before resubmitting anything. Otherwise the resumed tasks would complete into a run still treated as cancelling, and everything they spawn would be recorded `cancelled` again (§3).
 
 ---
 

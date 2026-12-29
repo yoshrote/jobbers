@@ -23,6 +23,7 @@ _MSGPACK_SUBMIT_SCRIPT = """
         redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2])
     end
     redis.call('SET', KEYS[2], ARGV[4])
+    redis.call('ZADD', KEYS[#KEYS], ARGV[1], ARGV[2])
     if ARGV[3] == '1' then
         redis.call('SADD', KEYS[3], ARGV[2])
     else
@@ -61,6 +62,9 @@ _MSGPACK_SUBMIT_RATE_LIMITED_SCRIPT = """
             enqueued = 1
         end
     end
+    if enqueued == 1 then
+        redis.call('ZADD', KEYS[#KEYS], ARGV[3], ARGV[4])
+    end
     if enqueued == 1 and ARGV[5] == '1' then
         redis.call('SADD', KEYS[4], ARGV[4])
     else
@@ -93,6 +97,7 @@ class RedisTaskSubmit(_SharedRedisTaskSubmitBase):
     # KEYS[4] = dag-runs
     # KEYS[5] = dag-run:{dag_run_id}:pending (placeholder key when task has no DAG run)
     # KEYS[6] = dag-run:{dag_run_id}:meta (placeholder key when task has no DAG run)
+    # KEYS[7] = task-submitted-idx:{queue} (last KEY: the scripts read it as KEYS[#KEYS])
     # ARGV[1] = submitted_at timestamp
     # ARGV[2] = task_id bytes
     # ARGV[3] = '1'/'0' for type index
@@ -109,6 +114,7 @@ class RedisTaskSubmit(_SharedRedisTaskSubmitBase):
     # KEYS[5] = dag-runs
     # KEYS[6] = dag-run:{dag_run_id}:pending (placeholder key when task has no DAG run)
     # KEYS[7] = dag-run:{dag_run_id}:meta (placeholder key when task has no DAG run)
+    # KEYS[8] = task-submitted-idx:{queue} (last KEY: the scripts read it as KEYS[#KEYS])
     # ARGV[1] = earliest_time
     # ARGV[2] = rate_numerator
     # ARGV[3] = submitted_at timestamp

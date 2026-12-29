@@ -48,3 +48,43 @@ class TaskStatus(StrEnum):
         instead of being swept away as if it had completed normally.
         """
         return {cls.FAILED, cls.STALLED, cls.CANCELLED, cls.DROPPED, cls.CONTINUATION_FAILED}
+
+
+_STUCK = frozenset(TaskStatus.stuck_statuses())
+
+# Every status change ``StateManager.transition`` may write, as ``stored -> new``. Each is a
+# compare-and-set on the stored status, so the pair says both what the writer expects to
+# find and what it writes. Adapter-level writes that check the stored status themselves
+# (submitting a task that is new or still UNSUBMITTED, the scheduler's dispatch of a
+# SCHEDULED task) do not go through it. A new pair here is a deliberate change: see
+# tests/test_transitions.py.
+ALLOWED_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
+    # A worker's claim of a task it popped, a cancel that beat every worker to it, and a
+    # popped task put back unstarted (SUBMITTED -> SUBMITTED).
+    TaskStatus.SUBMITTED: frozenset(
+        {TaskStatus.SUBMITTED, TaskStatus.STARTED, TaskStatus.DROPPED, TaskStatus.CANCELLED}
+    ),
+    TaskStatus.SCHEDULED: frozenset({TaskStatus.CANCELLED}),
+    # A stored UNSUBMITTED task is a fan-out's collector saved at dispatch; it leaves that
+    # status only by being submitted (an adapter-level write), never through transition.
+    TaskStatus.UNSUBMITTED: frozenset(),
+    # Every outcome of a running attempt. STARTED -> STARTED is a shutdown under the
+    # CONTINUE policy, which saves the attempt as it stands.
+    TaskStatus.STARTED: frozenset(
+        {
+            TaskStatus.STARTED,
+            TaskStatus.COMPLETED,
+            TaskStatus.FAILED,
+            TaskStatus.SCHEDULED,
+            TaskStatus.SUBMITTED,
+            TaskStatus.CANCELLED,
+            TaskStatus.STALLED,
+            TaskStatus.CONTINUATION_FAILED,
+        }
+    ),
+    # A completed task's post-processing: its close out of the run (COMPLETED again, with
+    # the continuation marker cleared) or a continuation failure.
+    TaskStatus.COMPLETED: frozenset({TaskStatus.COMPLETED, TaskStatus.CONTINUATION_FAILED}),
+    # A stuck task goes back on its queue: a resume, a DLQ resubmit.
+    **{status: frozenset({TaskStatus.SUBMITTED}) for status in _STUCK},
+}

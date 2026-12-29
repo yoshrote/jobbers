@@ -26,6 +26,7 @@ def _make_args(**kwargs: object) -> argparse.Namespace:
         "clear_scheduled_and_dlq": False,
         "report_stranded_scheduled": False,
         "frozen_continuation_age": None,
+        "unclaimed_task_age": None,
     }
     defaults.update(kwargs)
     return argparse.Namespace(**defaults)
@@ -55,6 +56,7 @@ async def test_cleaner_calls_state_manager_clean():
         clear_scheduled_and_dlq=False,
         report_stranded_scheduled=False,
         frozen_continuation_age=None,
+        unclaimed_task_age=None,
     )
 
 
@@ -267,3 +269,22 @@ def test_frozen_continuation_age_parses_seconds():
     assert parser.parse_args(["--frozen-continuation-age", "600"]).frozen_continuation_age == dt.timedelta(
         seconds=600
     )
+
+
+@pytest.mark.asyncio
+async def test_cleaner_passes_unclaimed_task_age():
+    state_manager = MagicMock()
+    state_manager.clean = AsyncMock()
+    age = dt.timedelta(seconds=300)
+
+    with patch("jobbers.db.init_state_manager", return_value=state_manager):
+        await cleaner(_make_args(unclaimed_task_age=age))
+
+    _, kwargs = state_manager.clean.call_args
+    assert kwargs["unclaimed_task_age"] == age
+
+
+def test_unclaimed_task_age_parses_seconds():
+    from jobbers.runners.cleaner_proc import parser
+
+    assert parser.parse_args(["--unclaimed-task-age", "300"]).unclaimed_task_age == dt.timedelta(seconds=300)

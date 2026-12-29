@@ -93,7 +93,7 @@ class RedisJSONQueueConfigAdapter:
         raw = cast("dict[str, Any] | None", await self._client.json().get(self.QUEUE_KEY(name=queue)))
         if raw is None:
             return None
-        return QueueConfig.model_validate(raw)
+        return QueueConfig.from_stored(raw)
 
     async def save_queue_config(self, queue_config: QueueConfig) -> None:
         await self._client.json().set(self.QUEUE_KEY(name=queue_config.name), "$", _pack(queue_config))
@@ -143,7 +143,7 @@ class RedisJSONQueueConfigAdapter:
             if raw is None:
                 result[name] = None
             else:
-                result[name] = QueueConfig.model_validate(raw).max_concurrent
+                result[name] = QueueConfig.from_stored(raw).max_concurrent
         return result
 
     # ── Role CRUD ─────────────────────────────────────────────────────────────

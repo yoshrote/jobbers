@@ -2126,10 +2126,51 @@ async def test_staged_close_returns_the_remaining_count_like_the_direct_call(tas
         await submit.submit_task(t)
 
     assert await _record_and_close(state, task_a) == 1
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.status == DagRunStatus.RUNNING
     assert await _record_and_close(state, task_b) == 0
     detail = await state.get_dag_run(ULID1)
     assert detail is not None
-    assert detail.status == DagRunStatus.RUNNING  # 'complete' is mark_dag_run_complete's job
+    assert detail.status == DagRunStatus.COMPLETE  # the emptying close marks it, in its own write
+
+
+@pytest.mark.asyncio
+async def test_the_close_that_empties_a_run_marks_it_complete(task_adapter):
+    """
+    The run's last close sets 'complete' itself, not a separate write after it.
+
+    A worker that dies right after its run's last close must not leave a run with nothing
+    pending still reporting 'running'.
+    """
+    state, submit = task_adapter
+    task = make_task(ULID2, submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    await submit.submit_task(task)
+    await state.record_dag_run_task_terminal(ULID1, task.id, "completed")
+
+    assert await state.close_dag_run_task(ULID1, task.id) == 0
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.status == DagRunStatus.COMPLETE
+
+
+@pytest.mark.asyncio
+async def test_the_close_that_empties_a_run_with_a_failure_leaves_its_status(task_adapter):
+    """A run that recorded a failure is never marked complete, even once nothing is pending."""
+    state, submit = task_adapter
+    failed, done = make_task(ULID2, submitted_at=FROZEN_TIME), make_task(ULID3, submitted_at=FROZEN_TIME)
+    for t in (failed, done):
+        t.dag_run_id = ULID1
+        await submit.submit_task(t)
+    await state.record_dag_run_task_terminal(ULID1, failed.id, "failed")
+    await state.record_dag_run_task_terminal(ULID1, done.id, "completed")
+    await state.close_dag_run_task(ULID1, failed.id)  # a stuck task never closes; force the edge
+
+    assert await state.close_dag_run_task(ULID1, done.id) == 0
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.status == DagRunStatus.PARTIAL_FAILURE
 
 
 @pytest.mark.asyncio
