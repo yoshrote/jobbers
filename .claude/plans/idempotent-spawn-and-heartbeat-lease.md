@@ -120,8 +120,30 @@ first, compensate on a lost claim, and re-read to see whose entry it was.
   tests and tooling.
 - **Removed by the write that ends the lease**, as before: the outcome, the stall, the
   put-back.
-- **Never written by a record save.** SQL's upsert leaves `heartbeat_at` alone on update,
-  so a record write from an older copy cannot move it.
+- **Never written by a record save.** A record never carries the heartbeat: SQL's
+  `_task_to_row` leaves `heartbeat_at` out (the insert once wrote it, so a DLQ resubmit
+  of a task whose record was gone looked running), and the Redis records are packed
+  without it, every Redis read taking it from the heartbeat set (`_with_heartbeats`),
+  the listing included.
+
+## Follow-up review (round 5)
+
+- **Lock order.** `transact_on_records` on SQL locked `dag_runs` before the task rows,
+  against every status change's task-row-then-`dag_runs`: a deadlock on Postgres. It now
+  locks the present task rows in id order, then the run rows, then re-reads (unlocked)
+  the records that were absent, which only an anchored creator can have written.
+- **The cancel flag under the guard.** `spawn` decided "cancelling" from a read before
+  its transaction. `transact_on_records` now takes `runs` and gives the plan the ones
+  marked cancelling, read under the same guard: SQL from the locked `dag_runs` row,
+  Redis by WATCHing a `DAG_RUN_CANCELLING` key of its own (a meta field would make every
+  outcome write retry the spawn). `request_dag_cancellation` lists the run's tasks after
+  marking it, so a task spawned just before the mark is cancelled with the rest.
+- **`spawn(fan_ins=)`.** The joins a creation starts are a parameter, staged by
+  `StateManager`, so no caller stages into the task state itself.
+
+Tests: `tests/test_review_round5.py` (Redis and SQL), and contract tests in
+`tests/adapters/test_task_state_common.py` (a record write never creates a heartbeat;
+the plan sees the runs being cancelled).
 
 ## Tests
 

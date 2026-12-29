@@ -110,7 +110,7 @@ Saga mode makes the following consistency tradeoffs explicit:
 | `atomic_save_if_status` | `SELECT ... FOR UPDATE`, then the upsert and the staged writes, in one transaction |
 | `stage_set_heartbeat` (the claim's lease) / `update_task_heartbeat` | `UPDATE tasks SET heartbeat_at = ?` |
 | `refresh_task_heartbeat` (a worker's beat) | `UPDATE tasks SET heartbeat_at = ? WHERE heartbeat_at IS NOT NULL` |
-| `transact_on_records` | `SELECT ... FOR UPDATE` on the run's `dag_runs` row and the task rows, then the staged writes, in one transaction |
+| `transact_on_records` | `SELECT ... FOR UPDATE` on the present task rows in id order, then on the run's `dag_runs` row (its cancel flag, and the anchor for records that do not exist yet), then a second read of each record that was absent, then the staged writes, in one transaction. Task rows always come before `dag_runs`, the order every status change takes them in: the opposite order deadlocks on Postgres. |
 | `remove_task_heartbeat` / `stage_remove_heartbeat` | `UPDATE tasks SET heartbeat_at = NULL` |
 | `init_fan_in` / `fan_in_complete` | Fan-in table with savepoint-protected INSERT |
 | `get_stale_tasks` | `SELECT ... WHERE heartbeat_at < ?` |

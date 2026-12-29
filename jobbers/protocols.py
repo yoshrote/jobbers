@@ -673,28 +673,36 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
     async def transact_on_records(
         self,
         task_ids: list[ULID],
-        plan: Callable[[list[Task | None]], Callable[[TransactionHandle], Awaitable[None]] | None],
+        plan: Callable[
+            [list[Task | None], frozenset[ULID]], Callable[[TransactionHandle], Awaitable[None]] | None
+        ],
         *,
-        dag_run_id: ULID | None = None,
+        runs: Sequence[ULID] = (),
     ) -> bool:
         """
-        Read *task_ids*' stored records under a guard, and commit what *plan* stages only if none changed.
+        Read *task_ids*' records and *runs*' cancel flags under a guard; commit *plan*'s writes only if none changed.
 
-        ``plan(stored)`` gets the records (None for an absent one), in order, and returns
-        None to write nothing, or an async function that stages the writes into the
-        transaction. Returns whether a transaction committed.
+        ``plan(stored, cancelling)`` gets the records (None for an absent one), in order,
+        and the runs among *runs* marked cancelling, and returns None to write nothing,
+        or an async function that stages the writes into the transaction. Returns
+        whether a transaction committed.
 
         This is the one primitive behind ``StateManager.spawn``: deciding from the stored
-        records what to create, and creating it, are one step, so two writers of the same
+        state what to create, and creating it, are one step, so two writers of the same
         records (a first attempt and a resume's redo of the same post-processing) cannot
-        both act on a read the other has made stale.
+        both act on a read the other has made stale, and a cancel cannot land between a
+        spawn's look at the run and its commit.
 
-        Locking strategy: Redis WATCHes the records and reruns ``plan`` from a fresh read
-        when one changes before EXEC (``plan`` must therefore be safe to call again). SQL
-        reads the rows FOR UPDATE and, given *dag_run_id*, first locks the run's
-        ``dag_runs`` anchor row: an absent row cannot be locked, so the anchor is what
-        serialises two creators of a task that does not exist yet. (SQLite has no FOR
-        UPDATE; its writers are serialised by the database lock.)
+        Locking strategy: Redis WATCHes the records and each run's cancel flag and reruns
+        ``plan`` from a fresh read when one changes before EXEC (``plan`` must therefore
+        be safe to call again). SQL takes locks in the order every status change takes
+        them, task rows before ``dag_runs`` (two transactions taking them in opposite
+        orders deadlock): the present rows FOR UPDATE, in id order, then each run's
+        ``dag_runs`` row, which carries the cancel flag and is the anchor that serialises
+        two creators of a task that does not exist yet (an absent row cannot be locked);
+        then it reads again each record that was absent, since a creator holding the
+        anchor may have written it. (SQLite has no FOR UPDATE; its writers are
+        serialised by the database lock.)
         """
         ...
 

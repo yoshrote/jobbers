@@ -35,7 +35,16 @@ from jobbers.models.task_status import ALLOWED_TRANSITIONS, TaskStatus
 from jobbers.protocols import CancellationKind, RoutingBackendReadOnlyError
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Iterator, Sequence
+    from collections.abc import (
+        Awaitable,
+        Callable,
+        Collection,
+        Coroutine,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
 
     from jobbers.models.cron_dag import CronDAGEntry
     from jobbers.models.dag import (
@@ -1488,8 +1497,8 @@ class StateManager:
         """
         Cancel every non-terminal task belonging to a DAG run.
 
-        Marks the run cancelling (idempotent) before touching any task, so from then on
-        everything spawned into the run (successors, router choices, fan-out arms,
+        Marks the run cancelling (idempotent) before it lists or touches any task, so from
+        then on everything spawned into the run (successors, router choices, fan-out arms,
         collectors; see ``submit_tasks_batch`` and ``dispatch_fanout``) is recorded
         CANCELLED instead of queued, and TaskProcessor._handle_retry cancels a failing
         task instead of retrying it. A task that completes during the cancel stays
@@ -1506,10 +1515,15 @@ class StateManager:
 
         Returns None if the run does not exist.
         """
+        if await self.get_dag_run(dag_run_id) is None:
+            return None
+        await self.task_state.mark_dag_run_cancelling(dag_run_id)
+        # Listed after the mark: a spawn decides under its guard whether the run is
+        # cancelling, so one that committed before the mark queued its task, which this
+        # listing then includes; listed first, that task would be missed and run.
         run = await self.get_dag_run(dag_run_id)
         if run is None:
             return None
-        await self.task_state.mark_dag_run_cancelling(dag_run_id)
 
         fetched = await self.task_state.get_tasks_bulk(run.task_ids)
 
@@ -1723,6 +1737,8 @@ class StateManager:
         registrant: ULID | None = None,
         register: bool = True,
         markers: Sequence[ULID] = (),
+        fan_ins: Mapping[str, set[ULID]] | None = None,
+        fan_in_ttl: int | None = None,
         extra: Callable[[TransactionHandle], Awaitable[None]] | None = None,
     ) -> list[Task] | None:
         """
@@ -1744,15 +1760,21 @@ class StateManager:
         - any other: submitted (record, run membership, queue entry). In a DAG run being
           cancelled it is recorded ``CANCELLED`` instead, stuck and pending in its run and
           arm without a DLQ entry, so the cancel stops the run where it is without
-          rewriting the task that spawned it, and a resume submits it.
+          rewriting the task that spawned it, and a resume submits it. The run's cancel
+          flag is read under the same guard as the records, so a cancel cannot land
+          between the look and the commit; ``request_dag_cancellation`` marks the run
+          before it lists the run's tasks, so a task spawned just before the mark is one
+          of those it cancels.
 
         **Companions in the same transaction.** With *register*, each fresh task in a
         fan-out arm is registered pending in its scope and *registrant* (the spawning
         task) is marked there, idempotently, whether or not anything was fresh; a task
         already stored is never registered again, since one that ran and closed would be
-        pending again and its scope would never close. *extra* stages more writes that
-        belong to the creation (a router branch's fan-ins, a fan-out's arm joins,
-        pre-saved collector and record) and runs only when something is fresh.
+        pending again and its scope would never close. *fan_ins* (key -> predecessor
+        ids, in the tasks' one DAG run) are the joins the creation starts: a run's, a
+        router branch's, a fan-out's arms'. They, and *extra* (more writes that belong
+        to the creation: a fan-out's pre-saved collector and record), are written only
+        when something is fresh, so a repeat never resets a join under tasks running.
 
         **Markers, all or nothing.** If any of *markers* has a stored record, nothing is
         written and None is returned: a fan-out whose collector exists was dispatched,
@@ -1763,20 +1785,18 @@ class StateManager:
         """
         if not tasks:
             return []
-        cancelling = await self._cancelling_runs(tasks)
-        submit_ids: set[ULID] = set()
         dlq_ids: set[ULID] = set()
         stuck = TaskStatus.stuck_statuses()
         for t in tasks:
-            if t.status in stuck:
-                if t.task_config and t.task_config.dead_letter_policy == DeadLetterPolicy.SAVE:
-                    dlq_ids.add(t.id)
-            elif t.dag_run_id in cancelling:
-                _cancel_at_spawn(t)
-            else:
-                submit_ids.add(t.id)
-        run_ids = {t.dag_run_id for t in tasks if t.dag_run_id is not None}
-        anchor = next(iter(run_ids)) if len(run_ids) == 1 else None
+            if (
+                t.status in stuck
+                and t.task_config
+                and t.task_config.dead_letter_policy == DeadLetterPolicy.SAVE
+            ):
+                dlq_ids.add(t.id)
+        runs = sorted({t.dag_run_id for t in tasks if t.dag_run_id is not None})
+        if fan_ins and len(runs) != 1:
+            raise ValueError("spawn's fan_ins belong to the tasks' one DAG run")
         marker_ids = list(markers)
         state = self._atomic_state
         now = dt.datetime.now(dt.UTC)
@@ -1784,7 +1804,9 @@ class StateManager:
         stopped = False
         uows: list[_UnitOfWork] = []
 
-        def plan(stored: list[Task | None]) -> Callable[[TransactionHandle], Awaitable[None]] | None:
+        def plan(
+            stored: list[Task | None], cancelling: frozenset[ULID]
+        ) -> Callable[[TransactionHandle], Awaitable[None]] | None:
             nonlocal stopped
             created.clear()
             uows.clear()
@@ -1808,14 +1830,22 @@ class StateManager:
                 return None
             uow = self._unit_of_work()
             for t in fresh:
-                if t.id in submit_ids:
-                    t.set_status(TaskStatus.SUBMITTED)
-                    uow.submit(t)
-                else:
-                    self._stage_terminal_record(uow, t, stuck=t.status in TaskStatus.stuck_statuses())
+                if t.status in stuck:
+                    self._stage_terminal_record(uow, t, stuck=True)
                     if t.id in dlq_ids:
                         uow.dlq_add(t, t.completed_at or now)
-            created.extend(fresh)
+                    created.append(t)
+                elif t.dag_run_id in cancelling:
+                    # A copy: a rerun of this plan (Redis, after a concurrent write) must
+                    # decide from the task as given, not from the last attempt's decision.
+                    cancelled = t.model_copy(deep=True)
+                    _cancel_at_spawn(cancelled)
+                    self._stage_terminal_record(uow, cancelled, stuck=True)
+                    created.append(cancelled)
+                else:
+                    t.set_status(TaskStatus.SUBMITTED)
+                    uow.submit(t)
+                    created.append(t)
             uows.append(uow)
 
             async def stage(pipe: TransactionHandle) -> None:
@@ -1823,13 +1853,16 @@ class StateManager:
                     await state.stage_register_scope_tasks(
                         pipe, run_id, scope_id, members, registrant=registrant
                     )
-                if fresh and extra is not None:
-                    await extra(pipe)
+                if fresh:
+                    for key, ids in (fan_ins or {}).items():
+                        state.stage_init_fan_in(pipe, runs[0], key, ids, fan_in_ttl)
+                    if extra is not None:
+                        await extra(pipe)
                 uow.stage(pipe)
 
             return stage
 
-        applied = await state.transact_on_records(marker_ids + [t.id for t in tasks], plan, dag_run_id=anchor)
+        applied = await state.transact_on_records(marker_ids + [t.id for t in tasks], plan, runs=runs)
         if stopped:
             return None
         if not applied:
@@ -1840,11 +1873,6 @@ class StateManager:
                 logger.info("Task %s sent to dead letter queue.", t.id)
                 tasks_dead_lettered.add(1, {"queue": t.queue, "task": t.name, "version": t.version})
         return list(created)
-
-    async def _cancelling_runs(self, tasks: Iterable[Task]) -> set[ULID]:
-        """Return the DAG runs among *tasks*' runs that are being cancelled."""
-        run_ids = {t.dag_run_id for t in tasks if t.dag_run_id is not None}
-        return {r for r in run_ids if await self.is_dag_run_cancelling(r)}
 
     async def dispatch_fanout(
         self,
@@ -1874,13 +1902,16 @@ class StateManager:
         state = self._atomic_state
 
         async def record_fanout(pipe: TransactionHandle) -> None:
-            for key, ids in fan_ins.items():
-                state.stage_init_fan_in(pipe, dag_run_id, key, ids, ttl)
             state.stage_save(pipe, collector)
             await state.stage_init_fanout(pipe, dag_run_id, fanout, ttl)
 
         spawned = await self.spawn(
-            arms, register=False, markers=[collector.id, *markers], extra=record_fanout
+            arms,
+            register=False,
+            markers=[collector.id, *markers],
+            fan_ins=fan_ins,
+            fan_in_ttl=ttl,
+            extra=record_fanout,
         )
         return spawned is not None
 
@@ -2286,13 +2317,7 @@ class StateManager:
                 raise
             return dag_run_id, tasks
 
-        state = self._atomic_state
-
-        async def init_fan_ins(pipe: TransactionHandle) -> None:
-            for key, ids in all_fan_ins.items():
-                state.stage_init_fan_in(pipe, run_id, key, ids)
-
-        await self.spawn(tasks, register=False, extra=init_fan_ins if all_fan_ins else None)
+        await self.spawn(tasks, register=False, fan_ins=all_fan_ins)
         return dag_run_id, tasks
 
     async def check_dag_queues(self, specs: Iterable[DAGTaskSpec]) -> None:

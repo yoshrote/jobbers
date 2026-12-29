@@ -178,7 +178,7 @@ A DAG run is a group of tasks, so cancelling it by calling `POST /tasks/cancel` 
 | already terminal | Left alone, reported as `already_terminal`. |
 | a fan-out collector still waiting on its arms | Left alone and not reported: it is not queued. If its last arm closes during the cancel, it is recorded `cancelled` then (below). |
 
-The run is marked `cancelling` before any task is touched. From then on nothing new starts in the run:
+The run is marked `cancelling` before its tasks are listed or touched. From then on nothing new starts in the run, and nothing slips in between: a task spawned just before the mark is queued, and the cancel, which lists the run's tasks after marking it, cancels it; one spawned after the mark is never queued, because the spawn reads the flag in the same transaction that creates the task:
 
 - **A task that completes during the cancel stays `completed`.** Its function finished before the cancel reached it, so its result stands and it reports to its joins and closes in its fan-out arm as usual. The cancel broadcast does not interrupt that follow-on work, on a first attempt or a resumed redo: a worker stops listening for user and DAG cancels the moment the task's function returns or raises.
 - **What it would have started is recorded `cancelled`, not queued.** Successors, router choices, fan-out arms and a collector that comes due are all saved `cancelled` the moment they are spawned, with the error "not started: its DAG run was being cancelled when it was spawned". They are stuck tasks like any other cancelled one, so the run halts exactly where the cancel caught it and a resume carries on from there without running the completed task again.

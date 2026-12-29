@@ -52,8 +52,8 @@ class RedisTaskState(SharedTaskAdapterMixin):
     # -- Storage primitives --------------------------------------------------
 
     def pack(self, task: Task) -> bytes:
-        """Serialize a task to msgpack bytes."""
-        return _pack(task, exclude={"id"})
+        """Serialize a task to msgpack bytes, without the heartbeat: the lease lives in the heartbeat set."""
+        return _pack(task, exclude={"id", "heartbeat_at"})
 
     def unpack(self, task_id: ULID, data: bytes) -> Task:
         """Deserialize a task from msgpack bytes."""
@@ -120,7 +120,7 @@ class RedisTaskState(SharedTaskAdapterMixin):
             if pagination.status is not None and task.status != pagination.status:
                 continue
             results.append(task)
-        return results
+        return await self._with_heartbeats(results)
 
     # -- DAG run index --------------------------------------------------------
 
@@ -159,10 +159,13 @@ class RedisTaskState(SharedTaskAdapterMixin):
         )
         pipe = self.data_store.pipeline(transaction=False)
         for dag_id_bytes, _ in raw:
-            pipe.hmget(
-                self.DAG_RUN_META(dag_run_id=ULID.from_bytes(dag_id_bytes)), "name", "status", "cancelled_at"
-            )
-        meta_rows = cast("list[list[bytes | None]]", await pipe.execute()) if raw else []
+            run_id = ULID.from_bytes(dag_id_bytes)
+            pipe.hmget(self.DAG_RUN_META(dag_run_id=run_id), "name", "status")
+            pipe.exists(self.DAG_RUN_CANCELLING(dag_run_id=run_id))
+        replies = await pipe.execute() if raw else []
+        meta_rows = [
+            (name, status, cancelled) for (name, status), cancelled in zip(replies[::2], replies[1::2])
+        ]
         summaries = [
             DAGRunSummary(
                 dag_run_id=ULID.from_bytes(dag_id_bytes),
@@ -197,17 +200,17 @@ class RedisTaskState(SharedTaskAdapterMixin):
         # time, so sorting restores the submission-order guarantee callers rely on
         # (e.g. the /dags/{dag_run_id} response) at no extra I/O cost.
         task_ids = sorted(ULID.from_bytes(b) for b in raw_ids)
-        name_raw, status_raw, cancelled_raw, completed_raw, failed_raw = cast(
+        name_raw, status_raw, completed_raw, failed_raw = cast(
             "list[bytes | None]",
             await self.data_store.hmget(
                 self.DAG_RUN_META(dag_run_id=dag_run_id),
                 "name",
                 "status",
-                "cancelled_at",
                 "completed",
                 "failed",
             ),
         )
+        cancelled_raw = await self.is_dag_run_cancelling(dag_run_id)
         status = DagRunStatus(status_raw.decode()) if status_raw else DagRunStatus.RUNNING
         if cancelled_raw:
             # Once cancellation is requested, the raw "status" field (still being
@@ -226,17 +229,3 @@ class RedisTaskState(SharedTaskAdapterMixin):
             submitted_at=submitted_at,
             task_ids=task_ids,
         )
-
-    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
-        """Idempotently record that cancellation was requested for this run (HSETNX)."""
-        now = dt.datetime.now(dt.UTC).timestamp()
-        await self.data_store.hsetnx(self.DAG_RUN_META(dag_run_id=dag_run_id), "cancelled_at", now)
-
-    async def is_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
-        """Cheap check: has cancellation been requested for this run."""
-        val = await self.data_store.hget(self.DAG_RUN_META(dag_run_id=dag_run_id), "cancelled_at")
-        return val is not None
-
-    async def clear_dag_run_cancellation(self, dag_run_id: ULID) -> None:
-        """Clear a previously-set cancellation marker (HDEL). No-op if it wasn't set."""
-        await self.data_store.hdel(self.DAG_RUN_META(dag_run_id=dag_run_id), "cancelled_at")

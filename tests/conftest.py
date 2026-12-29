@@ -386,10 +386,9 @@ class AtomicDummyTaskState(DummyTaskState):
     ) -> None:
         self.scope_calls.append(("init_fanout", dag_run_id, fanout))
 
-    async def transact_on_records(
-        self, task_ids: list[ULID], plan: object, *, dag_run_id: ULID | None = None
-    ) -> bool:
-        stage = plan([self._store.get(t) for t in task_ids])  # type: ignore[operator]
+    async def transact_on_records(self, task_ids: list[ULID], plan: object, *, runs: object = ()) -> bool:
+        cancelling = frozenset([r for r in runs if await self.is_dag_run_cancelling(r)])  # type: ignore[attr-defined]
+        stage = plan([self._store.get(t) for t in task_ids], cancelling)  # type: ignore[operator]
         if stage is None:
             return False
         pipe = self._data_store.pipeline(transaction=True)  # type: ignore[union-attr]

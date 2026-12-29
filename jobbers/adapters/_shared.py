@@ -123,6 +123,10 @@ class SharedTaskAdapterMixin(ABC):
     # sizes, kept in its meta record by the outcomes script in the same script call.
     DAG_RUN_FAILED_TASKS = "dag-run:{dag_run_id}:failed-tasks".format
     DAG_RUN_COMPLETED_TASKS = "dag-run:{dag_run_id}:completed-tasks".format
+    # String: when cancellation was requested. A key of its own, not a meta field, so a
+    # spawn can WATCH it (``transact_on_records``) without retrying on every outcome
+    # write, each of which rewrites the meta record's counts.
+    DAG_RUN_CANCELLING = "dag-run:{dag_run_id}:cancelling".format
 
     # Record or forget per-task run outcomes; the backend's script (Redis hash or JSON
     # meta) then rewrites the run's counts and status. KEYS: meta, failed set, completed
@@ -380,13 +384,18 @@ class SharedTaskAdapterMixin(ABC):
                 *(str(t) for t in task_ids),
             )
 
-    @abstractmethod
     async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
-        """Idempotently record that cancellation was requested for this run."""
+        """Idempotently record that cancellation was requested for this run (SET NX)."""
+        now = dt.datetime.now(dt.UTC).timestamp()
+        await self.data_store.set(self.DAG_RUN_CANCELLING(dag_run_id=dag_run_id), now, nx=True)
 
-    @abstractmethod
     async def is_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
         """Cheap check: has cancellation been requested for this run."""
+        return bool(await self.data_store.exists(self.DAG_RUN_CANCELLING(dag_run_id=dag_run_id)))
+
+    async def clear_dag_run_cancellation(self, dag_run_id: ULID) -> None:
+        """Clear a previously-set cancellation marker. No-op if it wasn't set."""
+        await self.data_store.delete(self.DAG_RUN_CANCELLING(dag_run_id=dag_run_id))
 
     # ---------------------------------------------------------------------------
     # Shared implementations (identical across all backends)
@@ -485,16 +494,21 @@ class SharedTaskAdapterMixin(ABC):
     async def transact_on_records(
         self,
         task_ids: list[ULID],
-        plan: Callable[[list[Task | None]], Callable[[TransactionHandle], Awaitable[None]] | None],
+        plan: Callable[
+            [list[Task | None], frozenset[ULID]], Callable[[TransactionHandle], Awaitable[None]] | None
+        ],
         *,
-        dag_run_id: ULID | None = None,
+        runs: Sequence[ULID] = (),
     ) -> bool:
-        """WATCH the records, read them, and stage *plan*'s writes after MULTI (see protocol)."""
+        """WATCH the records and the runs' cancel flags, read them, and stage *plan*'s writes after MULTI (see protocol)."""
+        flags = {r: self.DAG_RUN_CANCELLING(dag_run_id=r) for r in runs}
 
         async def watched(pipe: Pipeline) -> Callable[[Pipeline], Awaitable[None]] | None:
-            return plan([await self.read_for_watch(pipe, t) for t in task_ids])
+            stored = [await self.read_for_watch(pipe, t) for t in task_ids]
+            cancelling = frozenset([r for r, key in flags.items() if await pipe.exists(key)])
+            return plan(stored, cancelling)
 
-        keys = [self.TASK_DETAILS(task_id=t) for t in task_ids]
+        keys = [self.TASK_DETAILS(task_id=t) for t in task_ids] + list(flags.values())
         return await self._watched_transaction(keys, watched) is not None
 
     async def _watched_transaction(
@@ -625,6 +639,7 @@ class SharedTaskAdapterMixin(ABC):
                 self.DAG_RUN_META(dag_run_id=dag_run_id),
                 self.DAG_RUN_FAILED_TASKS(dag_run_id=dag_run_id),
                 self.DAG_RUN_COMPLETED_TASKS(dag_run_id=dag_run_id),
+                self.DAG_RUN_CANCELLING(dag_run_id=dag_run_id),
             )
             for task in tasks:
                 pipe.delete(self.TASK_DETAILS(task_id=task.id))
@@ -750,22 +765,27 @@ class SharedTaskAdapterMixin(ABC):
         if not task_ids:
             return []
         raws = await self._fetch_task_data_bulk(task_ids)
-        tasks: list[Task | None] = []
-        valid: list[tuple[int, Task]] = []
-        for i, (task_id, raw) in enumerate(zip(task_ids, raws, strict=True)):
-            if raw is None:
-                tasks.append(None)
-            else:
-                task = self._decode_task(task_id, raw)
-                tasks.append(task)
-                valid.append((i, task))
-        if not valid:
+        tasks = [
+            None if raw is None else self._decode_task(task_id, raw)
+            for task_id, raw in zip(task_ids, raws, strict=True)
+        ]
+        await self._with_heartbeats([t for t in tasks if t is not None])
+        return tasks
+
+    async def _with_heartbeats(self, tasks: list[Task]) -> list[Task]:
+        """
+        Set each task's ``heartbeat_at`` from the heartbeat set, in one round trip.
+
+        The lease lives only there: a record never carries it, so any read that reports
+        a heartbeat (a single read, a bulk read, a listing) takes it from the set.
+        """
+        if not tasks:
             return tasks
         pipe = self.data_store.pipeline(transaction=False)
-        for _, task in valid:
+        for task in tasks:
             pipe.zscore(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
         scores = await pipe.execute()
-        for (_, task), score in zip(valid, scores, strict=True):
+        for task, score in zip(tasks, scores, strict=True):
             task.heartbeat_at = None if score is None else dt.datetime.fromtimestamp(score, dt.UTC)
         return tasks
 

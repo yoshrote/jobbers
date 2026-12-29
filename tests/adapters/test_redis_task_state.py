@@ -1070,7 +1070,7 @@ async def test_transact_on_records_replans_from_a_fresh_read_after_a_concurrent_
     patcher, calls = await _write_during_first_read(state, ULID1, lambda: state.save_task(other))
     plans: list[list[TaskStatus | None]] = []
 
-    def plan(stored):
+    def plan(stored, cancelling):
         plans.append([None if t is None else t.status for t in stored])
 
         async def stage(pipe) -> None:

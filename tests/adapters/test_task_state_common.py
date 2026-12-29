@@ -106,7 +106,7 @@ async def test_transact_on_records_gives_plan_the_stored_records_and_commits_wha
     await state.save_task(make_task(ULID2, status=TaskStatus.COMPLETED))
     seen: list[list[Task | None]] = []
 
-    def plan(stored: list[Task | None]):
+    def plan(stored: list[Task | None], cancelling: frozenset[ULID]):
         seen.append(stored)
 
         async def stage(pipe) -> None:
@@ -127,7 +127,7 @@ async def test_transact_on_records_writes_nothing_when_plan_declines(task_adapte
     """A plan that returns None commits nothing and the call reports it."""
     state, _ = task_adapter
 
-    assert await state.transact_on_records([ULID1], lambda stored: None) is False
+    assert await state.transact_on_records([ULID1], lambda stored, cancelling: None) is False
     assert await state.get_task(ULID1) is None
 
 
@@ -138,14 +138,14 @@ async def test_staged_scope_registration_commits_with_the_records(task_adapter):
     dag_run_id, scope_id = ULID(), ULID()
     member = make_task(ULID1, status=TaskStatus.UNSUBMITTED)
 
-    def plan(stored: list[Task | None]):
+    def plan(stored: list[Task | None], cancelling: frozenset[ULID]):
         async def stage(pipe) -> None:
             await state.stage_register_scope_tasks(pipe, dag_run_id, scope_id, [ULID1], registrant=ULID2)
             state.stage_save(pipe, member)
 
         return stage
 
-    assert await state.transact_on_records([ULID1], plan, dag_run_id=dag_run_id) is True
+    assert await state.transact_on_records([ULID1], plan, runs=[dag_run_id]) is True
 
     # Registered pending: its close finds it a member, and the registrant's mark means
     # the registrant is not reported as a terminal when it closes.
@@ -427,6 +427,89 @@ async def test_task_exists(task_adapter):
     )
     assert await state.task_exists(ULID1) is True
     assert await state.task_exists(ULID2) is False
+
+
+@pytest.mark.asyncio
+async def test_transact_on_records_gives_plan_the_runs_being_cancelled(task_adapter):
+    """``plan`` sees which of *runs* are marked cancelling, read under the same guard."""
+    state, submit = task_adapter
+    cancelling_run, other_run = ULID(), ULID()
+    for task_id, run in ((ULID2, cancelling_run), (ULID3, other_run)):
+        task = make_task(task_id)
+        task.dag_run_id = run
+        await submit.submit_task(task)
+    await state.mark_dag_run_cancelling(cancelling_run)
+    seen: list[frozenset[ULID]] = []
+
+    def plan(stored: list[Task | None], cancelling: frozenset[ULID]):
+        seen.append(cancelling)
+        return None
+
+    await state.transact_on_records([ULID1], plan, runs=[cancelling_run, other_run])
+
+    assert seen[-1] == frozenset([cancelling_run])
+
+
+# ── a record write never carries the heartbeat ────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True], ids=["insert", "update"])
+async def test_a_record_write_never_creates_a_heartbeat(task_adapter, existing):
+    """
+    The heartbeat is the lease, written only by the claim and the beats.
+
+    A record written with ``heartbeat_at`` set (a DLQ copy, an older read of the task, a
+    retry carrying its last attempt's beat) must not create or move it, whether the
+    write creates the record or updates it, and no read, the listing included, may
+    report the record's copy.
+    """
+    state, submit = task_adapter
+    task = make_task(ULID1, status=TaskStatus.SUBMITTED)
+    if existing:
+        await submit.submit_task(task)
+        task.heartbeat_at = FROZEN_TIME
+        await state.save_task(task)
+    else:
+        task.heartbeat_at = FROZEN_TIME
+        await submit.submit_task(task)
+
+    loaded = await state.get_task(ULID1)
+    assert loaded is not None
+    assert loaded.heartbeat_at is None
+    assert await state.get_active_tasks({"default"}) == []
+    (listed,) = await state.get_all_tasks(TaskPagination(queue="default"))
+    assert listed.heartbeat_at is None
+    (bulk,) = await state.get_tasks_bulk([ULID1])
+    assert bulk is not None
+    assert bulk.heartbeat_at is None
+
+
+@pytest.mark.asyncio
+async def test_a_saved_record_never_creates_a_heartbeat(task_adapter):
+    """The plain record write: a record created with ``heartbeat_at`` set holds no lease."""
+    state, _ = task_adapter
+    task = make_task(ULID1, status=TaskStatus.STARTED)
+    task.heartbeat_at = FROZEN_TIME
+    await state.save_task(task)
+
+    loaded = await state.get_task(ULID1)
+    assert loaded is not None
+    assert loaded.heartbeat_at is None
+    assert await state.get_active_tasks({"default"}) == []
+
+
+@pytest.mark.asyncio
+async def test_the_listing_reports_the_live_heartbeat(task_adapter):
+    """``get_all_tasks`` shows the lease, like ``get_task``."""
+    state, submit = task_adapter
+    task = make_task(ULID1, status=TaskStatus.SUBMITTED)
+    await submit.submit_task(task)
+    task.heartbeat_at = FROZEN_TIME
+    await state.update_task_heartbeat(task)
+
+    (listed,) = await state.get_all_tasks(TaskPagination(queue="default"))
+    assert listed.heartbeat_at == FROZEN_TIME
 
 
 # ── update_task_heartbeat ─────────────────────────────────────────────────────

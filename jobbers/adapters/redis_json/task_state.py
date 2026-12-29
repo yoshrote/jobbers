@@ -67,8 +67,15 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
     # -- Storage primitives --------------------------------------------------
 
     def pack(self, task: Task) -> str:
-        """Serialize a task to a JSON string (float timestamps for RediSearch, string ULIDs)."""
-        return json.dumps(_pack(task))
+        """
+        Serialize a task to a JSON string (float timestamps for RediSearch, string ULIDs).
+
+        The heartbeat is left out: the lease lives in the heartbeat set, so a record can
+        never carry a copy that outlives it.
+        """
+        doc = _pack(task)
+        doc.pop("heartbeat_at", None)
+        return json.dumps(doc)
 
     def unpack(self, task_id: ULID, data: str | dict[str, Any]) -> Task:
         """Deserialize a task from a JSON string or dict."""
@@ -196,8 +203,12 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
         )
         pipe = self.data_store.pipeline(transaction=False)
         for dag_id_bytes, _ in raw:
-            pipe.json().get(self.DAG_RUN_META(dag_run_id=ULID.from_bytes(dag_id_bytes)))
-        meta_docs = cast("list[dict[str, Any] | None]", await pipe.execute()) if raw else []
+            run_id = ULID.from_bytes(dag_id_bytes)
+            pipe.json().get(self.DAG_RUN_META(dag_run_id=run_id))
+            pipe.exists(self.DAG_RUN_CANCELLING(dag_run_id=run_id))
+        replies = await pipe.execute() if raw else []
+        meta_docs = cast("list[dict[str, Any] | None]", replies[::2])
+        cancelling = replies[1::2]
         summaries = [
             DAGRunSummary(
                 dag_run_id=ULID.from_bytes(dag_id_bytes),
@@ -207,12 +218,12 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
                 # afford to distinguish CANCELLING from CANCELLED cheaply.
                 status=(
                     DagRunStatus.CANCELLING
-                    if (meta or {}).get("cancelled_at") is not None
+                    if cancelled
                     else DagRunStatus((meta or {}).get("status", DagRunStatus.RUNNING.value))
                 ),
                 submitted_at=dt.datetime.fromtimestamp(score, dt.UTC),
             )
-            for (dag_id_bytes, score), meta in zip(raw, meta_docs, strict=True)
+            for (dag_id_bytes, score), meta, cancelled in zip(raw, meta_docs, cancelling, strict=True)
         ]
         return summaries, total
 
@@ -237,8 +248,7 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
             await self.data_store.json().get(self.DAG_RUN_META(dag_run_id=dag_run_id)),
         )
         status = DagRunStatus((meta or {}).get("status", DagRunStatus.RUNNING.value))
-        cancelled_at = (meta or {}).get("cancelled_at")
-        if cancelled_at is not None:
+        if await self.is_dag_run_cancelling(dag_run_id):
             # Once cancellation is requested, the raw "status" field (still being
             # written by record_dag_run_task_terminal's running/partial_failure/failed
             # recompute) is superseded here: a cancelled/cancelling run reports
@@ -255,22 +265,3 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
             submitted_at=submitted_at,
             task_ids=task_ids,
         )
-
-    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
-        """Idempotently record that cancellation was requested for this run (JSON.SET NX)."""
-        now = dt.datetime.now(dt.UTC).timestamp()
-        await self.data_store.json().set(
-            self.DAG_RUN_META(dag_run_id=dag_run_id), "$.cancelled_at", now, nx=True
-        )
-
-    async def is_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
-        """Cheap check: has cancellation been requested for this run."""
-        meta = cast(
-            "dict[str, Any] | None",
-            await self.data_store.json().get(self.DAG_RUN_META(dag_run_id=dag_run_id)),
-        )
-        return bool(meta and meta.get("cancelled_at") is not None)
-
-    async def clear_dag_run_cancellation(self, dag_run_id: ULID) -> None:
-        """Clear a previously-set cancellation marker (JSON.DEL). No-op if it wasn't set."""
-        await self.data_store.json().delete(self.DAG_RUN_META(dag_run_id=dag_run_id), "$.cancelled_at")

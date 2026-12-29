@@ -43,7 +43,7 @@ from jobbers.models.task_status import TaskStatus
 from jobbers.utils.sql_transaction import SQLTransactionBatch
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -66,7 +66,6 @@ def _task_to_row(task: Task) -> dict[str, Any]:
         "submitted_at": task.submitted_at,
         "retried_at": task.retried_at,
         "started_at": task.started_at,
-        "heartbeat_at": task.heartbeat_at,
         "completed_at": task.completed_at,
         "cron_id": str(task.cron_id) if task.cron_id is not None else None,
         "dag_run_id": str(task.dag_run_id) if task.dag_run_id is not None else None,
@@ -138,9 +137,10 @@ def _row_to_task(row: Any) -> Task:
 async def _upsert_task(session: AsyncSession, row: dict[str, Any]) -> None:
     """INSERT or UPDATE a task row by id."""
     task_id = row["id"]
-    # The heartbeat is a lease, written only by the heartbeat operations: a record write
-    # from an older copy of the task must not move it.
-    non_pk = {k: v for k, v in row.items() if k not in ("id", "heartbeat_at")}
+    # The heartbeat is a lease, written only by the heartbeat operations: ``_task_to_row``
+    # leaves it out, so neither half of the upsert can create or move one from a copy of
+    # the task (a DLQ entry, an older read).
+    non_pk = {k: v for k, v in row.items() if k != "id"}
     result = await session.execute(update(tasks).where(tasks.c.id == task_id).values(**non_pk))
     if result.rowcount == 0:  # type: ignore[attr-defined]
         await session.execute(insert(tasks).values(**row))
@@ -329,10 +329,13 @@ class SQLTaskState:
 
     async def read_for_watch(self, pipe: TransactionHandle, task_id: ULID) -> Task | None:
         """Read a task inside the batch transaction, locking the row on backends that support FOR UPDATE."""
+        return await self._read_in_batch(pipe, task_id, lock=self._use_for_update)
+
+    async def _read_in_batch(self, pipe: TransactionHandle, task_id: ULID, *, lock: bool) -> Task | None:
         assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
         session = await pipe._get_session()
         stmt = select(tasks).where(tasks.c.id == str(task_id))
-        if self._use_for_update:
+        if lock:
             stmt = stmt.with_for_update()
         try:
             result = await session.execute(stmt)
@@ -763,26 +766,46 @@ class SQLTaskState:
     async def transact_on_records(
         self,
         task_ids: list[ULID],
-        plan: Callable[[list[Task | None]], Callable[[TransactionHandle], Awaitable[None]] | None],
+        plan: Callable[
+            [list[Task | None], frozenset[ULID]], Callable[[TransactionHandle], Awaitable[None]] | None
+        ],
         *,
-        dag_run_id: ULID | None = None,
+        runs: Sequence[ULID] = (),
     ) -> bool:
-        """Lock the run's anchor row and the records, read them, and stage *plan*'s writes (see protocol)."""
+        """Lock the records, then the runs' rows, read them, and stage *plan*'s writes (see protocol)."""
         pipe = self.pipeline(transaction=True)
-        if dag_run_id is not None and self._use_for_update:
+        # Task rows first, in id order, as every status change locks its task row before
+        # ``dag_runs``: the opposite order deadlocks against it on Postgres.
+        by_id: dict[ULID, Task | None] = {}
+        for task_id in sorted(set(task_ids)):
+            by_id[task_id] = await self.read_for_watch(pipe, task_id)
+        cancelling: frozenset[ULID] = frozenset()
+        if runs:
             session = await pipe._get_session()
+            run_strs = sorted({str(r) for r in runs})
+            stmt = (
+                select(dag_runs.c.dag_run_id, dag_runs.c.cancelled_at)
+                .where(dag_runs.c.dag_run_id.in_(run_strs))
+                .order_by(dag_runs.c.dag_run_id)
+            )
+            if self._use_for_update:
+                stmt = stmt.with_for_update()
             try:
-                await session.execute(
-                    select(dag_runs.c.dag_run_id)
-                    .where(dag_runs.c.dag_run_id == str(dag_run_id))
-                    .with_for_update()
-                )
+                rows = (await session.execute(stmt)).all()
             except Exception:
                 await pipe.abort()
                 raise
-        stored = [await self.read_for_watch(pipe, t) for t in task_ids]
+            cancelling = frozenset(ULID.from_str(r.dag_run_id) for r in rows if r.cancelled_at is not None)
+            # An absent row could not be locked, and a creator holding a run row may have
+            # written it before we got the row: read it again. Unlocked, so no task row is
+            # locked after ``dag_runs``; nothing but another anchored creator writes a
+            # record this fresh, and the anchor now excludes those.
+            for task_id, task in by_id.items():
+                if task is None:
+                    by_id[task_id] = await self._read_in_batch(pipe, task_id, lock=False)
+        stored = [by_id[t] for t in task_ids]
         try:
-            stage = plan(stored)
+            stage = plan(stored, cancelling)
             if stage is not None:
                 await stage(pipe)
         except Exception:

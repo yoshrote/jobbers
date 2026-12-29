@@ -5,7 +5,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, get_args, get_origin, get_type_hints
 
 from opentelemetry import metrics
 from ulid import ULID
@@ -43,9 +43,6 @@ from jobbers.state_manager import (
 )
 from jobbers.utils.di import DependencyResolver
 from jobbers.utils.di import Depends as _Depends
-
-if TYPE_CHECKING:
-    from jobbers.protocols import TransactionHandle
 
 logger = logging.getLogger(__name__)
 
@@ -309,16 +306,7 @@ async def submit_router_choice(
             f"Router '{router.router}' selected a branch containing a fan-in but "
             f"task {parent.id} has no dag_run_id. Submit via submit_dag()."
         )
-    state = state_manager._atomic_state
-
-    async def init_branch_fan_ins(pipe: "TransactionHandle") -> None:
-        assert dag_run_id is not None  # noqa: S101 -- checked above
-        for key, ids in fan_ins.items():
-            state.stage_init_fan_in(pipe, dag_run_id, key, ids)
-
-    spawned = await state_manager.spawn(
-        [task], registrant=registrant, markers=markers, extra=init_branch_fan_ins if fan_ins else None
-    )
+    spawned = await state_manager.spawn([task], registrant=registrant, markers=markers, fan_ins=fan_ins)
     return None if spawned is None else task
 
 
