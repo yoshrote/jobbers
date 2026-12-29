@@ -170,17 +170,18 @@ async def test_a_spawn_acting_on_a_stale_absent_read_does_not_overwrite(state_ma
     popped.set_status(TaskStatus.STARTED)
     assert await sm.claim_task(popped)
 
-    real = sm.task_state.read_for_watch
+    real = sm.task_state._read_many_in_batch
     stale = True
 
-    async def _read_before_the_other_creator(pipe: Any, task_id: ULID) -> Task | None:
+    async def _read_before_the_other_creator(pipe: Any, task_ids: Any, *, lock: bool) -> dict:
         nonlocal stale
-        if stale and task_id == task.id:
+        found = await real(pipe, task_ids, lock=lock)
+        if stale and task.id in found:
             stale = False
-            return None  # the row was not there yet when this spawn read it
-        return await real(pipe, task_id)
+            found[task.id] = None  # the row was not there yet when this spawn read it
+        return found
 
-    monkeypatch.setattr(sm.task_state, "read_for_watch", _read_before_the_other_creator)
+    monkeypatch.setattr(sm.task_state, "_read_many_in_batch", _read_before_the_other_creator)
     created = await sm.spawn([task.model_copy(deep=True)], register=False)
 
     assert not stale  # the stale read was used once

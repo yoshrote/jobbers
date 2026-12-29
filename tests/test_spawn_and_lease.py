@@ -171,7 +171,7 @@ async def test_a_router_choice_does_not_reset_its_branchs_joins(state_manager_re
     ((join_key, members),) = collect_fan_in_keys(b_spec).items()
     reporter = sorted(members)[0]
 
-    real_bulk, real_watched = sm.task_state.get_tasks_bulk, sm._atomic_state.read_for_watch
+    real_bulk, real_watched = sm.task_state.get_tasks_bulk, sm._atomic_state.read_many_for_watch
     fired = False
 
     async def _compete() -> None:
@@ -180,7 +180,7 @@ async def test_a_router_choice_does_not_reset_its_branchs_joins(state_manager_re
             return
         fired = True
         monkeypatch.setattr(sm.task_state, "get_tasks_bulk", real_bulk)
-        monkeypatch.setattr(sm._atomic_state, "read_for_watch", real_watched)
+        monkeypatch.setattr(sm._atomic_state, "read_many_for_watch", real_watched)
         await TaskProcessor(sm).post_process(parent)  # submits B, initialising the join
         assert await sm.task_state.fan_in_complete(dag_run_id, join_key, reporter) == 1
 
@@ -190,14 +190,14 @@ async def test_a_router_choice_does_not_reset_its_branchs_joins(state_manager_re
             await _compete()
         return found
 
-    async def _watched(pipe: Any, task_id: ULID) -> Task | None:
-        found = await real_watched(pipe, task_id)
-        if task_id == b_spec.id:
+    async def _watched(pipe: Any, task_ids: list[ULID]) -> list[Task | None]:
+        found = await real_watched(pipe, task_ids)
+        if b_spec.id in task_ids:
             await _compete()
         return found
 
     monkeypatch.setattr(sm.task_state, "get_tasks_bulk", _bulk)
-    monkeypatch.setattr(sm._atomic_state, "read_for_watch", _watched)
+    monkeypatch.setattr(sm._atomic_state, "read_many_for_watch", _watched)
 
     await TaskProcessor(sm).post_process(parent)
 

@@ -144,6 +144,129 @@ def _row_to_task(row: Any) -> Task:
     return Task.model_validate(data)
 
 
+def _conflict_insert(session: AsyncSession) -> Callable[[Any], Any] | None:
+    """Return this database's ``insert`` with ``ON CONFLICT``, or None where there is none here."""
+    name = session.bind.dialect.name
+    if name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        return sqlite_insert
+    if name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        return pg_insert
+    return None
+
+
+async def _submit_rows(session: AsyncSession, task_list: list[Task], create_only: set[str]) -> None:
+    """
+    Write submitted tasks' records, queue entries and run membership: one statement per table.
+
+    The bulk form of ``_insert_new_task``/``_upsert_task``, the queue upsert and
+    ``_register_dag_run``. A record in *create_only* is inserted only if absent, and one
+    that exists raises ``TaskAlreadyExistsError``; the others are upserted. On a database
+    with no ``ON CONFLICT`` here it falls back to those, one task at a time.
+    """
+    if not task_list:
+        return
+    rows = [_task_to_row(t) for t in task_list]
+    upsert_insert = _conflict_insert(session)
+    if upsert_insert is None:
+        for task, row in zip(task_list, rows, strict=True):
+            if row["id"] in create_only:
+                await _insert_new_task(session, row)
+            else:
+                await _upsert_task(session, row)
+            await _enqueue_row(session, task)
+            if task.submitted_at is not None:
+                await _register_dag_run(session, task)
+        return
+    create = [r for r in rows if r["id"] in create_only]
+    upsert = [r for r in rows if r["id"] not in create_only]
+    if create:
+        ins = upsert_insert(tasks)
+        stmt = ins.on_conflict_do_nothing(index_elements=[tasks.c.id]).returning(tasks.c.id)
+        written = {r.id for r in (await session.execute(stmt, create)).all()}
+        for r in create:
+            if r["id"] not in written:
+                raise TaskAlreadyExistsError(ULID.from_str(r["id"]))
+    if upsert:
+        ins = upsert_insert(tasks)
+        # The heartbeat is not in the row (``_task_to_row``), so no half of this moves it.
+        stmt = ins.on_conflict_do_update(
+            index_elements=[tasks.c.id], set_={k: ins.excluded[k] for k in upsert[0] if k != "id"}
+        )
+        await session.execute(stmt, upsert)
+    ins = upsert_insert(task_queue)
+    await session.execute(
+        ins.on_conflict_do_update(
+            index_elements=[task_queue.c.task_id],
+            set_={"queue": ins.excluded.queue, "submitted_at": ins.excluded.submitted_at},
+        ),
+        [
+            {
+                "task_id": str(t.id),
+                "queue": t.queue,
+                "submitted_at": t.submitted_at or dt.datetime.now(dt.UTC),
+            }
+            for t in task_list
+        ],
+    )
+    await _register_dag_runs(session, [t for t in task_list if t.submitted_at is not None])
+
+
+async def _register_dag_runs(session: AsyncSession, task_list: list[Task]) -> None:
+    """Register each task in its DAG run: the bulk form of ``_register_dag_run``."""
+    members = [t for t in task_list if t.dag_run_id is not None]
+    if not members:
+        return
+    upsert_insert = _conflict_insert(session)
+    if upsert_insert is None:
+        for t in members:
+            await _register_dag_run(session, t)
+        return
+    runs: dict[str, Task] = {}
+    for t in members:
+        runs.setdefault(str(t.dag_run_id), t)
+    ins = upsert_insert(dag_runs)
+    await session.execute(
+        ins.on_conflict_do_nothing(index_elements=[dag_runs.c.dag_run_id]),
+        [
+            {
+                "dag_run_id": run_id,
+                "submitted_at": t.submitted_at,
+                "name": t.dag_run_name or "",
+                "status": DagRunStatus.RUNNING.value,
+                "completed_count": 0,
+                "failed_count": 0,
+            }
+            for run_id, t in runs.items()
+        ],
+    )
+    ins = upsert_insert(dag_run_pending)
+    # A task submitted again after it closed (a resumed or resubmitted one) is pending again.
+    await session.execute(
+        ins.on_conflict_do_update(
+            index_elements=[dag_run_pending.c.dag_run_id, dag_run_pending.c.task_id], set_={"closed": False}
+        ),
+        [{"dag_run_id": str(t.dag_run_id), "task_id": str(t.id), "closed": False} for t in members],
+    )
+
+
+async def _enqueue_row(session: AsyncSession, task: Task) -> None:
+    """Insert or update the task's ``task_queue`` row."""
+    submitted_at = task.submitted_at or dt.datetime.now(dt.UTC)
+    result = await session.execute(
+        update(task_queue)
+        .where(task_queue.c.task_id == str(task.id))
+        .values(queue=task.queue, submitted_at=submitted_at)
+    )
+    if result.rowcount == 0:  # type: ignore[attr-defined]
+        await session.execute(
+            insert(task_queue).values(task_id=str(task.id), queue=task.queue, submitted_at=submitted_at)
+        )
+
+
 async def _register_dag_run(session: AsyncSession, task: Task) -> None:
     """
     Register the task's DAG run in ``dag_runs`` and its pending entry, if it isn't already tracked.
@@ -257,22 +380,12 @@ class SQLTaskState:
 
     def _stage_enqueue(self, pipe: SQLTransactionBatch, task: Task) -> None:
         """Stage an INSERT-or-UPDATE in task_queue."""
-        task_id_str = str(task.id)
-        queue_name = task.queue
-        submitted_at = task.submitted_at or dt.datetime.now(dt.UTC)
+        queued = task.model_copy()
+        if queued.submitted_at is None:
+            queued.submitted_at = dt.datetime.now(dt.UTC)
 
         async def _enqueue(s: AsyncSession) -> None:
-            result = await s.execute(
-                update(task_queue)
-                .where(task_queue.c.task_id == task_id_str)
-                .values(queue=queue_name, submitted_at=submitted_at)
-            )
-            if result.rowcount == 0:  # type: ignore[attr-defined]
-                await s.execute(
-                    insert(task_queue).values(
-                        task_id=task_id_str, queue=queue_name, submitted_at=submitted_at
-                    )
-                )
+            await _enqueue_row(s, queued)
 
         pipe.add_op(_enqueue)
 
@@ -291,11 +404,23 @@ class SQLTaskState:
             self.stage_forget_dag_run_task_outcomes(pipe, task.dag_run_id, [task.id])
 
     def stage_submit_task(self, pipe: TransactionHandle, task: Task) -> None:
-        """Stage a save + enqueue in task_queue + DAG-run registration."""
+        """
+        Stage a save + enqueue in task_queue + DAG-run registration.
+
+        Back-to-back submits (a spawn's fresh tasks, a fan-out's arms) merge into one op of
+        one statement per table (``_submit_rows``), not three or four per task.
+        """
         assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
-        self.stage_save(pipe, task)
-        self._stage_enqueue(pipe, task)
-        self.stage_register_dag_run(pipe, task)
+        batch = pipe
+
+        async def _submit_all(s: AsyncSession, items: list[Task]) -> list[object]:
+            await _submit_rows(s, items, batch.create_only)
+            # One result per op this stands for: save, enqueue, and registration if any.
+            return [None] * sum(
+                3 if t.dag_run_id is not None and t.submitted_at is not None else 2 for t in items
+            )
+
+        pipe.add_mergeable("submit", task.model_copy(), _submit_all)
 
     def stage_register_dag_run(self, pipe: TransactionHandle, task: Task) -> None:
         """Stage the task's DAG-run registration (run row, pending membership) onto *pipe*."""
@@ -305,7 +430,7 @@ class SQLTaskState:
         registered = task.model_copy()
 
         async def _register(s: AsyncSession) -> None:
-            await _register_dag_run(s, registered)
+            await _register_dag_runs(s, [registered])
 
         pipe.add_op(_register)
 
@@ -372,6 +497,29 @@ class SQLTaskState:
     async def read_for_watch(self, pipe: TransactionHandle, task_id: ULID) -> Task | None:
         """Read a task inside the batch transaction, locking the row on backends that support FOR UPDATE."""
         return await self._read_in_batch(pipe, task_id, lock=self._use_for_update)
+
+    async def _read_many_in_batch(
+        self, pipe: TransactionHandle, task_ids: Sequence[ULID], *, lock: bool
+    ) -> dict[ULID, Task | None]:
+        """
+        Read the tasks in *pipe*'s transaction, one query per 500 ids, in id order.
+
+        Locked (``FOR UPDATE``) where the backend has it, in id order, the order every
+        writer takes task rows in. Every id is a key of the result; an absent one maps to None.
+        """
+        assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
+        session = await pipe._get_session()
+        ids = sorted(set(task_ids))
+        found: dict[ULID, Task | None] = dict.fromkeys(ids)
+        for start in range(0, len(ids), 500):
+            chunk = [str(t) for t in ids[start : start + 500]]
+            stmt = select(tasks).where(tasks.c.id.in_(chunk)).order_by(tasks.c.id)
+            if lock:
+                stmt = stmt.with_for_update()
+            for row in (await session.execute(stmt)).all():
+                task = _row_to_task(row)
+                found[task.id] = task
+        return found
 
     async def _read_in_batch(self, pipe: TransactionHandle, task_id: ULID, *, lock: bool) -> Task | None:
         assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
@@ -873,9 +1021,7 @@ class SQLTaskState:
     ) -> bool:
         # Task rows first, in id order, as every status change locks its task row before
         # ``dag_runs``: the opposite order deadlocks against it on Postgres.
-        by_id: dict[ULID, Task | None] = {}
-        for task_id in sorted(set(task_ids)):
-            by_id[task_id] = await self.read_for_watch(pipe, task_id)
+        by_id = await self._read_many_in_batch(pipe, task_ids, lock=self._use_for_update)
         cancelling: frozenset[ULID] = frozenset()
         if runs:
             session = await pipe._get_session()
@@ -893,9 +1039,9 @@ class SQLTaskState:
             # written it before we got the row: read it again. Unlocked, so no task row is
             # locked after ``dag_runs``; nothing but another anchored creator writes a
             # record this fresh, and the anchor now excludes those.
-            for task_id, task in by_id.items():
-                if task is None:
-                    by_id[task_id] = await self._read_in_batch(pipe, task_id, lock=False)
+            absent = [t for t, task in by_id.items() if task is None]
+            if absent:
+                by_id.update(await self._read_many_in_batch(pipe, absent, lock=False))
         stored = [by_id[t] for t in task_ids]
         # The plan decides from these reads, so its writes are held to them: a record read
         # as absent is created by an insert, which fails if another writer got there first.
@@ -1378,17 +1524,20 @@ class SQLTaskState:
         """
         Record (*mode* ``failed``/``completed``) or forget (``forget``) per-task outcomes.
 
-        The run's ``failed_count``/``completed_count`` are rewritten from the outcome rows
-        and its status recomputed, but only when a row changed: recording an outcome twice
-        is a no-op. The run's ``dag_runs`` row is locked first, as in ``_close_in_session``,
+        The run's ``failed_count``/``completed_count`` move by what changed (so a write
+        costs the same however large the run) and its status is recomputed, but only when
+        a row changed: recording an outcome twice is a no-op. The run's ``dag_runs`` row is locked first, as in ``_close_in_session``,
         so concurrent writers for one run serialise and each counts the other's rows. A
         missing run (already swept) is a no-op.
         """
         dag_run_id_str = str(dag_run_id)
-        lock_stmt = select(dag_runs.c.dag_run_id).where(dag_runs.c.dag_run_id == dag_run_id_str)
+        lock_stmt = select(dag_runs.c.failed_count, dag_runs.c.completed_count).where(
+            dag_runs.c.dag_run_id == dag_run_id_str
+        )
         if self._use_for_update:
             lock_stmt = lock_stmt.with_for_update()
-        if (await session.execute(lock_stmt)).first() is None:
+        run_row = (await session.execute(lock_stmt)).first()
+        if run_row is None:
             return
         ids = [str(t) for t in task_ids]
         existing = {
@@ -1421,14 +1570,18 @@ class SQLTaskState:
                 insert(dag_run_outcomes),
                 [{"dag_run_id": dag_run_id_str, "task_id": t, "outcome": mode} for t in changed],
             )
-        rows = await session.execute(
-            select(dag_run_outcomes.c.outcome, func.count())
-            .where(dag_run_outcomes.c.dag_run_id == dag_run_id_str)
-            .group_by(dag_run_outcomes.c.outcome)
-        )
-        counts: dict[str, int] = {outcome: int(n) for outcome, n in rows.all()}
-        failed = int(counts.get("failed", 0))
-        completed = int(counts.get("completed", 0))
+        # The counts move by exactly what this write changed: each changed task leaves its
+        # old outcome (if any) and takes the new one (none, to forget). The run's row is
+        # locked above, so no other outcome write lands between the read and this, and
+        # the stored counts stay equal to a recount of the outcome rows. Recounting them
+        # here instead read every outcome of the run on every write: n^2 rows for a run of n.
+        new = None if mode == "forget" else mode
+        failed = int(run_row.failed_count or 0)
+        completed = int(run_row.completed_count or 0)
+        for t in changed:
+            old = existing.get(t)
+            failed += (new == "failed") - (old == "failed")
+            completed += (new == "completed") - (old == "completed")
         if failed == 0:
             status = DagRunStatus.RUNNING
         else:

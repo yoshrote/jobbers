@@ -65,6 +65,9 @@ class RedisTaskState(SharedTaskAdapterMixin):
     async def _load_raw_watch(self, pipe: Pipeline, key: str) -> bytes | None:
         return cast("bytes | None", await pipe.get(key))
 
+    async def _load_raw_watch_many(self, pipe: Pipeline, keys: list[str]) -> list[Any]:
+        return list(await pipe.mget(keys)) if keys else []
+
     def _stage_store(self, pipe: Pipeline, key: str, task: Task) -> None:
         pipe.set(key, self.pack(task))
 

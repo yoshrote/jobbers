@@ -9,6 +9,11 @@ Like a Redis pipeline, ``execute()`` returns one result per staged op, in stagin
 order. Most ops return ``None``; an op whose caller needs a value back (the staged
 ``close_dag_run_task``'s remaining count) returns it.
 
+Ops staged with ``add_mergeable`` under one kind, back to back, run as one op over all
+their items (a bulk ``INSERT`` instead of one statement per task), in the place of the
+first: nothing staged between them, so nothing else moves relative to them. A merged op
+returns one result per op it stands for, so the results keep their shape.
+
 Usage::
 
     batch = SQLTransactionBatch(session_factory)
@@ -19,12 +24,28 @@ Usage::
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+class _MergedOp:
+    """Consecutive ``add_mergeable`` items of one kind, run together."""
+
+    def __init__(
+        self,
+        kind: str,
+        run: Callable[[AsyncSession, list[Any]], Awaitable[list[object]]],
+    ) -> None:
+        self.kind = kind
+        self.run = run
+        self.items: list[Any] = []
+
+    async def __call__(self, session: AsyncSession) -> list[object]:
+        return await self.run(session, self.items)
 
 
 class SQLTransactionBatch:
@@ -57,13 +78,34 @@ class SQLTransactionBatch:
         """Append a coroutine-returning callable to the batch; its return value is its result."""
         self._ops.append(op)
 
+    def add_mergeable(
+        self,
+        kind: str,
+        item: Any,
+        run: Callable[[AsyncSession, list[Any]], Awaitable[list[object]]],
+    ) -> None:
+        """
+        Stage *item*; back-to-back items of one *kind* run as one op, ``run(session, items)``.
+
+        *run* returns one result per op the items stand for (see the module docstring).
+        """
+        last = self._ops[-1] if self._ops else None
+        if not (isinstance(last, _MergedOp) and last.kind == kind):
+            last = _MergedOp(kind, run)
+            self._ops.append(last)
+        last.items.append(item)
+
     async def execute(self) -> list[object]:
         """Run all staged operations in order and commit; rollback on any error. Returns each op's result."""
         session = await self._get_session()
         results: list[object] = []
         try:
             for op in self._ops:
-                results.append(await op(session))
+                result = await op(session)
+                if isinstance(op, _MergedOp):
+                    results.extend(cast("list[object]", result))
+                else:
+                    results.append(result)
             await session.commit()
         except Exception:
             await session.rollback()

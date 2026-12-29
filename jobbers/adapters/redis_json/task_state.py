@@ -88,6 +88,10 @@ class RedisJSONTaskState(SharedTaskAdapterMixin):
     async def _load_raw_watch(self, pipe: Pipeline, key: str) -> dict[str, Any] | None:
         return cast("dict[str, Any] | None", await pipe.json().get(key))
 
+    async def _load_raw_watch_many(self, pipe: Pipeline, keys: list[str]) -> list[Any]:
+        # The root path returns each document as JSON.GET does (None for a missing key).
+        return list(await pipe.json().mget(keys, ".")) if keys else []
+
     def _stage_store(self, pipe: Pipeline, key: str, task: Task) -> None:
         pipe.json().set(key, "$", json.loads(self.pack(task)))
 

@@ -105,6 +105,16 @@ Index("idx_tasks_name_status", tasks.c.name, tasks.c.status)
 Index("idx_tasks_dag_run_id", tasks.c.dag_run_id)
 Index("idx_tasks_queue_heartbeat", tasks.c.queue, tasks.c.heartbeat_at)
 Index("idx_tasks_status_completed", tasks.c.status, tasks.c.completed_at)
+# The Cleaner's frozen-continuation check: the few tasks still flagged, not every
+# retained completed task (which is all (status, completed_at) narrows it to).
+# Two equality columns before the range, so a planner without statistics (SQLite)
+# always ranks it above idx_tasks_status_completed rather than tying with it.
+Index(
+    "idx_tasks_continuation_pending",
+    tasks.c.continuation_pending,
+    tasks.c.status,
+    tasks.c.completed_at,
+)
 
 task_queue = Table(
     "task_queue",

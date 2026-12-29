@@ -14,7 +14,7 @@ Section 3 — RedisDeadQueue edge case (``msgpack_dead_queue`` fixture).
 
 import datetime as dt
 import json
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from ulid import ULID
@@ -1010,19 +1010,34 @@ async def test_clean_orphaned_entries_preserves_concurrently_added_valid_member(
 
 
 async def _write_during_first_read(state, task_id, write):
-    """Patch ``read_for_watch`` so another client's *write* lands after the first read."""
-    original = state.read_for_watch
+    """Patch the WATCHed reads so another client's *write* lands after the first read."""
+    original, original_many = state.read_for_watch, state.read_many_for_watch
     calls = 0
 
-    async def read(pipe, tid):
+    async def _after_read() -> None:
         nonlocal calls
-        current = await original(pipe, tid)
         calls += 1
         if calls == 1:
             await write()
+
+    async def read(pipe, tid):
+        current = await original(pipe, tid)
+        await _after_read()
         return current
 
-    return patch.object(state, "read_for_watch", side_effect=read), lambda: calls
+    async def read_many(pipe, tids):
+        current = await original_many(pipe, tids)
+        await _after_read()
+        return current
+
+    return (
+        patch.multiple(
+            state,
+            read_for_watch=AsyncMock(side_effect=read),
+            read_many_for_watch=AsyncMock(side_effect=read_many),
+        ),
+        lambda: calls,
+    )
 
 
 @pytest.mark.asyncio
@@ -1083,7 +1098,8 @@ async def test_transact_on_records_replans_from_a_fresh_read_after_a_concurrent_
     with patcher:
         assert await state.transact_on_records([ULID1, ULID2], plan) is True
 
-    # The write landed after the WATCH: the first EXEC aborted and plan ran again.
-    assert plans == [[None, TaskStatus.SUBMITTED], [None, TaskStatus.SUBMITTED]]
+    # The write landed after the WATCHed read (one round trip for both records): the first
+    # plan decided from the stale read, its EXEC aborted, and plan ran again on the fresh one.
+    assert plans == [[None, None], [None, TaskStatus.SUBMITTED]]
     assert (await state.get_task(ULID2)).status == TaskStatus.SUBMITTED
-    assert calls() > 2  # the first attempt read both records, then reran
+    assert calls() == 2  # one read per attempt

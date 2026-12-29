@@ -91,6 +91,11 @@ class SharedTaskAdapterMixin(ABC):
     # get_unqueued_submitted_tasks finds those for the Cleaner. Kept by stage_save, the
     # submit scripts (as their last KEY) and every delete.
     TASK_SUBMITTED_IDX = "task-submitted-idx:{queue}".format
+    # DAG tasks whose continuation is pending, scored by completed_at: the frozen-continuation
+    # check reads this, not every run's pending set. Written by stage_save, the one write that
+    # sets or clears the flag; a member whose record no longer qualifies (deleted, cleared by a
+    # path that does not index) is skipped and dropped by the reader.
+    CONTINUATION_PENDING_IDX = "continuation-pending-idx"
     QUEUE_RATE_LIMITER = "rate-limiter:{queue}".format
     DLQ_MISSING_DATA = "dlq-missing-data"
     # Per-DAG-run structures — flat key count regardless of task count or fan-out nesting depth.
@@ -432,6 +437,10 @@ return 1
             p.zadd(self.TASK_SUBMITTED_IDX(queue=task.queue), {bytes(task.id): task.submitted_at.timestamp()})
         else:
             p.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
+        if task.continuation_pending and task.dag_run_id is not None and task.completed_at is not None:
+            p.zadd(self.CONTINUATION_PENDING_IDX, {bytes(task.id): task.completed_at.timestamp()})
+        else:
+            p.zrem(self.CONTINUATION_PENDING_IDX, bytes(task.id))
 
     async def get_task(self, task_id: ULID) -> Task | None:
         raw_data = await self._load_raw(self.TASK_DETAILS(task_id=task_id))
@@ -447,6 +456,15 @@ return 1
             None if heartbeat_score is None else dt.datetime.fromtimestamp(heartbeat_score, dt.UTC)
         )
         return task
+
+    async def _load_raw_watch_many(self, pipe: Pipeline, keys: list[str]) -> list[Any]:
+        """Read several records under WATCH; backends override this with one round trip."""
+        return [await self._load_raw_watch(pipe, key) for key in keys]
+
+    async def read_many_for_watch(self, pipe: TransactionHandle, task_ids: list[ULID]) -> list[Task | None]:
+        """Read the tasks via a WATCH pipeline, in the order given (one round trip on both backends)."""
+        raws = await self._load_raw_watch_many(pipe, [self.TASK_DETAILS(task_id=t) for t in task_ids])  # type: ignore[arg-type]
+        return [self.unpack(t, raw) if raw else None for t, raw in zip(task_ids, raws, strict=True)]
 
     async def read_for_watch(self, pipe: TransactionHandle, task_id: ULID) -> Task | None:
         """Read task data via a WATCH pipeline."""
@@ -535,7 +553,7 @@ return 1
         flags = {r: self.DAG_RUN_CANCELLING(dag_run_id=r) for r in runs}
 
         async def watched(pipe: Pipeline) -> Callable[[Pipeline], Awaitable[None]] | None:
-            stored = [await self.read_for_watch(pipe, t) for t in task_ids]
+            stored = await self.read_many_for_watch(pipe, task_ids)
             cancelling = frozenset([r for r, key in flags.items() if await pipe.exists(key)])
             return plan(stored, cancelling)
 
@@ -837,35 +855,33 @@ return 1
         """
         Return DAG tasks whose post-processing never finished (see TaskStateProtocol).
 
-        There is no status index here, so candidates come from the runs' pending sets: a
-        task whose post-processing has not finished has not closed out of its run.
+        Candidates come from ``CONTINUATION_PENDING_IDX``, scored by ``completed_at``, so a
+        pass reads only tasks flagged before the cutoff, never the retained history. Each is
+        checked against its record, which decides; a member whose record is gone or no
+        longer flagged is dropped from the index.
         """
-        raw_runs = cast("list[bytes]", await self.data_store.zrange(self.DAG_RUNS, 0, -1))
-        run_ids: list[ULID] = []
-        for raw in raw_runs:
-            try:
-                run_ids.append(ULID.from_bytes(raw))
-            except ValueError:
-                continue  # malformed index entry; clean_dag_runs removes it
+        raw_ids = cast(
+            "list[bytes]",
+            await self.data_store.zrange(
+                self.CONTINUATION_PENDING_IDX, "-inf", f"({completed_before.timestamp()}", byscore=True
+            ),
+        )
         frozen: list[Task] = []
-        for start in range(0, len(run_ids), 500):
-            read = self.data_store.pipeline(transaction=False)
-            for dag_run_id in run_ids[start : start + 500]:
-                read.smembers(self.DAG_RUN_PENDING(dag_run_id=dag_run_id))
-            pending = [ULID.from_bytes(b) for members in await read.execute() for b in members]
-            if not pending:
-                continue
-            for task_id, raw in zip(pending, await self._fetch_task_data_bulk(pending), strict=True):
-                if not raw:
-                    continue
-                task = self._decode_task(task_id, raw)
-                if (
+        for start in range(0, len(raw_ids), 500):
+            ids = [ULID.from_bytes(b) for b in raw_ids[start : start + 500]]
+            stale: list[bytes] = []
+            for task_id, raw in zip(ids, await self._fetch_task_data_bulk(ids), strict=True):
+                task = self._decode_task(task_id, raw) if raw else None
+                if task is None or not task.continuation_pending or task.dag_run_id is None:
+                    stale.append(bytes(task_id))
+                elif (
                     task.status == TaskStatus.COMPLETED
-                    and task.continuation_pending
                     and task.completed_at is not None
                     and task.completed_at < completed_before
                 ):
                     frozen.append(task)
+            if stale:
+                await self.data_store.zrem(self.CONTINUATION_PENDING_IDX, *stale)
         return frozen
 
     # KEYS: submitted index, queue. ARGV: cutoff. The SUBMITTED tasks submitted before the
