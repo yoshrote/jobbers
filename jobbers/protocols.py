@@ -188,6 +188,17 @@ class TaskSubmitProtocol(Protocol):  # pragma: no cover
     deployment (e.g. SQL state + Redis queue), a separate adapter can be supplied.
     """
 
+    @property
+    def backend_key(self) -> str:
+        """
+        Stable string identifying the datastore connection (see ``TaskStateProtocol.backend_key``).
+
+        Equal to the task state's key when both write through the same connection: only
+        then does StateManager stage queue writes into the task state's transaction.
+        Otherwise the task records are committed first and the queue written after.
+        """
+        ...
+
     async def submit_task(self, task: Task) -> bool:
         """Persist the task blob and enqueue it atomically.  Returns True on success."""
         ...
@@ -201,8 +212,9 @@ class TaskSubmitProtocol(Protocol):  # pragma: no cover
         blob and is not gated on the blob's absence, so it is safe to call both for a
         brand-new submission (immediately after saving) and for re-enqueueing a task that
         was already submitted before (e.g. requeue after cancellation, or DLQ resubmission).
-        Used by ``StateManager`` only in saga mode — the atomic pipeline mode instead stages
-        the equivalent ZADD via ``AtomicTaskStateProtocol.stage_submit_task``/``stage_requeue``.
+        Used by ``StateManager`` only when the queue does not share the task state's
+        transaction (another connection, or ``force_saga``); otherwise it stages the
+        equivalent write via ``AtomicTaskStateProtocol.stage_submit_task``/``stage_requeue``.
         """
         ...
 
@@ -286,32 +298,6 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         ...
 
     async def get_all_tasks(self, pagination: TaskPagination) -> list[Task]: ...
-
-    async def compare_and_set_status(self, task_id: ULID, expected: TaskStatus, new: TaskStatus) -> bool:
-        """
-        Atomically transition task status only if the current status equals ``expected``.
-
-        Returns True if the transition was applied, False if the current status did not
-        match (e.g. concurrent cancellation changed it first).
-
-        Redis: implemented via WATCH/MULTI on the task key.
-        SQL: implemented via ``UPDATE ... WHERE status = ? RETURNING status``.
-        """
-        ...
-
-    async def save_task_if_status(self, task: Task, expected: TaskStatus) -> bool:
-        """
-        Persist ``task`` exactly as given only if the *stored* task's status equals ``expected``.
-
-        Unlike ``compare_and_set_status``, which re-reads the stored task and flips only
-        its status, this persists the caller-supplied ``task`` object in full. Returns
-        False -- the write is dropped -- if the stored status has already moved on (e.g.
-        the Cleaner marked it STALLED while this worker was still computing a result).
-
-        Redis: implemented via WATCH/MULTI on the task key.
-        SQL: implemented via ``UPDATE ... WHERE id = ? AND status = ?``.
-        """
-        ...
 
     # Heartbeat
     async def update_task_heartbeat(self, task: Task) -> None: ...
@@ -604,9 +590,11 @@ class TaskSchedulerProtocol(Protocol):  # pragma: no cover
 
 
 # ---------------------------------------------------------------------------
-# Atomic sub-protocols — extend the base protocols with Redis pipeline staging.
-# StateManager uses these when all adapters share the same backend, enabling
-# MULTI/EXEC atomicity instead of saga-style coordination.
+# Atomic sub-protocols — extend the base protocols with transaction staging.
+# The task state must implement AtomicTaskStateProtocol and AtomicDagRunProtocol:
+# its own tables are always written in one transaction. Every other store (queue,
+# scheduler, DLQ, cron) joins that transaction only when it shares the task state's
+# datastore connection (equal backend_key); otherwise it is written after the commit.
 # ---------------------------------------------------------------------------
 
 
@@ -617,9 +605,21 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
     def pipeline(self, transaction: bool = True) -> TransactionHandle: ...
 
     def stage_save(self, pipe: TransactionHandle, task: Task) -> None: ...
-    def stage_requeue(self, pipe: TransactionHandle, task: Task) -> None: ...
-    def stage_submit_task(self, pipe: TransactionHandle, task: Task) -> None: ...
+    def stage_requeue(self, pipe: TransactionHandle, task: Task) -> None:
+        """Stage the save, the queue entry and the run-outcome forget (a task back in its queue runs again)."""
+        ...
+
+    def stage_submit_task(self, pipe: TransactionHandle, task: Task) -> None:
+        """Stage the save, the queue entry and the DAG-run registration of a first submit."""
+        ...
+
     def stage_remove_from_queue(self, pipe: TransactionHandle, task: Task) -> None: ...
+    def stage_forget_dag_run_task_outcomes(
+        self, pipe: TransactionHandle, dag_run_id: ULID, task_ids: list[ULID]
+    ) -> None:
+        """Stage ``forget_dag_run_task_outcomes`` onto *pipe* (no execute)."""
+        ...
+
     def stage_remove_heartbeat(self, pipe: TransactionHandle, task: Task) -> None: ...
     def stage_reopen_scope_task(
         self, pipe: TransactionHandle, dag_run_id: ULID, scope_id: ULID, task_id: ULID
@@ -646,9 +646,13 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         """Stage ``init_fanout`` onto *pipe*, so a fan-out is recorded in the same transaction as its arms."""
         ...
 
-    async def submit_tasks_if_new(self, tasks: list[Task]) -> list[Task]:
+    async def submit_tasks_if_new(self, tasks: list[Task], *, enqueue: bool = True) -> list[Task]:
         """
         Submit, in one transaction, each of *tasks* whose stored record is absent or ``UNSUBMITTED``.
+
+        *enqueue* False saves the records (``SUBMITTED``) without their queue entries, for
+        a queue that does not share this transaction: the caller enqueues the returned
+        tasks after the commit.
 
         Every other task is left exactly as stored: it was already submitted, and may have
         run. Returns the tasks it submitted (set to ``SUBMITTED``). This is what makes a
@@ -663,23 +667,6 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         """
         ...
 
-    async def atomic_dispatch_scheduled(
-        self,
-        task: Task,
-        stage_extra: Callable[[TransactionHandle], None],
-    ) -> bool:
-        """
-        Atomically transition a SCHEDULED task to SUBMITTED.
-
-        Reads the current task state, verifies it is not cancelled or missing, sets
-        status to SUBMITTED, stages a requeue, and calls stage_extra(pipe) for any
-        additional staged operations before committing.
-
-        Returns True if dispatched, False if the task was not found or already cancelled.
-        Locking strategy: WATCH/MULTI (Redis) or SELECT FOR UPDATE (SQL).
-        """
-        ...
-
     async def atomic_save_if_status(
         self,
         task: Task,
@@ -689,7 +676,7 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         require: Callable[[Task], bool] | None = None,
     ) -> bool:
         """
-        Apply the same guard as ``save_task_if_status``, plus a same-transaction extra staged op.
+        Save *task* only if its stored status is still ``expected``, with extra staged ops.
 
         Reads the stored task under lock; if its status matches ``expected`` and
         ``require`` (if given) accepts the stored task, stages the caller-supplied

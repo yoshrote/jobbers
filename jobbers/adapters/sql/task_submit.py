@@ -122,6 +122,11 @@ class SQLTaskSubmit:
                 task_row = task_result.first()
                 return _row_to_task(task_row) if task_row is not None else None
 
+    @property
+    def backend_key(self) -> str:
+        """Same key as ``SQLTaskState`` on this database: its DSN, or the session factory."""
+        return self._dsn or str(id(self._sf))
+
     async def enqueue(self, task: Task) -> None:
         """
         Add an already-persisted task's ID to its queue (saga-safe re-enqueue).

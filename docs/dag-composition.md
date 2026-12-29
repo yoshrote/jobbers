@@ -488,4 +488,4 @@ For fan-in collectors (static or dynamic), `parent_results()` returns a `dict[UL
 
 ### SQL Task State and Optimistic Dispatch
 
-`SQLTaskState` implements the full atomic protocol with `SELECT ... FOR UPDATE` in place of Redis's WATCH/MULTI, so an all-SQL deployment dispatches scheduled tasks atomically too. Saga mode (sequential writes, reconciled by the Cleaner) applies only when the task state, scheduler and DLQ backends cannot share a transaction.
+`SQLTaskState` implements the full atomic protocol with `SELECT ... FOR UPDATE` in place of Redis's WATCH/MULTI, so an all-SQL deployment dispatches scheduled tasks atomically too. Saga mode (writes after the task state's commit, reconciled by the Cleaner) applies only to a queue, scheduler or DLQ that cannot share the task state's transaction.

@@ -431,7 +431,7 @@ async def test_mark_task_stale_drops_write_when_task_resolved_during_race_window
     completed = Task(
         id=ULID1, name="my_task", queue="default", status=TaskStatus.COMPLETED, results={"ok": True}
     )
-    worker_applied = await state_manager_real_ta.task_state.save_task_if_status(completed, TaskStatus.STARTED)
+    worker_applied = await state_manager_real_ta.transition(completed, expected=TaskStatus.STARTED)
     assert worker_applied is True
 
     applied = await state_manager_real_ta._mark_task_stale(
@@ -826,51 +826,6 @@ async def test_finalize_dag_run_task_stuck_status_records_but_never_closes(state
     assert await state_manager_real_ta.close_dag_run_task(dag_run_id, ULID1) == 0
 
 
-@pytest.mark.asyncio
-async def test_finalize_dag_run_task_sequential_fallback_matches_pipelined_result(state_manager_real_ta):
-    """
-    Sequential fallback (no AtomicDagRunProtocol) reaches the same end state as the pipelined path.
-
-    With _atomic_dag_run forced off, finalize_dag_run_task falls back to two
-    sequential calls: record_dag_run_task_terminal then close_dag_run_task_and_sweep.
-    """
-    state_manager_real_ta._atomic_dag_run = None
-
-    dag_run_id = ULID()
-    task_a = Task(
-        id=ULID1,
-        name="my_task",
-        version=1,
-        status=TaskStatus.COMPLETED,
-        queue="default",
-        dag_run_id=dag_run_id,
-        submitted_at=FROZEN_TIME,
-    )
-    task_b = Task(
-        id=ULID2,
-        name="my_task",
-        version=1,
-        status=TaskStatus.COMPLETED,
-        queue="default",
-        dag_run_id=dag_run_id,
-        submitted_at=FROZEN_TIME,
-    )
-    await state_manager_real_ta.task_submit.submit_task(task=task_a)
-    await state_manager_real_ta.task_submit.submit_task(task=task_b)
-
-    cleanup_config = TaskConfig(name="my_task", function=dummy_fn)
-    with patch.object(registry, "get_task_config", return_value=cleanup_config):
-        await state_manager_real_ta.finalize_dag_run_task(task_a)
-        run = await state_manager_real_ta.get_dag_run(dag_run_id)
-        assert run is not None
-        assert run.status.value == "running"
-
-        await state_manager_real_ta.finalize_dag_run_task(task_b)
-        run = await state_manager_real_ta.get_dag_run(dag_run_id)
-        assert run is not None
-        assert run.status.value == "complete"
-
-
 # ── fail_task ─────────────────────────────────────────────────────────────────
 
 
@@ -930,8 +885,9 @@ async def test_fail_task_drops_write_and_dlq_add_when_marked_stale_meanwhile(red
         Task(id=ULID1, name="my_task", queue="default", status=TaskStatus.STARTED)
     )
     # Simulate the Cleaner marking the task STALLED while a worker is still computing a result.
-    marked_stale = await state_manager_real_ta.task_state.compare_and_set_status(
-        ULID1, TaskStatus.STARTED, TaskStatus.STALLED
+    marked_stale = await state_manager_real_ta.transition(
+        Task(id=ULID1, name="my_task", queue="default", status=TaskStatus.STALLED),
+        expected=TaskStatus.STARTED,
     )
     assert marked_stale is True
 
@@ -993,7 +949,7 @@ async def test_resubmit_dead_tasks_is_idempotent(redis, state_manager):
 @pytest.mark.asyncio
 async def test_dispatch_scheduled_task(redis, state_manager):
     """dispatch_scheduled_task moves a due task from the scheduler into its Redis queue."""
-    task = Task(id=ULID1, name="retry_task", queue="default", status=TaskStatus.SUBMITTED, retry_attempt=1)
+    task = Task(id=ULID1, name="retry_task", queue="default", status=TaskStatus.SCHEDULED, retry_attempt=1)
     run_at = dt.datetime(2020, 1, 1, tzinfo=dt.UTC)
     await state_manager.task_state.save_task(task)
     await schedule(state_manager, task, run_at)
@@ -1042,21 +998,30 @@ async def test_dispatch_scheduled_task_skips_cancelled_task(redis, state_manager
 
 
 @pytest.mark.asyncio
-async def test_schedule_retry_task_self_heals_via_dispatch(redis, state_manager):
-    """If save_task was missed (crash), the scheduler dispatch recovers by re-enqueueing."""
+async def test_dispatch_leaves_a_task_no_longer_scheduled_alone(redis, state_manager):
+    """
+    A scheduler entry whose task is no longer stored SCHEDULED is not dispatched.
+
+    Dispatch is a compare-and-set from SCHEDULED: a task that moved on (here it is
+    running) must not be queued a second time. The schedule and its record are written
+    in one transaction, or record first, so an entry with no SCHEDULED record means the
+    task already moved on.
+    """
     task = Task(id=ULID1, name="retry_task", queue="default", status=TaskStatus.STARTED, retry_attempt=1)
     run_at = FROZEN_TIME
 
     await state_manager.task_state.save_task(task)
-    await schedule(state_manager, task, run_at)
+    await schedule(state_manager, task.model_copy(update={"status": TaskStatus.SCHEDULED}), run_at)
 
     due = await state_manager.task_scheduler.next_due(["default"])
     assert due is not None
-    await state_manager.dispatch_scheduled_task(due)
+    result = await state_manager.dispatch_scheduled_task(due)
 
-    queue_members = await redis.zrange("task-queues:default", 0, -1)
-    assert bytes(ULID1) in queue_members
-    assert await state_manager.task_scheduler.next_due(["default"]) is None
+    assert result is due
+    assert await redis.zrange("task-queues:default", 0, -1) == []
+    stored = await state_manager.task_state.get_task(ULID1)
+    assert stored is not None
+    assert stored.status == TaskStatus.STARTED
 
 
 @pytest.mark.asyncio

@@ -257,7 +257,7 @@ SQL has no single-round-trip atomic primitive analogous to a Redis Lua script �
 | Completion (success) | 1 | `UPDATE tasks ... WHERE status = 'STARTED'` — the compare-and-set is a single `WHERE`-guarded `UPDATE`, no separate read-then-write step |
 | Immediate retry | ~4 | Same upsert shape as submit |
 
-Notably, SQL's compare-and-set operations (completion, `compare_and_set_status`) are **cheaper** than Redis's — a single `UPDATE ... WHERE status = ?` is atomic by construction, with no `WATCH`/`MULTI`/retry-on-conflict dance needed (Postgres's row lock handles it). Submit is **more expensive** than Redis's single-Lua-script submit, since there's no equivalent to bundling multiple statements into one round trip.
+Notably, SQL's compare-and-set operations (completion, cancellation) are **cheaper** than Redis's — a single `UPDATE ... WHERE status = ?` is atomic by construction, with no `WATCH`/`MULTI`/retry-on-conflict dance needed (Postgres's row lock handles it). Submit is **more expensive** than Redis's single-Lua-script submit, since there's no equivalent to bundling multiple statements into one round trip.
 
 ### Findings
 

@@ -54,9 +54,8 @@ _STUCK = frozenset(TaskStatus.stuck_statuses())
 
 # Every status change ``StateManager.transition`` may write, as ``stored -> new``. Each is a
 # compare-and-set on the stored status, so the pair says both what the writer expects to
-# find and what it writes. Adapter-level writes that check the stored status themselves
-# (submitting a task that is new or still UNSUBMITTED, the scheduler's dispatch of a
-# SCHEDULED task) do not go through it. A new pair here is a deliberate change: see
+# find and what it writes. The one adapter-level write that checks the stored status
+# itself, submitting a task that is new or still UNSUBMITTED, does not go through it. A new pair here is a deliberate change: see
 # tests/test_transitions.py.
 ALLOWED_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
     # A worker's claim of a task it popped, a cancel that beat every worker to it, and a
@@ -64,7 +63,8 @@ ALLOWED_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
     TaskStatus.SUBMITTED: frozenset(
         {TaskStatus.SUBMITTED, TaskStatus.STARTED, TaskStatus.DROPPED, TaskStatus.CANCELLED}
     ),
-    TaskStatus.SCHEDULED: frozenset({TaskStatus.CANCELLED}),
+    # The scheduler dispatching a due task, and a cancel before it is due.
+    TaskStatus.SCHEDULED: frozenset({TaskStatus.SUBMITTED, TaskStatus.CANCELLED}),
     # A stored UNSUBMITTED task is a fan-out's collector saved at dispatch; it leaves that
     # status only by being submitted (an adapter-level write), never through transition.
     TaskStatus.UNSUBMITTED: frozenset(),

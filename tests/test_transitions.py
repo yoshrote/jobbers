@@ -23,7 +23,7 @@ STUCK = {S.FAILED, S.STALLED, S.CANCELLED, S.DROPPED, S.CONTINUATION_FAILED}
 
 EXPECTED = {
     S.SUBMITTED: {S.SUBMITTED, S.STARTED, S.DROPPED, S.CANCELLED},
-    S.SCHEDULED: {S.CANCELLED},
+    S.SCHEDULED: {S.SUBMITTED, S.CANCELLED},
     S.UNSUBMITTED: set(),
     S.STARTED: {
         S.STARTED,
@@ -70,12 +70,13 @@ async def test_transition_is_a_compare_and_set(state_manager_real_ta):
 
 # ── enforcement: no task record is written outside transition, except these ─────────
 
+# ``commit`` is ``_UnitOfWork.commit``: the staged writes with no status guard.
 WRITERS = {
     "save_task",
     "stage_save",
-    "save_task_if_status",
     "atomic_save_if_status",
     "atomic_save_if_status_results",
+    "commit",
 }
 
 # (module, function): why it may write a task record directly. Each writes a task that does
@@ -87,12 +88,14 @@ ALLOWED_WRITERS = {
         "state_manager.py",
         "resubmit_dead_tasks",
     ): "a standalone DLQ entry whose record is gone: nothing to compare",
-    ("state_manager.py", "_run_schedule_pipeline"): "schedule_new_task: a new task",
+    ("state_manager.py", "schedule_new_task"): "a new task",
     ("state_manager.py", "submit_tasks_batch"): "new tasks (only_new goes through submit_tasks_if_new)",
     ("state_manager.py", "dispatch_fanout"): "a fan-out's new arms and pre-saved collector",
+    ("state_manager.py", "_dispatch_cron_dag_locked"): "a cron run's new root task",
     ("state_manager.py", "record_terminal_task"): "a task terminal before it exists (a router placeholder)",
-    ("state_manager.py", "_record_terminal_task_atomic"): "as record_terminal_task",
     ("state_manager.py", "save_task"): "the public helper tests and tooling use; never a status change",
+    ("state_manager.py", "save_record"): "_UnitOfWork's staging: its commit or transition is what is checked",
+    ("sql_transaction.py", "execute"): "SQLTransactionBatch.execute: commits what the adapters staged",
 }
 
 

@@ -830,42 +830,6 @@ async def test_stage_remove_heartbeat_removes_from_stale_detection(task_adapter)
     assert not any(t.id == ULID1 for t in stale)
 
 
-@pytest.mark.asyncio
-async def test_atomic_dispatch_scheduled_transitions_to_submitted(task_adapter):
-    """atomic_dispatch_scheduled returns True and sets the task to SUBMITTED."""
-    state, submit = task_adapter
-    task = make_task(status=TaskStatus.SCHEDULED)
-    await state.save_task(task)
-    dispatched = await state.atomic_dispatch_scheduled(task, lambda _pipe: None)
-    assert dispatched is True
-    saved = await state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.SUBMITTED
-
-
-@pytest.mark.asyncio
-async def test_atomic_dispatch_scheduled_returns_false_for_cancelled(task_adapter):
-    """atomic_dispatch_scheduled returns False without modifying a CANCELLED task."""
-    state, submit = task_adapter
-    task = make_task(status=TaskStatus.CANCELLED)
-    await state.save_task(task)
-    dispatched = await state.atomic_dispatch_scheduled(task, lambda _pipe: None)
-    assert dispatched is False
-    saved = await state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.CANCELLED
-
-
-@pytest.mark.asyncio
-async def test_atomic_dispatch_scheduled_returns_false_when_missing(task_adapter):
-    """atomic_dispatch_scheduled returns False when the task does not exist."""
-    state, _ = task_adapter
-    task = make_task(status=TaskStatus.SCHEDULED)
-    # do not save — task is absent
-    dispatched = await state.atomic_dispatch_scheduled(task, lambda _pipe: None)
-    assert dispatched is False
-
-
 # ── atomic_save_if_status ────────────────────────────────────────────────────
 # This is what the Cleaner's stale-task sweep (StateManager._mark_task_stale)
 # calls to CAS-guard a STALLED write -- plus an optional DLQ add -- against a
@@ -1817,91 +1781,6 @@ async def test_refresh_dag_run_fan_in_ttl_does_not_raise(task_adapter):
     await state.init_fan_in(dag_run_id, "fan-in:refresh-common", {ULID1})
     await state.refresh_dag_run_fan_in_ttl(dag_run_id)
     await state.refresh_dag_run_fan_in_ttl(ULID())  # never initialised -- must not raise
-
-
-# ── compare_and_set_status ────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_compare_and_set_status_succeeds_when_expected_matches(task_adapter):
-    """compare_and_set_status transitions status and returns True when expected matches."""
-    state, submit = task_adapter
-    await submit.submit_task(make_task(status=TaskStatus.SUBMITTED))
-    result = await state.compare_and_set_status(ULID1, TaskStatus.SUBMITTED, TaskStatus.STARTED)
-    assert result is True
-    saved = await state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.STARTED
-
-
-@pytest.mark.asyncio
-async def test_compare_and_set_status_fails_when_status_differs(task_adapter):
-    """compare_and_set_status returns False and leaves status unchanged when expected does not match."""
-    state, submit = task_adapter
-    await submit.submit_task(make_task(status=TaskStatus.SUBMITTED))
-    result = await state.compare_and_set_status(ULID1, TaskStatus.STARTED, TaskStatus.COMPLETED)
-    assert result is False
-    saved = await state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.SUBMITTED
-
-
-@pytest.mark.asyncio
-async def test_compare_and_set_status_returns_false_for_missing_task(task_adapter):
-    """compare_and_set_status returns False when the task does not exist."""
-    state, submit = task_adapter
-    result = await state.compare_and_set_status(ULID(), TaskStatus.SUBMITTED, TaskStatus.STARTED)
-    assert result is False
-
-
-# ── save_task_if_status ─────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_save_task_if_status_succeeds_and_persists_full_task(task_adapter):
-    """save_task_if_status persists the caller's full task -- not just status -- when expected matches."""
-    state, submit = task_adapter
-    await submit.submit_task(make_task(status=TaskStatus.STARTED))
-    updated = await state.get_task(ULID1)
-    assert updated is not None
-    updated.set_status(TaskStatus.COMPLETED)
-    updated.results = {"answer": 42}
-
-    result = await state.save_task_if_status(updated, TaskStatus.STARTED)
-
-    assert result is True
-    saved = await state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.COMPLETED
-    assert saved.results == {"answer": 42}
-
-
-@pytest.mark.asyncio
-async def test_save_task_if_status_fails_when_status_differs(task_adapter):
-    """save_task_if_status returns False and leaves every field unchanged when expected does not match."""
-    state, submit = task_adapter
-    await submit.submit_task(make_task(status=TaskStatus.SUBMITTED))
-    updated = await state.get_task(ULID1)
-    assert updated is not None
-    updated.set_status(TaskStatus.COMPLETED)
-    updated.results = {"answer": 42}
-
-    result = await state.save_task_if_status(updated, TaskStatus.STARTED)
-
-    assert result is False
-    saved = await state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.SUBMITTED
-    assert saved.results == {}
-
-
-@pytest.mark.asyncio
-async def test_save_task_if_status_returns_false_for_missing_task(task_adapter):
-    """save_task_if_status returns False when the task does not exist."""
-    state, submit = task_adapter
-    missing = make_task(task_id=ULID(), status=TaskStatus.COMPLETED)
-    result = await state.save_task_if_status(missing, TaskStatus.STARTED)
-    assert result is False
 
 
 # ── queue round-trip ──────────────────────────────────────────────────────────

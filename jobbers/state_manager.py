@@ -93,14 +93,17 @@ _CANCEL_ATTEMPTS = 4
 
 class _UnitOfWork:
     """
-    The writes to other stores that accompany one status change (``StateManager.transition``).
+    The writes that accompany one change to task state: the one place each is routed.
 
-    Each write is routed once, here: staged into the task state's transaction when its
-    store shares that transaction (the ``_atomic_*`` attributes, decided by
-    ``backend_key``), otherwise run after the status write applies, in the order added.
-    Either way it happens only if the compare-and-set applied. Saga order is the one every
-    write path relies on: the task record first, then the stores that point at it, so a
-    crash in between leaves a record a resume or the Cleaner can act on.
+    The task state's own writes (records, run membership and outcomes, scopes) are always
+    staged into its transaction. A write to another store -- the queue, scheduler, DLQ,
+    cron scheduler -- is staged there too when that store shares the task state's
+    datastore connection (the ``_atomic_*`` attributes and ``_queue_shared``, decided by
+    ``backend_key``), and otherwise runs after the commit, in the order added. Either way
+    it happens only if the transaction commits (for ``transition``, only if the
+    compare-and-set applied). That order is the one every write path relies on: the task
+    record first, then the stores that point at it, so a crash in between leaves a record
+    a resume or the Cleaner can act on.
     """
 
     def __init__(self, sm: StateManager) -> None:
@@ -151,57 +154,64 @@ class _UnitOfWork:
             lambda: self._sm.task_scheduler.remove(task.id, task.queue),
         )
 
-    def remove_from_queue(self, task: Task) -> _UnitOfWork:
-        """
-        Take the task's queue entry away. In saga mode there is nothing to do.
+    def state(self, op: Callable[[TransactionHandle], None]) -> _UnitOfWork:
+        """Stage a task-state write: always in the transaction."""
+        self._staged.append(op)
+        return self
 
-        A queue entry left behind is harmless: the worker that pops it fails its claim,
-        which is a compare-and-set from ``SUBMITTED``, and drops the task.
+    def save_record(self, task: Task) -> _UnitOfWork:
+        state = self._sm._atomic_state
+        return self.state(lambda pipe: state.stage_save(pipe, task))
+
+    def submit(self, task: Task) -> _UnitOfWork:
+        """
+        Submit the task (already set ``SUBMITTED``): its record, run membership and queue entry.
+
+        With a separate queue the record is committed first, ``SUBMITTED`` in no queue,
+        and the entry (with run membership, which ``enqueue`` writes) follows: a crash in
+        between is a task the Cleaner's unclaimed-task check puts back.
         """
         state = self._sm._atomic_state
-        if state is not None:
-            self._staged.append(lambda pipe: state.stage_remove_from_queue(pipe, task))
+        if self._sm._queue_shared:
+            return self.state(lambda pipe: state.stage_submit_task(pipe, task))
+        self.save_record(task)
+        self._after.append(lambda: self._sm.task_submit.enqueue(task))
+        return self
+
+    def remove_from_queue(self, task: Task) -> _UnitOfWork:
+        """
+        Take the task's queue entry away, if the queue shares the transaction.
+
+        Otherwise it is left: a queue entry left behind is harmless, because the worker
+        that pops it fails its claim, a compare-and-set from ``SUBMITTED``, and drops it.
+        """
+        state = self._sm._atomic_state
+        if self._sm._queue_shared:
+            self.state(lambda pipe: state.stage_remove_from_queue(pipe, task))
         return self
 
     def remove_heartbeat(self, task: Task) -> _UnitOfWork:
         state = self._sm._atomic_state
-        return self._add(
-            (lambda pipe: state.stage_remove_heartbeat(pipe, task)) if state is not None else None,
-            lambda: self._sm.task_state.remove_task_heartbeat(task),
-        )
+        return self.state(lambda pipe: state.stage_remove_heartbeat(pipe, task))
 
     def requeue(self, task: Task, *, reopen_scope: bool = False) -> _UnitOfWork:
         """
         Put the task (already set ``SUBMITTED``) back on its queue, forgetting its run outcome.
 
-        *reopen_scope* also clears the task's registrant mark in its fan-out arm scope,
-        before the queue entry exists: in saga mode the record is written first but no
-        worker can pop the task until it is enqueued, so the reopen still lands before any
-        new registration of the retried attempt.
+        *reopen_scope* also clears the task's registrant mark in its fan-out arm scope. The
+        reopen, the record and the outcome forget are one transaction; a separate queue's
+        entry follows the commit, so no worker can pop the task before its reopen landed.
         """
         state = self._sm._atomic_state
         dag_run_id, scope_id = task.dag_run_id, task.scope_id
-        reopen = reopen_scope and dag_run_id is not None and scope_id is not None
-        if state is not None:
-
-            def _stage(pipe: TransactionHandle) -> None:
-                if reopen:
-                    state.stage_reopen_scope_task(
-                        pipe, cast("ULID", dag_run_id), cast("ULID", scope_id), task.id
-                    )
-                state.stage_requeue(pipe, task)
-
-            self._staged.append(_stage)
-            return self
-
-        async def _saga() -> None:
-            if reopen:
-                await self._sm.reopen_scope_task(cast("ULID", dag_run_id), cast("ULID", scope_id), task.id)
-            await self._sm.task_submit.enqueue(task)
-            if dag_run_id is not None:
-                await self._sm.task_state.forget_dag_run_task_outcomes(dag_run_id, [task.id])
-
-        self._after.append(_saga)
+        if reopen_scope and dag_run_id is not None and scope_id is not None:
+            self.state(lambda pipe: state.stage_reopen_scope_task(pipe, dag_run_id, scope_id, task.id))
+        if self._sm._queue_shared:
+            return self.state(lambda pipe: state.stage_requeue(pipe, task))
+        self.save_record(task)
+        if dag_run_id is not None:
+            self.state(lambda pipe: state.stage_forget_dag_run_task_outcomes(pipe, dag_run_id, [task.id]))
+        self._after.append(lambda: self._sm.task_submit.enqueue(task))
         return self
 
     def cron_clear_active_run(self, cron_id: ULID) -> _UnitOfWork:
@@ -218,6 +228,13 @@ class _UnitOfWork:
     async def run_after(self) -> None:
         for op in self._after:
             await op()
+
+    async def commit(self) -> None:
+        """Commit the staged writes in one transaction, then run the rest (no status guard)."""
+        pipe = self._sm._atomic_state.pipeline(transaction=True)
+        self.stage(pipe)
+        await pipe.execute()
+        await self.run_after()
 
 
 def _run_outcome(task: Task) -> DagRunOutcome:
@@ -400,28 +417,35 @@ class StateManager:
         self.task_scheduler = task_scheduler
         self.cron_dag_scheduler = cron_dag_scheduler
 
-        # Same-backend detection. A store's writes are staged into the task-state
-        # adapter's transaction only if the store supports staging (its Atomic
-        # sub-protocol) AND shares the task state's datastore connection (equal
+        # The task state's own tables (records, run membership and outcomes, scopes,
+        # fan-in) are always written in its own transaction, so it must support one.
+        # Every other store -- queue, scheduler, DLQ, cron -- joins that transaction only
+        # if it supports staging (its Atomic sub-protocol; the queue's writes are staged by
+        # the task state itself) AND shares the task state's datastore connection (equal
         # backend_key): a Redis MULTI covers only the server its client talks to, and a
         # Redis pipeline and a SQL transaction cannot hold each other's writes at all.
-        # Otherwise that store is written separately, after the task state (saga
-        # coordination), as it is for every store when force_saga=True.
+        # Otherwise that store is written after the commit (saga coordination), as every
+        # store is when force_saga=True.
         from jobbers.protocols import (  # local import avoids circular at module level
             AtomicCronDAGSchedulerProtocol,
             AtomicDagRunProtocol,
-            AtomicDagRunTerminalProtocol,
             AtomicDeadQueueProtocol,
             AtomicTaskSchedulerProtocol,
             AtomicTaskStateProtocol,
         )
 
-        self._atomic_state: AtomicTaskStateProtocol | None = (
-            task_state if isinstance(task_state, AtomicTaskStateProtocol) else None
-        )
-        state_key = (
-            self._atomic_state.backend_key if self._atomic_state is not None and not force_saga else None
-        )
+        if not isinstance(task_state, AtomicTaskStateProtocol) or not isinstance(
+            task_state, AtomicDagRunProtocol
+        ):
+            raise TypeError(
+                f"{type(task_state).__name__} must implement AtomicTaskStateProtocol and "
+                "AtomicDagRunProtocol: a task state's own writes are always one transaction"
+            )
+        self._atomic_state: AtomicTaskStateProtocol = task_state
+        self._atomic_dag_run: AtomicDagRunProtocol = task_state
+        state_key = None if force_saga else task_state.backend_key
+        # Whether queue entries are staged into the task state's transaction.
+        self._queue_shared: bool = state_key is not None and task_submit.backend_key == state_key
         self._atomic_scheduler: AtomicTaskSchedulerProtocol | None = (
             self.task_scheduler
             if isinstance(self.task_scheduler, AtomicTaskSchedulerProtocol)
@@ -436,39 +460,11 @@ class StateManager:
             and self.dead_queue.backend_key == state_key
             else None
         )
-        # Atomic pipeline mode in full: the scheduler and DLQ both share the task state's
-        # transaction. Informational; each write path checks the store it needs.
-        self._atomic_mode: bool = self._atomic_scheduler is not None and self._atomic_dlq is not None
-        # Cron-specific same-backend detection: True when the cron scheduler shares a
-        # backend with the task-state adapter, enabling cron ops to be folded into the
-        # same atomic pipeline as task-state ops.
         self._atomic_cron: AtomicCronDAGSchedulerProtocol | None = (
             cron_dag_scheduler
-            if (
-                not force_saga
-                and isinstance(cron_dag_scheduler, AtomicCronDAGSchedulerProtocol)
-                and self._atomic_state is not None
-                and cron_dag_scheduler.backend_key == self._atomic_state.backend_key
-            )
-            else None
-        )
-        # DAG-run-terminal-specific: True when the task-state adapter can fold
-        # record_dag_run_task_terminal + close_dag_run_task into one pipelined round
-        # trip (Redis/RedisJSON). Checked independently of _atomic_mode -- a backend
-        # without this (e.g. SQL) still gets full atomic-mode pipelining for
-        # everything else, it just doesn't have a "same pipeline" concept for these
-        # two calls to fold into.
-        self._atomic_dag_run: AtomicDagRunProtocol | None = (
-            self._atomic_state
-            if (not force_saga and isinstance(self._atomic_state, AtomicDagRunProtocol))
-            else None
-        )
-        # The narrower "stage the terminal counter write" capability, which SQL has and
-        # the wide AtomicDagRunProtocol above needs more than. Used by
-        # record_terminal_task to get its whole write set into one transaction.
-        self._atomic_dag_run_terminal: AtomicDagRunTerminalProtocol | None = (
-            self._atomic_state
-            if (not force_saga and isinstance(self._atomic_state, AtomicDagRunTerminalProtocol))
+            if isinstance(cron_dag_scheduler, AtomicCronDAGSchedulerProtocol)
+            and state_key is not None
+            and cron_dag_scheduler.backend_key == state_key
             else None
         )
 
@@ -548,10 +544,9 @@ class StateManager:
         A compare-and-set, so of two writers racing on one task exactly one applies and the
         other learns it lost. The pair ``expected -> task.status`` must be listed in
         ``ALLOWED_TRANSITIONS``. The run outcome follows from the new status: a terminal
-        DAG task's outcome is recorded with the write (in the same transaction on an atomic
-        backend, right after it in saga mode), and a write that loses records nothing, so a
-        task the Cleaner marked STALLED is never counted again by its worker's late
-        outcome. *uow* carries the writes to other stores that go with the change (see
+        DAG task's outcome is recorded in the same transaction, and a write that loses
+        records nothing, so a task the Cleaner marked STALLED is never counted again by its
+        worker's late outcome. *uow* carries the writes to other stores that go with the change (see
         ``_UnitOfWork``); they happen only if the write applies. *require*, if given, must
         also accept the stored task. Returns whether the write applied.
         """
@@ -559,49 +554,22 @@ class StateManager:
             raise ValueError(f"task {task.id}: {expected} -> {task.status} is not an allowed transition")
         if uow is None:
             uow = self._unit_of_work()
-        if self._atomic_state is not None:
-            staged = False
 
-            def _stage(pipe: TransactionHandle) -> None:
-                nonlocal staged
-                uow.stage(pipe)
-                staged = self._stage_outcome(pipe, task)
+        def _stage(pipe: TransactionHandle) -> None:
+            uow.stage(pipe)
+            self._stage_outcome(pipe, task)
 
-            applied = await self._atomic_state.atomic_save_if_status(task, expected, _stage, require=require)
-            if applied:
-                await uow.run_after()
-                if not staged:
-                    await self._record_outcome(task)
-            return applied
-        if require is not None:
-            # Saga mode has no stored-task guard: check first, then compare-and-set on the
-            # status, which leaves a window a real backend's transaction closes.
-            (stored,) = await self.task_state.get_tasks_bulk([task.id])
-            if stored is None or not require(stored):
-                return False
-        applied = await self.task_state.save_task_if_status(task, expected)
+        applied = await self._atomic_state.atomic_save_if_status(task, expected, _stage, require=require)
         if applied:
             await uow.run_after()
-            await self._record_outcome(task)
         return applied
 
-    def _stage_outcome(self, pipe: TransactionHandle, task: Task) -> bool:
-        """Stage *task*'s run outcome onto *pipe* if it is a DAG task in a terminal status; return whether staged."""
-        if (
-            task.dag_run_id is None
-            or task.status not in TaskStatus.terminal_statuses()
-            or self._atomic_dag_run_terminal is None
-        ):
-            return False
-        self._atomic_dag_run_terminal.stage_record_dag_run_task_terminal(
-            pipe, task.dag_run_id, task.id, _run_outcome(task)
-        )
-        return True
-
-    async def _record_outcome(self, task: Task) -> None:
-        """Record *task*'s run outcome if it is a DAG task in a terminal status."""
+    def _stage_outcome(self, pipe: TransactionHandle, task: Task) -> None:
+        """Stage *task*'s run outcome onto *pipe* if it is a DAG task in a terminal status."""
         if task.dag_run_id is not None and task.status in TaskStatus.terminal_statuses():
-            await self.task_state.record_dag_run_task_terminal(task.dag_run_id, task.id, _run_outcome(task))
+            self._atomic_dag_run.stage_record_dag_run_task_terminal(
+                pipe, task.dag_run_id, task.id, _run_outcome(task)
+            )
 
     async def clean(
         self,
@@ -716,7 +684,7 @@ class StateManager:
                             "Task %s resolved before the Cleaner could mark it stale; skipping.", task.id
                         )
                         continue
-                    if needs_dlq and (self._atomic_state is None or self._atomic_dlq is None):
+                    if needs_dlq and self._atomic_dlq is None:
                         dlq_saga_tasks.append(task)
                     if needs_dlq:
                         logger.info("Task %s sent to dead letter queue.", task.id)
@@ -930,15 +898,7 @@ class StateManager:
                 entry.retry_attempt = 0
             entry.errors = []
             entry.set_status(TaskStatus.SUBMITTED)
-            if self._atomic_state is not None and self._atomic_dlq is not None:
-                pipe = self._atomic_state.pipeline(transaction=True)
-                self._atomic_state.stage_requeue(pipe, entry)
-                self._atomic_dlq.stage_remove(pipe, entry.id, entry.queue, entry.name)
-                await pipe.execute()
-            else:
-                await self.task_state.save_task(entry)
-                await self.task_submit.enqueue(entry)
-                await self.dead_queue.remove_from_dlq(entry.id, entry.queue, entry.name)
+            await self._unit_of_work().requeue(entry).dlq_remove(entry).commit()
             resubmitted.append(entry)
         return resubmitted
 
@@ -988,20 +948,10 @@ class StateManager:
             tasks_dead_lettered.add(1, {"queue": task.queue, "task": task.name, "version": task.version})
         return True
 
-    async def _run_schedule_pipeline(self, task: Task, run_at: dt.datetime) -> None:
-        if self._atomic_state is not None and self._atomic_scheduler is not None:
-            pipe = self._atomic_state.pipeline(transaction=True)
-            self._atomic_scheduler.stage_add(pipe, task, run_at)
-            self._atomic_state.stage_save(pipe, task)
-            await pipe.execute()
-        else:
-            await self.task_state.save_task(task)
-            await self.task_scheduler.add(task, run_at)
-
     async def schedule_new_task(self, task: Task, run_at: dt.datetime) -> Task:
-        """Save a brand-new task directly into the scheduler in a single atomic transaction."""
+        """Save a brand-new task directly into the scheduler, record first."""
         task.status = TaskStatus.SCHEDULED
-        await self._run_schedule_pipeline(task, run_at)
+        await self._unit_of_work().save_record(task).scheduler_add(task, run_at).commit()
         logger.info("Task %s scheduled to run at %s.", task.id, run_at)
         return task
 
@@ -1066,42 +1016,24 @@ class StateManager:
 
     async def dispatch_scheduled_task(self, task: Task) -> Task:
         """
-        Move a due scheduled task into its queue and clean up the scheduler atomically.
+        Move a due scheduled task into its queue and out of the scheduler.
 
-        Same-backend mode: uses WATCH/MULTI for optimistic locking — if the task is modified
-        concurrently (e.g. cancelled), the pipeline detects the conflict and retries.
-
-        Cross-store mode: uses compare_and_set_status for the optimistic guard, then enqueues
-        and removes from the scheduler as separate steps.
+        A ``transition`` from ``SCHEDULED``: a task cancelled (or otherwise moved on) since
+        it was scheduled stays as it is. The scheduler removal and the queue entry go with
+        the write (see ``_UnitOfWork``).
 
         next_due_bulk's Lua script already removed the task from the schedule-queue sorted
-        set before this is called, so stage_remove's ZREM is a no-op; the HDEL cleans up
-        the residual schedule-task-queue hash entry.
+        set before this is called, so the removal's ZREM is a no-op; the HDEL cleans up
+        the residual schedule-task-queue hash entry. Returns the task as dispatched, or
+        *task* unchanged if it was not.
         """
-        if self._atomic_state is not None and self._atomic_scheduler is not None:
-            scheduler = self._atomic_scheduler
-
-            def _stage_scheduler_remove(pipe: TransactionHandle) -> None:
-                scheduler.stage_remove(pipe, task.id, task.queue)
-
-            dispatched = await self._atomic_state.atomic_dispatch_scheduled(task, _stage_scheduler_remove)
-            if dispatched:
-                logger.info("Task %s dispatched to queue %s.", task.id, task.queue)
+        dispatched = task.model_copy(deep=True)
+        dispatched.set_status(TaskStatus.SUBMITTED)
+        uow = self._unit_of_work().scheduler_remove(dispatched).requeue(dispatched)
+        if not await self.transition(dispatched, expected=TaskStatus.SCHEDULED, uow=uow):
             return task
-        else:
-            # Saga path: compare-and-set status guards against concurrent cancellation.
-            applied = await self.task_state.compare_and_set_status(
-                task.id, TaskStatus.SCHEDULED, TaskStatus.SUBMITTED
-            )
-            if not applied:
-                return task  # task was cancelled or already processed
-            task.set_status(TaskStatus.SUBMITTED)
-            # compare_and_set_status only persisted the status flip on the blob;
-            # actually placing the task in its queue is a separate step in saga mode.
-            await self.task_submit.enqueue(task)
-            await self.task_scheduler.remove(task.id, task.queue)
-            logger.info("Task %s dispatched to queue %s.", task.id, task.queue)
-            return task
+        logger.info("Task %s dispatched to queue %s.", task.id, task.queue)
+        return dispatched
 
     @asynccontextmanager
     async def _concurrency_guard(
@@ -1237,16 +1169,21 @@ class StateManager:
 
             if self._atomic_cron is not None:
                 # Same-backend: cron + task-state ops in one atomic pipeline.
-                pipe = self._atomic_state.pipeline(transaction=True)  # type: ignore[union-attr]
-                self._atomic_cron.stage_reschedule(pipe, entry.id, next_run_at)
-                stager.stage_active_run(pipe, task.id)
-                for fan_in_key, predecessor_ids in fan_ins.items():
-                    self._atomic_state.stage_init_fan_in(  # type: ignore[union-attr]
-                        pipe, dag_run_id, fan_in_key, predecessor_ids
-                    )
+                cron = self._atomic_cron
+                state = self._atomic_state
+                uow = self._unit_of_work()
+
+                def _stage_cron(pipe: TransactionHandle) -> None:
+                    cron.stage_reschedule(pipe, entry.id, next_run_at)
+                    stager.stage_active_run(pipe, task.id)
+                    for fan_in_key, predecessor_ids in fan_ins.items():
+                        state.stage_init_fan_in(pipe, dag_run_id, fan_in_key, predecessor_ids)
+
+                uow.state(_stage_cron)
                 if not is_rate_limited:
-                    self.stage_submit_task(pipe, task, queue_config)
-                await pipe.execute()
+                    task.set_status(TaskStatus.SUBMITTED)
+                    uow.submit(task)
+                await uow.commit()
                 if is_rate_limited:
                     await self._dispatch_cron_root_task(entry, task)
             elif isinstance(self.cron_dag_scheduler, AtomicCronDAGSchedulerProtocol):
@@ -1704,33 +1641,15 @@ class StateManager:
     async def poll_refresh_signal(self, role: str) -> ULID:
         return await self.routing_notifications.poll_refresh_signal(role)
 
-    def stage_submit_task(
-        self, pipe: TransactionHandle, task: Task, queue_config: QueueConfig | None
-    ) -> None:
-        """
-        Set task status to SUBMITTED and stage ZADD + save onto pipe (no execute).
-
-        Raises ValueError if the queue has rate-limiting configured — callers must
-        use submit_task() for rate-limited queues, which enforces limits via Lua script.
-        The queue_config must be pre-fetched by the caller before building the pipeline.
-        """
-        if _is_rate_limited(queue_config):
-            raise ValueError(
-                f"Queue '{task.queue}' is rate-limited; use submit_task() instead of stage_submit_task()."
-            )
-        task.set_status(TaskStatus.SUBMITTED)
-        assert self._atomic_state is not None  # noqa: S101
-        self._atomic_state.stage_submit_task(pipe, task)
-
     # ── New cross-store coordination methods ─────────────────────────────────
 
     async def submit_tasks_batch(self, tasks: list[Task], *, only_new: bool = False) -> list[Task]:
         """
         Set tasks to SUBMITTED and persist them; return the tasks submitted.
 
-        Atomic pipeline (MULTI/EXEC) when all adapters share the same Redis backend;
-        sequential saga (save blob → enqueue) otherwise.  Queues must already be
-        resolved on each task before calling this method.
+        One transaction for the records; the queue entries join it when the queue shares
+        the task state's connection, and follow the commit otherwise (see
+        ``_UnitOfWork.submit``). Queues must already be resolved on each task.
 
         A DAG task whose run is being cancelled is not submitted: it is recorded
         ``CANCELLED`` instead (``_record_cancelled_at_spawn``), so the cancel stops the run
@@ -1739,9 +1658,8 @@ class StateManager:
 
         *only_new* submits only the tasks whose stored record is absent or
         ``UNSUBMITTED`` and leaves the rest alone: redone post-processing uses it so that
-        a successor the first attempt already submitted is not submitted again. Atomic
-        backends check and submit in one transaction (``submit_tasks_if_new``); saga
-        mode reads first, and cannot stop a concurrent submit in between.
+        a successor the first attempt already submitted is not submitted again. The check
+        and the record writes are one transaction (``submit_tasks_if_new``).
         """
         if not tasks:
             return []
@@ -1753,27 +1671,16 @@ class StateManager:
             if not tasks:
                 return []
         if only_new:
-            if self._atomic_state is not None:
-                return await self._atomic_state.submit_tasks_if_new(tasks)
-            tasks = await self.unsubmitted(tasks)
-            if not tasks:
-                return []
+            fresh = await self._atomic_state.submit_tasks_if_new(tasks, enqueue=self._queue_shared)
+            if not self._queue_shared:
+                await asyncio.gather(*(self.task_submit.enqueue(t) for t in fresh))
+            return fresh
 
+        uow = self._unit_of_work()
         for task in tasks:
             task.set_status(TaskStatus.SUBMITTED)
-
-        if self._atomic_state is not None:
-            pipe = self._atomic_state.pipeline(transaction=True)
-            for task in tasks:
-                self._atomic_state.stage_submit_task(pipe, task)
-            await pipe.execute()
-        else:
-            # Saga: persist blobs first (source of truth), then enqueue via the
-            # saga-safe enqueue() — not submit_task(), whose "skip if blob exists"
-            # guard would silently no-op the ZADD once save_task() has already
-            # written the blob.
-            await asyncio.gather(*(self.task_state.save_task(t) for t in tasks))
-            await asyncio.gather(*(self.task_submit.enqueue(t) for t in tasks))
+            uow.submit(task)
+        await uow.commit()
         return tasks
 
     async def _cancelling_runs(self, tasks: Iterable[Task]) -> set[ULID]:
@@ -1815,10 +1722,10 @@ class StateManager:
         """
         Record a fan-out and submit its arms: arm joins, the pre-saved collector, ``init_fanout``, the arms.
 
-        One transaction on an atomic backend, so a fan-out is either wholly dispatched or
-        not at all, and the collector's record is proof that it was: redone
-        post-processing checks for it before dispatching again. Sequential otherwise, in
-        the order that keeps a scope's registration ahead of its arms' submission.
+        One transaction, so a fan-out is either wholly dispatched or not at all, and the
+        collector's record is proof that it was: redone post-processing checks for it
+        before dispatching again. A separate queue's arm entries follow the commit, after
+        the scopes they close in are registered.
 
         In a run being cancelled the fan-out is still recorded, but its arms are recorded
         ``CANCELLED`` instead of queued (see ``_record_cancelled_at_spawn``): they hold their
@@ -1830,40 +1737,21 @@ class StateManager:
                 _cancel_at_spawn(arm)
             else:
                 arm.set_status(TaskStatus.SUBMITTED)
-        if self._atomic_state is not None:
-            pipe = self._atomic_state.pipeline(transaction=True)
-            for key, ids in fan_ins.items():
-                self._atomic_state.stage_init_fan_in(pipe, dag_run_id, key, ids, ttl)
-            self._atomic_state.stage_save(pipe, collector)
-            await self._atomic_state.stage_init_fanout(pipe, dag_run_id, fanout, ttl)
-            outcomes_staged = not cancelled or self._atomic_dag_run_terminal is not None
-            for arm in arms:
-                if not cancelled:
-                    self._atomic_state.stage_submit_task(pipe, arm)
-                    continue
-                self._atomic_state.stage_save(pipe, arm)
-                self._atomic_state.stage_register_dag_run_task(pipe, dag_run_id, arm.id, closed=False)
-                if self._atomic_dag_run_terminal is not None:
-                    self._atomic_dag_run_terminal.stage_record_dag_run_task_terminal(
-                        pipe, dag_run_id, arm.id, _run_outcome(arm)
-                    )
-            await pipe.execute()
-            if not outcomes_staged:
-                for arm in arms:
-                    await self.task_state.record_dag_run_task_terminal(dag_run_id, arm.id, _run_outcome(arm))
-            return
-        await asyncio.gather(
-            *(self.task_state.init_fan_in(dag_run_id, k, ids, ttl=ttl) for k, ids in fan_ins.items())
-        )
-        await self.task_state.save_task(collector)
-        await self.task_state.init_fanout(dag_run_id, fanout, ttl=ttl)
-        await asyncio.gather(*(self.task_state.save_task(t) for t in arms))
-        if not cancelled:
-            await asyncio.gather(*(self.task_submit.enqueue(t) for t in arms))
-            return
+        state = self._atomic_state
+        pipe = state.pipeline(transaction=True)
+        for key, ids in fan_ins.items():
+            state.stage_init_fan_in(pipe, dag_run_id, key, ids, ttl)
+        state.stage_save(pipe, collector)
+        await state.stage_init_fanout(pipe, dag_run_id, fanout, ttl)
+        uow = self._unit_of_work()
         for arm in arms:
-            await self.task_state.register_dag_run_task(dag_run_id, arm.id, closed=False)
-            await self.task_state.record_dag_run_task_terminal(dag_run_id, arm.id, _run_outcome(arm))
+            if cancelled:
+                self._stage_terminal_record(uow, arm, stuck=True)
+            else:
+                uow.submit(arm)
+        uow.stage(pipe)
+        await pipe.execute()
+        await uow.run_after()
 
     # ── Arm-scope tracking ──────────────────────────────────────────────────
     # Every arm-scope operation goes through the methods below.
@@ -2342,9 +2230,7 @@ class StateManager:
         Leaving the counter open preserves the run's fan-in tracking and sibling task
         records for a resume instead of sweeping them away.
 
-        When the task-state adapter implements ``AtomicDagRunProtocol`` (every
-        task-state backend), the record + close steps for non-stuck tasks are folded into one
-        pipelined round trip instead of two sequential ones.
+        The save, the outcome and the close are one transaction.
         """
         assert task.dag_run_id is not None  # noqa: S101
         if task.status in TaskStatus.stuck_statuses():
@@ -2357,13 +2243,6 @@ class StateManager:
         # CONTINUATION_FAILED, that verdict stands and a resume redoes what is missing.
         task.continuation_pending = False
         task.pending_fanout = None
-        if self._atomic_dag_run is None or self._atomic_state is None:
-            if not await self.transition(task, expected=TaskStatus.COMPLETED):
-                self._report_close_lost(task)
-                return
-            await self.record_dag_run_task_terminal(task)
-            await self.close_dag_run_task_and_sweep(task)
-            return
         remaining = await self._record_terminal_and_close_atomic(task)
         if remaining is None:
             self._report_close_lost(task)
@@ -2388,8 +2267,6 @@ class StateManager:
         (the Cleaner marked it CONTINUATION_FAILED), in which case nothing was written.
         """
         assert task.dag_run_id is not None  # noqa: S101
-        assert self._atomic_dag_run is not None  # noqa: S101
-        assert self._atomic_state is not None  # noqa: S101
         dag_run = self._atomic_dag_run
         dag_run_id = task.dag_run_id
 
@@ -2420,13 +2297,12 @@ class StateManager:
         drive the run's pending count to zero and sweep it, so anything that must already
         be pending has to be submitted first.
 
-        **One pipeline on an atomic backend.** The four writes here (blob, DLQ entry, run
-        membership, terminal counters) are not independent: a blob without the membership
-        write is the invisible-to-``can_resume_dag_run`` task this method exists to avoid,
-        and membership without the counter write leaves the run reporting ``running`` with
-        a stuck task sitting in it. Sequentially they were four chances to stop half way.
-        Saga mode keeps the sequential path, in the saga order -- blob first, since it is
-        the source of truth the Cleaner reconciles the rest against.
+        **One transaction.** The record, run membership and run outcome are not
+        independent: a record without the membership write is the
+        invisible-to-``can_resume_dag_run`` task this method exists to avoid, and
+        membership without the outcome leaves the run reporting ``running`` with a stuck
+        task sitting in it. The DLQ entry joins the transaction when the DLQ shares the
+        task state's connection, and follows the commit otherwise.
         """
         stuck = task.status in TaskStatus.stuck_statuses()
         now = task.completed_at or dt.datetime.now(dt.UTC)
@@ -2436,57 +2312,26 @@ class StateManager:
             and task.task_config
             and task.task_config.dead_letter_policy == DeadLetterPolicy.SAVE
         )
-        resolved: DagRunOutcome = "failed" if stuck else "completed"
-
-        if self._atomic_state is not None and (self._atomic_dlq is not None or not needs_dlq):
-            await self._record_terminal_task_atomic(task, resolved, stuck=stuck, needs_dlq=needs_dlq, now=now)
-        else:
-            await self.task_state.save_task(task)
-            if needs_dlq:
-                await self.dead_queue.add_to_dlq(task, now)
-            if task.dag_run_id is not None:
-                await self.task_state.register_dag_run_task(task.dag_run_id, task.id, closed=not stuck)
-                await self.task_state.record_dag_run_task_terminal(task.dag_run_id, task.id, resolved)
+        uow = self._unit_of_work()
+        self._stage_terminal_record(uow, task, stuck=stuck)
+        if needs_dlq:
+            uow.dlq_add(task, now)
+        await uow.commit()
 
         if needs_dlq:
             logger.info("Task %s sent to dead letter queue.", task.id)
             tasks_dead_lettered.add(1, {"queue": task.queue, "task": task.name, "version": task.version})
 
-    async def _record_terminal_task_atomic(
-        self,
-        task: Task,
-        outcome: DagRunOutcome,
-        *,
-        stuck: bool,
-        needs_dlq: bool,
-        now: dt.datetime,
-    ) -> None:
-        """
-        Stage every write ``record_terminal_task`` makes onto one transaction and commit it.
-
-        The counter write folds in only when the adapter implements
-        ``AtomicDagRunTerminalProtocol`` -- all three backends do, so in practice this is
-        a single round trip everywhere. It is checked rather than assumed because
-        ``AtomicTaskStateProtocol`` does not imply it, and a future adapter satisfying one
-        without the other should degrade to a follow-up call, not fail.
-        """
-        assert self._atomic_state is not None  # noqa: S101
-        pipe = self._atomic_state.pipeline(transaction=True)
-        self._atomic_state.stage_save(pipe, task)
-        if needs_dlq:
-            assert self._atomic_dlq is not None  # noqa: S101 -- caller's guard is exactly this
-            self._atomic_dlq.stage_add(pipe, task, now)
-        folded_counters = False
-        if task.dag_run_id is not None:
-            self._atomic_state.stage_register_dag_run_task(pipe, task.dag_run_id, task.id, closed=not stuck)
-            if self._atomic_dag_run_terminal is not None:
-                self._atomic_dag_run_terminal.stage_record_dag_run_task_terminal(
-                    pipe, task.dag_run_id, task.id, outcome
-                )
-                folded_counters = True
-        await pipe.execute()
-        if task.dag_run_id is not None and not folded_counters:
-            await self.task_state.record_dag_run_task_terminal(task.dag_run_id, task.id, outcome)
+    def _stage_terminal_record(self, uow: _UnitOfWork, task: Task, *, stuck: bool) -> None:
+        """Stage a terminal task's record, its run membership (pending if stuck) and its run outcome."""
+        state, dag_run = self._atomic_state, self._atomic_dag_run
+        uow.save_record(task)
+        dag_run_id = task.dag_run_id
+        if dag_run_id is None:
+            return
+        outcome: DagRunOutcome = "failed" if stuck else "completed"
+        uow.state(lambda pipe: state.stage_register_dag_run_task(pipe, dag_run_id, task.id, closed=not stuck))
+        uow.state(lambda pipe: dag_run.stage_record_dag_run_task_terminal(pipe, dag_run_id, task.id, outcome))
 
     async def record_dag_run_task_terminal(self, task: Task) -> None:
         """
@@ -2587,12 +2432,7 @@ class StateManager:
 
     async def save_task(self, task: Task) -> Task:
         """Save the task state without extra validation."""
-        if self._atomic_state is not None:
-            pipe = self._atomic_state.pipeline(transaction=True)
-            self._atomic_state.stage_save(pipe, task)
-            await pipe.execute()
-        else:
-            await self.task_state.save_task(task)
+        await self.task_state.save_task(task)
         return task
 
     async def update_task_heartbeat(self, task: Task) -> None:

@@ -73,11 +73,12 @@ async def routing_backend(session_factory):
 
 class DummyTaskState:
     """
-    Non-atomic TaskStateProtocol stub for StateManager orchestration tests.
+    In-memory TaskStateProtocol stub: the unstaged half of ``AtomicDummyTaskState``.
 
-    Does NOT implement AtomicTaskStateProtocol, so StateManager sets _atomic_state=None
-    and uses saga mode for all state-save paths.  Heartbeat tracking is in-memory so
-    that get_stale_tasks() can return results without a real Redis sorted set.
+    StateManager requires an atomic task state, so it is not used on its own there; the
+    DLQ and scheduler adapters in the fixtures take it as their task reader. Heartbeat
+    tracking is in-memory so that get_stale_tasks() can return results without a real
+    Redis sorted set.
     """
 
     TASKS_BY_QUEUE = SharedTaskAdapterMixin.TASKS_BY_QUEUE
@@ -107,13 +108,6 @@ class DummyTaskState:
     async def task_exists(self, task_id: ULID) -> bool:
         return task_id in self._store
 
-    async def compare_and_set_status(self, task_id: ULID, expected: object, new: object) -> bool:
-        task = self._store.get(task_id)
-        if task is None or task.status != expected:
-            return False
-        task.set_status(new)  # type: ignore[arg-type]
-        return True
-
     async def get_unqueued_submitted_tasks(self, queues: object, submitted_before: dt.datetime) -> list[Task]:
         # The dummy keeps no queue membership of its own; the real backends are tested in
         # test_task_state_common.py and test_unclaimed_tasks.py.
@@ -129,13 +123,6 @@ class DummyTaskState:
             and t.completed_at is not None
             and t.completed_at < completed_before
         ]
-
-    async def save_task_if_status(self, task: Task, expected: object) -> bool:
-        current = self._store.get(task.id)
-        if current is None or current.status != expected:
-            return False
-        self._store[task.id] = task
-        return True
 
     async def get_active_tasks(self, queues: object) -> list[Task]:
         return [t for tid, t in self._store.items() if tid in self._heartbeats]
@@ -284,11 +271,12 @@ class DummyTaskState:
 
 class AtomicDummyTaskState(DummyTaskState):
     """
-    AtomicTaskStateProtocol stub — adds pipeline staging on top of DummyTaskState.
+    AtomicTaskStateProtocol + AtomicDagRunProtocol stub: pipeline staging on top of DummyTaskState.
 
-    StateManager detects this as atomic-capable and uses MULTI/EXEC pipelines.
     Pipeline-staged writes also update the in-memory _store so assertions against
-    _store still work even when operations went through a pipeline.
+    _store still work even when operations went through a pipeline. Its queue writes go
+    to the Redis pipeline; ``DummyTaskSubmit`` shares its key only when given it, so a
+    fixture chooses whether the queue joins the transaction.
     """
 
     def __init__(self, data_store: object) -> None:
@@ -328,20 +316,23 @@ class AtomicDummyTaskState(DummyTaskState):
 
     def stage_remove_heartbeat(self, pipe: object, task: Task) -> None:
         pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))  # type: ignore[union-attr]
+        self._heartbeats.pop(task.id, None)
 
     def stage_reopen_scope_task(self, pipe: object, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
-        pass
+        self.scope_calls.append(("reopen", scope_id, task_id))
 
-    async def atomic_dispatch_scheduled(self, task: Task, stage_extra: object) -> bool:
-        watched_task = self._store.get(task.id)
-        if watched_task is None or watched_task.status == TaskStatus.CANCELLED:
-            return False
-        task.set_status(TaskStatus.SUBMITTED)
-        pipe = self._data_store.pipeline(transaction=True)  # type: ignore[union-attr]
-        self.stage_requeue(pipe, task)
-        stage_extra(pipe)  # type: ignore[operator]
-        await pipe.execute()
-        return True
+    def stage_forget_dag_run_task_outcomes(
+        self, pipe: object, dag_run_id: ULID, task_ids: list[ULID]
+    ) -> None:
+        """No-op, as ``forget_dag_run_task_outcomes``."""
+
+    def stage_record_dag_run_task_terminal(
+        self, pipe: object, dag_run_id: ULID, task_id: ULID, outcome: object
+    ) -> None:
+        """No-op, as ``record_dag_run_task_terminal``."""
+
+    def stage_close_dag_run_task(self, pipe: object, dag_run_id: ULID, task_id: ULID) -> None:
+        raise NotImplementedError("AtomicDummyTaskState.stage_close_dag_run_task")
 
     async def atomic_save_if_status(
         self, task: Task, expected: object, stage_extra: object, *, require: object = None
@@ -371,14 +362,17 @@ class AtomicDummyTaskState(DummyTaskState):
     ) -> None:
         self.scope_calls.append(("init_fanout", dag_run_id, fanout))
 
-    async def submit_tasks_if_new(self, tasks: list[Task]) -> list[Task]:
+    async def submit_tasks_if_new(self, tasks: list[Task], *, enqueue: bool = True) -> list[Task]:
         fresh = [
             t for t in tasks if (cur := self._store.get(t.id)) is None or cur.status == TaskStatus.UNSUBMITTED
         ]
         pipe = self._data_store.pipeline(transaction=True)  # type: ignore[union-attr]
         for t in fresh:
             t.set_status(TaskStatus.SUBMITTED)
-            self.stage_submit_task(pipe, t)
+            if enqueue:
+                self.stage_submit_task(pipe, t)
+            else:
+                self.stage_save(pipe, t)
         await pipe.execute()
         return fresh
 
@@ -396,12 +390,18 @@ class DummyTaskSubmit:
     submit_task/enqueue write into the shared store so that get_task() on the paired
     DummyTaskState immediately reflects submitted tasks. Queue membership is tracked
     separately in ``queued`` so saga-mode tests can assert a task was actually
-    enqueued, not just that its blob was saved.
+    enqueued, not just that its blob was saved. Given the task state's *backend_key*, its
+    writes are staged into the task state's transaction; otherwise they run after it.
     """
 
-    def __init__(self, store: dict) -> None:
+    def __init__(self, store: dict, backend_key: str = "dummy-task-submit") -> None:
         self._store = store
+        self._backend_key = backend_key
         self.queued: set[ULID] = set()
+
+    @property
+    def backend_key(self) -> str:
+        return self._backend_key
 
     async def submit_task(self, task: Task) -> bool:
         self._store[task.id] = task
@@ -630,6 +630,7 @@ def _make_state_manager(
     dead_queue: object,
     task_scheduler: object,
     cron_dag_scheduler: object,
+    force_saga: bool = False,
 ) -> StateManager:
     sm = StateManager(
         routing,
@@ -640,6 +641,7 @@ def _make_state_manager(
         cron_dag_scheduler=cron_dag_scheduler,
         cancellation_bus=RedisCancellationBus(redis),
         routing_notifications=RedisRoutingNotifications(redis),
+        force_saga=force_saga,
     )
     sm.get_queue_config = sm.routing.get_queue_config
     sm.get_queues = sm.routing.get_queues
@@ -655,9 +657,9 @@ def dummy_task_adapter(redis: object) -> AtomicDummyTaskState:
 
 @pytest_asyncio.fixture
 async def state_manager(redis, dummy_routing_backend):
-    """StateManager backed by AtomicDummyTaskState + DummyTaskSubmit + DummyRoutingBackend."""
+    """StateManager backed by AtomicDummyTaskState + DummyTaskSubmit + DummyRoutingBackend, every store shared."""
     task_state = AtomicDummyTaskState(redis)
-    task_submit = DummyTaskSubmit(task_state._store)
+    task_submit = DummyTaskSubmit(task_state._store, task_state.backend_key)
     return _make_state_manager(
         redis,
         dummy_routing_backend,
@@ -720,15 +722,15 @@ async def state_manager_sql(redis, dummy_routing_backend, session_factory):
 @pytest_asyncio.fixture
 async def saga_state_manager(redis, dummy_routing_backend):
     """
-    StateManager with DummyTaskState (non-atomic) — _atomic_state is None.
+    StateManager with ``force_saga=True``: every store but the task state written after its commit.
 
-    This causes all checks of the form ``if self._atomic_state is not None`` to
-    evaluate False, exercising every saga-mode save, schedule, cancel, and DLQ path.
-    The DLQ, scheduler, and cron adapters are still backed by real Redis so that
+    The task state's own writes are still one transaction; the queue (DummyTaskSubmit's
+    ``enqueue``), DLQ, scheduler and cron writes run after it, exercising every saga-mode
+    path. The DLQ, scheduler, and cron adapters are still backed by real Redis so that
     add/remove helpers in tests work as expected.
     """
-    task_state = DummyTaskState()
-    task_submit = DummyTaskSubmit(task_state._store)
+    task_state = AtomicDummyTaskState(redis)
+    task_submit = DummyTaskSubmit(task_state._store, task_state.backend_key)
     return _make_state_manager(
         redis,
         dummy_routing_backend,
@@ -737,6 +739,7 @@ async def saga_state_manager(redis, dummy_routing_backend):
         dead_queue=RedisDeadQueue(redis, task_state),
         task_scheduler=RedisTaskScheduler(redis, task_state, dummy_routing_backend.get_all_queues),
         cron_dag_scheduler=RedisCronDAGScheduler(redis),
+        force_saga=True,
     )
 
 
@@ -751,7 +754,7 @@ async def cron_saga_state_manager(redis, dummy_routing_backend):
     in complete_task and the ``else`` branch in dispatch_cron_dag).
     """
     task_state = AtomicDummyTaskState(redis)
-    task_submit = DummyTaskSubmit(task_state._store)
+    task_submit = DummyTaskSubmit(task_state._store, task_state.backend_key)
     cron = DummyCronDAGScheduler()
     return _make_state_manager(
         redis,

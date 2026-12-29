@@ -71,7 +71,7 @@ async def test_task_processor_success():
 
     assert result_task.status == TaskStatus.COMPLETED
     assert result_task.results == {"result": "success"}
-    # claimed (CAS from SUBMITTED) when starting; the CAS-guarded save_task_if_status when done
+    # claimed (CAS from SUBMITTED) when starting; the CAS-guarded atomic_save_if_status when done
     state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.complete_task.assert_awaited_once_with(task)
 
@@ -486,7 +486,7 @@ async def test_task_processor_cancelled_with_continue_policy_uses_shield():
     # Task should complete successfully
     assert result_task.status == TaskStatus.COMPLETED
 
-    # save_task called when starting; the CAS-guarded save_task_if_status when done
+    # save_task called when starting; the CAS-guarded atomic_save_if_status when done
     state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.complete_task.assert_awaited_once_with(task)
 
@@ -528,7 +528,7 @@ async def test_task_processor_cancelled_with_stop_policy_no_shield():
     # Task should complete successfully
     assert result_task.status == TaskStatus.COMPLETED
 
-    # save_task called when starting; the CAS-guarded save_task_if_status when done
+    # save_task called when starting; the CAS-guarded atomic_save_if_status when done
     state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.complete_task.assert_awaited_once_with(task)
 
@@ -570,7 +570,7 @@ async def test_task_processor_cancelled_with_resubmit_policy_no_shield():
     # Task should complete successfully
     assert result_task.status == TaskStatus.COMPLETED
 
-    # save_task called when starting; the CAS-guarded save_task_if_status when done
+    # save_task called when starting; the CAS-guarded atomic_save_if_status when done
     state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.complete_task.assert_awaited_once_with(task)
 

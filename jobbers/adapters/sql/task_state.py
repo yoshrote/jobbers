@@ -2,7 +2,7 @@
 SQLAlchemy task state adapter.
 
 - `SQLTaskState` — TaskStateProtocol + AtomicTaskStateProtocol backed by SQLAlchemy.
-  Uses SELECT FOR UPDATE (non-SQLite) in atomic_dispatch_scheduled instead of WATCH/MULTI.
+  Uses SELECT FOR UPDATE (non-SQLite) in its compare-and-set saves instead of WATCH/MULTI.
 
 Shared helpers used by sql/task_submit.py are also defined here and re-exported.
 """
@@ -149,7 +149,7 @@ class SQLTaskState:
     TaskStateProtocol + AtomicTaskStateProtocol backed by SQLAlchemy.
 
     Tables: ``tasks`` / ``task_fan_in`` / ``dag_runs``.  Uses ``SQLTransactionBatch``
-    for staged writes.  ``atomic_dispatch_scheduled`` uses ``SELECT FOR UPDATE``
+    for staged writes.  ``atomic_save_if_status`` uses ``SELECT FOR UPDATE``
     (non-SQLite) instead of Redis WATCH/MULTI — no retry loop required.
     """
 
@@ -353,29 +353,6 @@ class SQLTaskState:
 
         pipe.add_op(_clear)
 
-    async def atomic_dispatch_scheduled(
-        self,
-        task: Task,
-        stage_extra: Callable[[TransactionHandle], None],
-    ) -> bool:
-        """
-        Transition a SCHEDULED task to SUBMITTED within a single SQL transaction.
-
-        Uses SELECT FOR UPDATE (non-SQLite) to lock the row for the duration of the
-        transaction — no retry loop required, unlike the Redis WATCH/MULTI path.
-        Returns True if dispatched, False if the task was missing or already CANCELLED.
-        """
-        pipe = self.pipeline(transaction=True)
-        current = await self.read_for_watch(pipe, task.id)
-        if current is None or current.status == TaskStatus.CANCELLED:
-            await pipe.execute()
-            return False
-        task.set_status(TaskStatus.SUBMITTED)
-        self.stage_requeue(pipe, task)
-        stage_extra(pipe)
-        await pipe.execute()
-        return True
-
     async def atomic_save_if_status(
         self,
         task: Task,
@@ -385,7 +362,7 @@ class SQLTaskState:
         require: Callable[[Task], bool] | None = None,
     ) -> bool:
         """
-        Apply the same guard as ``save_task_if_status``, plus a same-transaction extra staged op.
+        Save *task* only if its stored status is still ``expected``, with extra staged ops.
 
         Uses SELECT FOR UPDATE (non-SQLite) to lock the row for the duration of the
         transaction — no retry loop required, unlike the Redis WATCH/MULTI path.
@@ -414,12 +391,13 @@ class SQLTaskState:
         stage_extra(pipe)
         return list(await pipe.execute())
 
-    async def submit_tasks_if_new(self, tasks: list[Task]) -> list[Task]:
+    async def submit_tasks_if_new(self, tasks: list[Task], *, enqueue: bool = True) -> list[Task]:
         """
         Submit each task whose stored row is absent or UNSUBMITTED, in one transaction.
 
         Existing rows are read FOR UPDATE (non-SQLite), so a concurrent submitter of the
-        same task waits for this transaction and then sees it SUBMITTED.
+        same task waits for this transaction and then sees it SUBMITTED. *enqueue* False
+        saves the rows only (see ``AtomicTaskStateProtocol.submit_tasks_if_new``).
         """
         if not tasks:
             return []
@@ -431,7 +409,10 @@ class SQLTaskState:
                 fresh.append(t)
         for t in fresh:
             t.set_status(TaskStatus.SUBMITTED)
-            self.stage_submit_task(pipe, t)
+            if enqueue:
+                self.stage_submit_task(pipe, t)
+            else:
+                self.stage_save(pipe, t)
         await pipe.execute()
         return fresh
 
@@ -466,30 +447,6 @@ class SQLTaskState:
                 select(func.count()).select_from(tasks).where(tasks.c.id == str(task_id))
             )
             return (result.scalar() or 0) > 0
-
-    async def compare_and_set_status(self, task_id: ULID, expected: TaskStatus, new: TaskStatus) -> bool:
-        """Atomically transition status only if it currently equals ``expected``."""
-        async with self._sf() as session:
-            async with session.begin():
-                result = await session.execute(
-                    update(tasks)
-                    .where(tasks.c.id == str(task_id), tasks.c.status == expected.value)
-                    .values(status=new.value)
-                )
-                return bool(result.rowcount == 1)  # type: ignore[attr-defined]
-
-    async def save_task_if_status(self, task: Task, expected: TaskStatus) -> bool:
-        """Persist ``task`` exactly as given only if the stored status equals ``expected``."""
-        row = _task_to_row(task)
-        values = {k: v for k, v in row.items() if k != "id"}
-        async with self._sf() as session:
-            async with session.begin():
-                result = await session.execute(
-                    update(tasks)
-                    .where(tasks.c.id == row["id"], tasks.c.status == expected.value)
-                    .values(**values)
-                )
-                return bool(result.rowcount == 1)  # type: ignore[attr-defined]
 
     async def get_active_tasks(self, queues: set[str]) -> list[Task]:
         """Return tasks that have a non-null heartbeat_at for the given queues."""

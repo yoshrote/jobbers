@@ -381,90 +381,6 @@ class SharedTaskAdapterMixin(ABC):
             return None
         return self.unpack(task_id, raw_data)
 
-    async def compare_and_set_status(
-        self,
-        task_id: ULID,
-        expected: TaskStatus,
-        new: TaskStatus,
-    ) -> bool:
-        """
-        Atomically transition task status if the current status equals ``expected``.
-
-        Uses WATCH/MULTI for optimistic locking: retries on concurrent modification.
-        Returns True if the transition was applied, False if status did not match.
-        """
-        task_key = self.TASK_DETAILS(task_id=task_id)
-        while True:
-            pipe = self.data_store.pipeline()
-            await pipe.watch(task_key)
-            task = await self.read_for_watch(pipe, task_id)
-            if task is None or task.status != expected:
-                await pipe.unwatch()  # type: ignore[no-untyped-call]
-                return False
-            task.set_status(new)
-            pipe.multi()  # type: ignore[no-untyped-call]
-            self.stage_save(pipe, task)
-            try:
-                await pipe.execute()
-                return True
-            except WatchError:
-                continue
-
-    async def save_task_if_status(self, task: Task, expected: TaskStatus) -> bool:
-        """
-        Persist ``task`` exactly as given only if the stored task's status equals ``expected``.
-
-        Uses WATCH/MULTI for optimistic locking: retries on concurrent modification.
-        Unlike ``compare_and_set_status``, stages the caller-supplied ``task`` object
-        rather than a re-read-and-flipped copy.
-        """
-        task_key = self.TASK_DETAILS(task_id=task.id)
-        while True:
-            pipe = self.data_store.pipeline()
-            await pipe.watch(task_key)
-            current = await self.read_for_watch(pipe, task.id)
-            if current is None or current.status != expected:
-                await pipe.unwatch()  # type: ignore[no-untyped-call]
-                return False
-            pipe.multi()  # type: ignore[no-untyped-call]
-            self.stage_save(pipe, task)
-            try:
-                await pipe.execute()
-                return True
-            except WatchError:
-                continue
-
-    async def atomic_dispatch_scheduled(
-        self,
-        task: Task,
-        stage_extra: Callable[[TransactionHandle], None],
-    ) -> bool:
-        """
-        Atomically transition a SCHEDULED task to SUBMITTED using WATCH/MULTI.
-
-        Reads the task under WATCH; if it is missing or CANCELLED, unWATCHes and
-        returns False.  Otherwise sets status to SUBMITTED, stages a requeue, calls
-        stage_extra(pipe) for extra staged operations (e.g. scheduler removal), and
-        commits.  Retries transparently on WatchError.
-        """
-        task_key = self.TASK_DETAILS(task_id=task.id)
-        while True:
-            pipe = self.data_store.pipeline()
-            await pipe.watch(task_key)
-            watched_task = await self.read_for_watch(pipe, task.id)
-            if watched_task is None or watched_task.status == TaskStatus.CANCELLED:
-                await pipe.unwatch()  # type: ignore[no-untyped-call]
-                return False
-            task.set_status(TaskStatus.SUBMITTED)
-            pipe.multi()  # type: ignore[no-untyped-call]
-            self.stage_requeue(pipe, task)
-            stage_extra(pipe)
-            try:
-                await pipe.execute()
-                return True
-            except WatchError:
-                continue
-
     async def atomic_save_if_status(
         self,
         task: Task,
@@ -474,7 +390,7 @@ class SharedTaskAdapterMixin(ABC):
         require: Callable[[Task], bool] | None = None,
     ) -> bool:
         """
-        Apply the same guard as ``save_task_if_status``, plus a same-transaction extra staged op.
+        Save *task* only if its stored status is still ``expected``, with extra staged ops.
 
         Reads the stored task under WATCH; if its status matches ``expected`` (and
         ``require``, if given, accepts the stored task), stages the caller-supplied
@@ -514,12 +430,13 @@ class SharedTaskAdapterMixin(ABC):
             except WatchError:
                 continue
 
-    async def submit_tasks_if_new(self, tasks: list[Task]) -> list[Task]:
+    async def submit_tasks_if_new(self, tasks: list[Task], *, enqueue: bool = True) -> list[Task]:
         """
         Submit each task whose stored record is absent or UNSUBMITTED, in one MULTI/EXEC.
 
         The records are WATCHed while they are read, so a task another client submits in
-        between makes the transaction retry rather than submit it a second time.
+        between makes the transaction retry rather than submit it a second time. *enqueue*
+        False saves the records only (see ``AtomicTaskStateProtocol.submit_tasks_if_new``).
         """
         if not tasks:
             return []
@@ -538,7 +455,10 @@ class SharedTaskAdapterMixin(ABC):
             pipe.multi()  # type: ignore[no-untyped-call]
             for t in fresh:
                 t.set_status(TaskStatus.SUBMITTED)
-                self.stage_submit_task(pipe, t)
+                if enqueue:
+                    self.stage_submit_task(pipe, t)
+                else:
+                    self.stage_save(pipe, t)
             try:
                 await pipe.execute()
                 return fresh
@@ -1190,6 +1110,11 @@ class _SharedRedisTaskSubmitBase:
         self._data_store = data_store
         self._pack_fn = pack
         self._get_task_fn = get_task
+
+    @property
+    def backend_key(self) -> str:
+        """Same key as the task state on this client (``SharedTaskAdapterMixin.backend_key``)."""
+        return str(id(self._data_store))
 
     def _extra_submit_keys(self, task: Task) -> list[str]:
         """Extra KEYS[] args for SUBMIT_SCRIPT beyond the base 4 keys."""

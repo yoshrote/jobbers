@@ -230,3 +230,46 @@ resume does not see it either (it is not stuck). In a DAG run it also keeps the 
 progress" forever, so the run is never aged out. Not covered by the crash-point sweep, which
 does not go through the queue.
 
+
+## Saga-mode detection (refactor review issues 1, 2, 4; done)
+
+Found by the post-review refactor sweep. Saga mode had been redefined as "a store that does
+not share the task state's datastore connection", but `StateManager` still asked a
+different question of the task state ("does it support transactions?"), which every real
+task state answers yes. So its saga branches were dead outside the `DummyTaskState`
+fixture, and `force_saga` meant one thing for the scheduler/DLQ/cron stores and another for
+the DAG-run staging.
+
+- **The queue is detected like every other store.** `TaskSubmitProtocol` has a
+  `backend_key`; `_queue_shared` is true when it equals the task state's and `force_saga`
+  is off. Otherwise a submit or requeue commits the record `SUBMITTED` and enqueues after
+  (a crash in between is a task `--unclaimed-task-age` puts back), and a cancel leaves the
+  queue entry for the claim to drop.
+- **The task state must support transactions.** `StateManager` raises `TypeError` unless
+  it implements `AtomicTaskStateProtocol` and `AtomicDagRunProtocol`. Every
+  `_atomic_state is None` branch is gone, with `save_task_if_status`,
+  `compare_and_set_status`, `_record_outcome`, `_record_terminal_task_atomic`,
+  `_run_schedule_pipeline`, `StateManager.stage_submit_task` and the outcome/close
+  fallbacks. `force_saga` now has one meaning: every store but the task state, the queue
+  included, is written after the commit.
+- **`_UnitOfWork` applies the choice.** It gained `state`, `save_record`, `submit` and
+  `commit`; `requeue` and `remove_from_queue` route the queue write. `submit_tasks_batch`,
+  `dispatch_fanout`, `record_terminal_task`, cron dispatch, DLQ resubmit and scheduling all
+  build a unit of work instead of branching. `submit_tasks_if_new(enqueue=False)` saves the
+  records only, for a separate queue.
+- **Scheduler dispatch is a `transition` from `SCHEDULED`** (issue 4), with the scheduler
+  removal and the requeue in its unit of work; `atomic_dispatch_scheduled` is gone and
+  `SCHEDULED -> SUBMITTED` is in `ALLOWED_TRANSITIONS`. It is stricter than before: the old
+  dispatch queued any stored status but `CANCELLED`, so a task that had moved on (running,
+  say) could be queued a second time. It works on a copy and returns the task as
+  dispatched, or unchanged if not.
+
+Tests: `tests/test_separate_queue.py` runs every queue-writing path against the real Redis
+and SQL adapters with `force_saga=True` (a DAG to completion, a redone continuation's
+`only_new` submit, a crash between commit and enqueue, a cancelled task's leftover entry,
+scheduler dispatch, a retry and a resume). Dropping any of the after-commit enqueues, or the
+requeue's outcome forget, fails them. `saga_state_manager` now runs `AtomicDummyTaskState`
+with `force_saga=True`.
+
+Issue 6 (the stall path's own `dlq_saga_tasks` list, a duplicate DLQ add in saga mode) is
+untouched and still open, as are issues 3, 5, 7, 8 and 9.

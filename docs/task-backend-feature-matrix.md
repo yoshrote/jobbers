@@ -90,7 +90,7 @@ The critical difference in `get_all_tasks`: `redis` does **N+1 round-trips** (on
 
 ### Atomic pipeline mode
 
-**Condition:** all three adapters — `TaskStateProtocol`, `TaskSchedulerProtocol`, and `DeadQueueProtocol` — implement their `Atomic*` sub-protocols, *share one datastore connection* (equal `backend_key`: the same Redis client, or the same SQL database), and `force_saga=False`. The check is made per store: a scheduler or DLQ on another datastore is written as a saga step after the task state, while the stores that do share it keep their shared transaction.
+**Condition:** the task state always supports transactions (`StateManager` requires `AtomicTaskStateProtocol` and `AtomicDagRunProtocol`), so its own writes are always one transaction. Each other store -- the queue (`TaskSubmitProtocol`), scheduler, DLQ and cron scheduler -- joins it when it *shares the task state's datastore connection* (equal `backend_key`: the same Redis client, or the same SQL database), implements its `Atomic*` sub-protocol where it has one, and `force_saga=False`. The check is made per store: a store on another datastore is written as a saga step after the task state commits, while the stores that do share it keep their shared transaction.
 
 In practice this means all adapters belong to the same backend:
 
@@ -100,27 +100,26 @@ In practice this means all adapters belong to the same backend:
 | `redis_json` task state + `redis` scheduler + `redis_json` DLQ | ✅ | same Redis client; WATCH / MULTI / EXEC |
 | `sql` task state + `sql` scheduler + `sql` DLQ | ✅ | `SELECT FOR UPDATE` inside a single transaction; no retry needed |
 | any mixed combination | ❌ saga for the stores not on the task state's datastore | e.g. `sql` task state + `redis` DLQ: the DLQ add runs after the SQL commit |
-| `force_saga=True` | ❌ saga | explicit override for testing |
+| `force_saga=True` | ❌ saga for every store but the task state | explicit override for testing; the task state's own writes stay one transaction |
 
 Each multi-step operation builds a `pipeline(transaction=True)`, stages all writes with `stage_*` methods, then calls `pipe.execute()` once. The pipeline either commits entirely or not at all — no partial state is possible.
 
 ### Saga mode
 
-**Condition:** any adapter does not implement its `Atomic*` sub-protocol or is on a different datastore from the task state, or `force_saga=True`.
+**Condition:** a store is on a different datastore from the task state, or does not implement its `Atomic*` sub-protocol, or `force_saga=True`. The task state itself is never a saga store.
 
-Operations are split into sequential `await` calls ordered so the most durable write comes first. Partial failures leave the system in an intermediate state that the Cleaner process detects and compensates.
+The task state's transaction commits first; the separate store's write runs after it. Every status change is still a compare-and-set in the task state's transaction (`StateManager.transition`), so only the follow-on write to the separate store can be lost to a crash, and the Cleaner detects and compensates that.
 
-| Operation | Atomic pipeline | Saga (sequential fallback) | Cleaner compensation |
+| Operation | Shared transaction | Separate store (after the commit) | Cleaner compensation |
 | --- | --- | --- | --- |
-| `fail_task` | `stage_save` + `stage_add` DLQ in one pipeline | `save_task` → `add_to_dlq` | if save succeeds but DLQ add fails, Cleaner re-adds from task blob |
-| `resubmit_dead_tasks` | `stage_requeue` + `stage_remove` DLQ per task | `save_task` (all) → `remove_from_dlq` (each) | if remove fails, Cleaner ignores DLQ entries whose task status is SUBMITTED/STARTED |
-| `schedule_new_task` / `schedule_retry_task` | `stage_add` scheduler + `stage_save` in one pipeline | `save_task` → `scheduler.add` | if save succeeds but scheduler add fails, task stays SCHEDULED with no due entry; Cleaner's `recover_orphans` rescues it |
-| `dispatch_scheduled_task` | `atomic_dispatch_scheduled` (WATCH/MULTI or SELECT FOR UPDATE) + `stage_remove` scheduler | `compare_and_set_status(SCHEDULED → SUBMITTED)` → `scheduler.remove` → enqueue | `compare_and_set_status` is the optimistic guard; a concurrent cancel sets a different status, causing the CAS to no-op |
-| `request_task_cancellation` (SUBMITTED) | `atomic_save_if_status(CANCELLED, expected=SUBMITTED)` + `stage_remove_from_queue` | `save_task_if_status(CANCELLED, expected=SUBMITTED)` only — queue entry left in place | No Cleaner step: the worker that pops the entry fails its claim (`claim_task`) and drops the task |
-| `request_task_cancellation` (SCHEDULED) | `atomic_save_if_status(CANCELLED, expected=SCHEDULED)` + `stage_remove` scheduler | `save_task_if_status(CANCELLED, expected=SCHEDULED)` → `scheduler.remove` | if remove fails, the scheduler finds the task CANCELLED and skips its dispatch |
-| `save_task` | `stage_save` in pipeline | `save_task` directly | N/A — single write |
-| `submit_tasks_batch` | `stage_submit_task` per task in one pipeline | `save_task` (all, concurrent `asyncio.gather`) | N/A — enqueue is a no-op when task blob is authoritative |
-| `requeue_task` | `stage_requeue` in pipeline | `save_task(SUBMITTED)` only | N/A — same as submit path |
+| `fail_task` | compare-and-set + `stage_add` DLQ | compare-and-set → `add_to_dlq` | if the DLQ add is lost, the task stays FAILED and resumable but has no DLQ entry |
+| `resubmit_dead_tasks` | compare-and-set + `stage_requeue` + `stage_remove` DLQ per task | compare-and-set → `enqueue` (separate queue) → `remove_from_dlq` | a lost enqueue is a SUBMITTED task in no queue (`--unclaimed-task-age`); a lost DLQ remove is an entry whose task is no longer stuck, removed by the next resubmit |
+| `schedule_new_task` / `schedule_retry_task` | save (or compare-and-set) + `stage_add` scheduler | save → `scheduler.add` | if the scheduler add is lost, the task stays SCHEDULED with no due entry; `--recover-orphaned-scheduled` rescues it |
+| `dispatch_scheduled_task` | compare-and-set from SCHEDULED + `stage_requeue` + `stage_remove` scheduler | compare-and-set → `scheduler.remove` → `enqueue` | a lost enqueue: `--unclaimed-task-age`; a scheduler entry popped again finds the task SUBMITTED and is skipped |
+| `request_task_cancellation` (SUBMITTED) | compare-and-set from SUBMITTED + `stage_remove_from_queue` | compare-and-set only — queue entry left in place | No Cleaner step: the worker that pops the entry fails its claim (`claim_task`) and drops the task |
+| `request_task_cancellation` (SCHEDULED) | compare-and-set from SCHEDULED + `stage_remove` scheduler | compare-and-set → `scheduler.remove` | if the remove is lost, the scheduler finds the task CANCELLED and skips its dispatch |
+| `submit_tasks_batch` | `stage_submit_task` per task | records in one transaction → `enqueue` each | a lost enqueue: `--unclaimed-task-age` |
+| `requeue_task`, retries, resume | compare-and-set + `stage_requeue` | compare-and-set (with the outcome forget and scope reopen) → `enqueue` | a lost enqueue: `--unclaimed-task-age` |
 
 ### Cron atomic sub-mode
 
