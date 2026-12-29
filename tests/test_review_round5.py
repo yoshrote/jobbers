@@ -190,9 +190,9 @@ async def test_a_task_spawned_while_the_cancel_lists_the_run_is_cancelled(sm, mo
     late = _probe(dag_run_id=dag_run_id)
     real = sm.task_state.mark_dag_run_cancelling
 
-    async def _spawn_lands_first(run_id: ULID) -> None:
+    async def _spawn_lands_first(run_id: ULID) -> bool:
         await sm.spawn([late.model_copy(deep=True)])
-        await real(run_id)
+        return await real(run_id)
 
     monkeypatch.setattr(sm.task_state, "mark_dag_run_cancelling", _spawn_lands_first)
     result = await sm.request_dag_cancellation(dag_run_id)

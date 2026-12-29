@@ -38,7 +38,13 @@ from jobbers.models.dag import (
     ScopeCloseResult,
     dag_run_in_progress,
 )
-from jobbers.models.task import PaginationOrder, Task, TaskPagination, stored_task_matches
+from jobbers.models.task import (
+    PaginationOrder,
+    Task,
+    TaskAlreadyExistsError,
+    TaskPagination,
+    stored_task_matches,
+)
 from jobbers.models.task_status import TaskStatus
 from jobbers.utils.sql_transaction import SQLTransactionBatch
 
@@ -51,6 +57,10 @@ if TYPE_CHECKING:
     from jobbers.protocols import TransactionHandle
 
 logger = logging.getLogger(__name__)
+
+# How many times transact_on_records replans after its create-only insert found the record
+# another writer created; past that it raises (see transact_on_records).
+_CREATE_CONFLICT_ATTEMPTS = 5
 
 
 def _task_to_row(task: Task) -> dict[str, Any]:
@@ -134,6 +144,63 @@ def _row_to_task(row: Any) -> Task:
     return Task.model_validate(data)
 
 
+async def _register_dag_run(session: AsyncSession, task: Task) -> None:
+    """
+    Register the task's DAG run in ``dag_runs`` and its pending entry, if it isn't already tracked.
+
+    Operates on a session already inside an open transaction, so callers fold it into
+    the transaction that writes the task's record: membership is task-state data, and
+    a cancel that lists the run's tasks must find every task whose record committed.
+    """
+    if task.dag_run_id is None:
+        return
+    dag_run_id_str = str(task.dag_run_id)
+    task_id_str = str(task.id)
+    existing = await session.execute(select(dag_runs).where(dag_runs.c.dag_run_id == dag_run_id_str))
+    if existing.first() is None:
+        await session.execute(
+            insert(dag_runs).values(
+                dag_run_id=dag_run_id_str,
+                submitted_at=task.submitted_at,
+                name=task.dag_run_name or "",
+                status=DagRunStatus.RUNNING.value,
+                completed_count=0,
+                failed_count=0,
+            )
+        )
+    already_member = False
+    async with session.begin_nested() as sp:
+        try:
+            await session.execute(
+                insert(dag_run_pending).values(dag_run_id=dag_run_id_str, task_id=task_id_str)
+            )
+        except IntegrityError:
+            await sp.rollback()
+            already_member = True
+    if already_member:
+        # A task resubmitted after it closed -- an error handler re-fired by a second
+        # failure of its source -- is pending again, as on Redis.
+        await session.execute(
+            update(dag_run_pending)
+            .where(dag_run_pending.c.dag_run_id == dag_run_id_str, dag_run_pending.c.task_id == task_id_str)
+            .values(closed=False)
+        )
+
+
+async def _insert_new_task(session: AsyncSession, row: dict[str, Any]) -> None:
+    """
+    Insert a new task row; raise TaskAlreadyExistsError if one with its id exists.
+
+    The primary key decides, so of two submitters creating one id concurrently exactly
+    one succeeds. Raising out of the caller's transaction rolls back everything it wrote.
+    """
+    try:
+        async with session.begin_nested():
+            await session.execute(insert(tasks).values(**row))
+    except IntegrityError as exc:
+        raise TaskAlreadyExistsError(ULID.from_str(row["id"])) from exc
+
+
 async def _upsert_task(session: AsyncSession, row: dict[str, Any]) -> None:
     """INSERT or UPDATE a task row by id."""
     task_id = row["id"]
@@ -175,12 +242,16 @@ class SQLTaskState:
     # ── AtomicTaskStateProtocol: staged writes ─────────────────────────────
 
     def stage_save(self, pipe: TransactionHandle, task: Task) -> None:
-        """Stage an INSERT-or-UPDATE for this task."""
+        """Stage an INSERT-or-UPDATE for this task (an INSERT for one the transaction read as absent)."""
         row = _task_to_row(task)
         assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
+        batch = pipe
 
         async def _do_upsert(s: AsyncSession) -> None:
-            await _upsert_task(s, row)
+            if row["id"] in batch.create_only:
+                await _insert_new_task(s, row)
+            else:
+                await _upsert_task(s, row)
 
         pipe.add_op(_do_upsert)
 
@@ -224,48 +295,19 @@ class SQLTaskState:
         assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
         self.stage_save(pipe, task)
         self._stage_enqueue(pipe, task)
-        if task.dag_run_id is not None and task.submitted_at is not None:
-            dag_run_id_str = str(task.dag_run_id)
-            submitted_at = task.submitted_at
-            task_id_str = str(task.id)
-            dag_run_name = task.dag_run_name or ""
+        self.stage_register_dag_run(pipe, task)
 
-            async def _register_dag_run(s: AsyncSession) -> None:
-                existing = await s.execute(select(dag_runs).where(dag_runs.c.dag_run_id == dag_run_id_str))
-                if existing.first() is None:
-                    await s.execute(
-                        insert(dag_runs).values(
-                            dag_run_id=dag_run_id_str,
-                            submitted_at=submitted_at,
-                            name=dag_run_name,
-                            status=DagRunStatus.RUNNING.value,
-                            completed_count=0,
-                            failed_count=0,
-                        )
-                    )
-                already_member = False
-                async with s.begin_nested() as sp:
-                    try:
-                        await s.execute(
-                            insert(dag_run_pending).values(dag_run_id=dag_run_id_str, task_id=task_id_str)
-                        )
-                    except IntegrityError:
-                        await sp.rollback()
-                        already_member = True
-                if already_member:
-                    # A task resubmitted after it closed -- an error handler re-fired by a
-                    # second failure of its source -- is pending again, as on Redis, whose
-                    # SADD puts it back in the pending set.
-                    await s.execute(
-                        update(dag_run_pending)
-                        .where(
-                            dag_run_pending.c.dag_run_id == dag_run_id_str,
-                            dag_run_pending.c.task_id == task_id_str,
-                        )
-                        .values(closed=False)
-                    )
+    def stage_register_dag_run(self, pipe: TransactionHandle, task: Task) -> None:
+        """Stage the task's DAG-run registration (run row, pending membership) onto *pipe*."""
+        if task.dag_run_id is None or task.submitted_at is None:
+            return
+        assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
+        registered = task.model_copy()
 
-            pipe.add_op(_register_dag_run)
+        async def _register(s: AsyncSession) -> None:
+            await _register_dag_run(s, registered)
+
+        pipe.add_op(_register)
 
     def stage_remove_from_queue(self, pipe: TransactionHandle, task: Task) -> None:
         """Stage a DELETE from task_queue; task record in tasks is preserved."""
@@ -337,15 +379,9 @@ class SQLTaskState:
         stmt = select(tasks).where(tasks.c.id == str(task_id))
         if lock:
             stmt = stmt.with_for_update()
-        try:
-            result = await session.execute(stmt)
-        except Exception:
-            # This SELECT runs outside execute()'s own try/finally (the session must stay
-            # open for later staged writes in the same transaction on success), so a failure
-            # here must close the session itself or the connection leaks from the pool.
-            await pipe.abort()
-            raise
-        row = result.first()
+        # The session stays open for the writes staged after this read; the caller that
+        # opened the batch closes it on every exit (see atomic_save_if_status_results).
+        row = (await session.execute(stmt)).first()
         return _row_to_task(row) if row is not None else None
 
     def stage_set_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
@@ -377,6 +413,7 @@ class SQLTaskState:
         *,
         require: Callable[[Task], bool] | None = None,
         with_heartbeat: bool = False,
+        unless_cancelling: ULID | None = None,
     ) -> bool:
         """
         Save *task* only if its stored status is still ``expected``, with extra staged ops.
@@ -387,7 +424,10 @@ class SQLTaskState:
         matches ``expected``, or ``require`` rejects the stored task.
         """
         return (
-            await self.atomic_save_if_status_results(task, expected, stage_extra, require=require) is not None
+            await self.atomic_save_if_status_results(
+                task, expected, stage_extra, require=require, unless_cancelling=unless_cancelling
+            )
+            is not None
         )
 
     async def atomic_save_if_status_results(
@@ -398,24 +438,43 @@ class SQLTaskState:
         *,
         require: Callable[[Task], bool] | None = None,
         with_heartbeat: bool = False,
+        unless_cancelling: ULID | None = None,
     ) -> list[Any] | None:
         """``atomic_save_if_status``, returning the batch's per-op results (save first), or None if not applied."""
         pipe = self.pipeline(transaction=True)
-        current = await self.read_for_watch(pipe, task.id)
-        if not stored_task_matches(current, expected, require):
-            await pipe.execute()
-            return None
-        self.stage_save(pipe, task)
-        stage_extra(pipe)
         try:
-            return list(await pipe.execute())
-        except IntegrityError:
-            # A create (expected None) racing another create of the same id: the row did
-            # not exist when read (an absent row cannot be locked), and the primary key
-            # lets only one insert through. The whole transaction rolled back.
-            if expected is None:
+            current = await self.read_for_watch(pipe, task.id)
+            if not stored_task_matches(current, expected, require):
                 return None
-            raise
+            if unless_cancelling is not None and await self._run_cancelling_locked(pipe, unless_cancelling):
+                return None
+            self.stage_save(pipe, task)
+            stage_extra(pipe)
+            try:
+                return list(await pipe.execute())
+            except IntegrityError:
+                # A create (expected None) racing another create of the same id: the row did
+                # not exist when read (an absent row cannot be locked), and the primary key
+                # lets only one insert through. The whole transaction rolled back.
+                if expected is None:
+                    return None
+                raise
+        finally:
+            # The reads opened the batch's session and its transaction. Every exit but
+            # execute() (which closes it itself, making this a no-op) leaves it open, a
+            # BaseException included: a cancelled worker would otherwise hold the
+            # connection, and on SQLite a read transaction, until garbage collection.
+            await pipe.abort()
+
+    async def _run_cancelling_locked(self, pipe: TransactionHandle, dag_run_id: ULID) -> bool:
+        """Read the run's cancel flag in *pipe*'s transaction, locking its ``dag_runs`` row (after any task row)."""
+        assert isinstance(pipe, SQLTransactionBatch)  # noqa: S101
+        session = await pipe._get_session()
+        stmt = select(dag_runs.c.cancelled_at).where(dag_runs.c.dag_run_id == str(dag_run_id))
+        if self._use_for_update:
+            stmt = stmt.with_for_update()
+        row = (await session.execute(stmt)).first()
+        return row is not None and row.cancelled_at is not None
 
     async def save_task(self, task: Task) -> None:
         """Persist a task directly (non-staged)."""
@@ -773,7 +832,45 @@ class SQLTaskState:
         runs: Sequence[ULID] = (),
     ) -> bool:
         """Lock the records, then the runs' rows, read them, and stage *plan*'s writes (see protocol)."""
+        for attempt in range(1, _CREATE_CONFLICT_ATTEMPTS + 1):
+            try:
+                return await self._transact_once(task_ids, plan, runs)
+            except TaskAlreadyExistsError:
+                # A record read as absent was created by another writer before this commit:
+                # the insert refused to overwrite it and everything rolled back. Plan again
+                # from a fresh read, as Redis does after a WatchError. The fresh read finds
+                # the record, so a second conflict needs yet another creator in between; one
+                # that keeps recurring is a bug (a read that misses a stored row), raised
+                # rather than retried forever.
+                if attempt == _CREATE_CONFLICT_ATTEMPTS:
+                    raise
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _transact_once(
+        self,
+        task_ids: list[ULID],
+        plan: Callable[
+            [list[Task | None], frozenset[ULID]], Callable[[TransactionHandle], Awaitable[None]] | None
+        ],
+        runs: Sequence[ULID],
+    ) -> bool:
         pipe = self.pipeline(transaction=True)
+        try:
+            return await self._plan_and_commit(pipe, task_ids, plan, runs)
+        finally:
+            # As in atomic_save_if_status_results: close what the reads opened on any exit
+            # but execute(), a BaseException included.
+            await pipe.abort()
+
+    async def _plan_and_commit(
+        self,
+        pipe: SQLTransactionBatch,
+        task_ids: list[ULID],
+        plan: Callable[
+            [list[Task | None], frozenset[ULID]], Callable[[TransactionHandle], Awaitable[None]] | None
+        ],
+        runs: Sequence[ULID],
+    ) -> bool:
         # Task rows first, in id order, as every status change locks its task row before
         # ``dag_runs``: the opposite order deadlocks against it on Postgres.
         by_id: dict[ULID, Task | None] = {}
@@ -790,11 +887,7 @@ class SQLTaskState:
             )
             if self._use_for_update:
                 stmt = stmt.with_for_update()
-            try:
-                rows = (await session.execute(stmt)).all()
-            except Exception:
-                await pipe.abort()
-                raise
+            rows = (await session.execute(stmt)).all()
             cancelling = frozenset(ULID.from_str(r.dag_run_id) for r in rows if r.cancelled_at is not None)
             # An absent row could not be locked, and a creator holding a run row may have
             # written it before we got the row: read it again. Unlocked, so no task row is
@@ -804,15 +897,12 @@ class SQLTaskState:
                 if task is None:
                     by_id[task_id] = await self._read_in_batch(pipe, task_id, lock=False)
         stored = [by_id[t] for t in task_ids]
-        try:
-            stage = plan(stored, cancelling)
-            if stage is not None:
-                await stage(pipe)
-        except Exception:
-            # The batch's session is open from the reads; a plan or staging error must
-            # close it, or the connection leaks from the pool.
-            await pipe.abort()
-            raise
+        # The plan decides from these reads, so its writes are held to them: a record read
+        # as absent is created by an insert, which fails if another writer got there first.
+        pipe.create_only = {str(t) for t, task in by_id.items() if task is None}
+        stage = plan(stored, cancelling)
+        if stage is not None:
+            await stage(pipe)
         await pipe.execute()
         return stage is not None
 
@@ -1038,8 +1128,8 @@ class SQLTaskState:
             task_ids=task_ids,
         )
 
-    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
-        """Idempotently record that cancellation was requested for this run."""
+    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
+        """Record that cancellation was requested for this run, if it exists (see protocol)."""
         dag_run_id_str = str(dag_run_id)
         now = dt.datetime.now(dt.UTC)
         async with self._sf() as session:
@@ -1049,6 +1139,10 @@ class SQLTaskState:
                     .where(dag_runs.c.dag_run_id == dag_run_id_str, dag_runs.c.cancelled_at.is_(None))
                     .values(cancelled_at=now)
                 )
+                found = await session.execute(
+                    select(dag_runs.c.dag_run_id).where(dag_runs.c.dag_run_id == dag_run_id_str)
+                )
+                return found.first() is not None
 
     async def is_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
         """Cheap check: has cancellation been requested for this run."""

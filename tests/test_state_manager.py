@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from ulid import ULID
 
 from jobbers import registry
@@ -40,6 +40,7 @@ from jobbers.state_manager import (
     UserCancellationError,
 )
 from jobbers.utils.mermaid_dag import parse_mermaid_dag
+from jobbers.utils.sql_engine import create_sql_engine
 from tests.conftest import DummyCronDAGScheduler, DummyTaskSubmit
 
 FROZEN_TIME = dt.datetime.fromisoformat("2021-01-01T00:00:00+00:00")
@@ -3422,7 +3423,7 @@ async def pooled_routing(request, redis, tmp_path):
     if request.param == "redis":
         yield RedisRoutingBackend(redis)
         return
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'routing.db'}")
+    engine = create_sql_engine(f"sqlite+aiosqlite:///{tmp_path / 'routing.db'}")
     await run_migrations(engine)
     yield SQLRoutingBackend(async_sessionmaker(engine, expire_on_commit=False))
     await engine.dispose()

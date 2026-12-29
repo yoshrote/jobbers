@@ -8,7 +8,7 @@ Grouped by root cause:
   heartbeat it judged stale (finding 3).
 - B. State written ahead of a step is removed by every path that abandons the step: a
   DAG whose root is refused by its rate limit leaves no fan-in tracking (finding 1), and
-  a task put back after its worker died keeps no heartbeat (finding 5).
+  a task put back after its worker died holds no heartbeat (finding 5; the lease settles it).
 
 Finding 4 (a scheduler entry left by a dispatch that loses its compare-and-set) is not
 reproducible: both ways out of SCHEDULED remove the entry, so a losing dispatch finds it
@@ -255,21 +255,17 @@ async def test_an_admitted_dag_keeps_its_fan_in_tracking(sm):
 @pytest.mark.asyncio
 async def test_a_task_put_back_after_its_worker_died_keeps_no_heartbeat(sm):
     """
-    Finding 5: the claim writes the heartbeat before its compare-and-set.
+    Finding 5, as the heartbeat lease now settles it: a worker that dies before its claim commits leaves no heartbeat.
 
-    A worker killed between the two leaves a heartbeat entry on a task stored SUBMITTED.
-    The put-back must remove it: otherwise the task shows as running, and if it is then
-    cancelled before a worker claims it, the entry stays for good and the queue always
-    reports running work.
+    The claim creates the lease in its own transaction, so a task popped and never
+    claimed holds none: it never shows as running, and a cancel before a worker claims
+    it leaves the queue reporting no running work.
     """
     task = Task(id=ULID(), name="second", version=0, queue="default")
     await sm.submit_task(task)
-    claiming = (await _pop(sm)).model_copy(deep=True)
-    claiming.set_status(TaskStatus.STARTED)
-    claiming.heartbeat_at = dt.datetime.now(dt.UTC)
-    claiming.heartbeat_at = dt.datetime.now(dt.UTC)
-    await sm.task_state.update_task_heartbeat(claiming)  # the claim's first write; the worker dies here
+    assert await _pop(sm) is not None  # ... and the worker dies here, before its claim
 
+    assert (await _get(sm, task.id)).heartbeat_at is None
     await sm.clean(unclaimed_task_age=NOW)
 
     stored = await _get(sm, task.id)

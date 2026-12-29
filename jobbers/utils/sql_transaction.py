@@ -34,6 +34,11 @@ class SQLTransactionBatch:
         self._session_factory = session_factory
         self._session: AsyncSession | None = None
         self._ops: list[Callable[[AsyncSession], Awaitable[object]]] = []
+        # Ids of records the transaction decided are absent: a staged save of one inserts
+        # rather than upserts, so a row another writer created meanwhile makes the commit
+        # fail (``TaskAlreadyExistsError``) instead of being overwritten. Set by
+        # ``SQLTaskState.transact_on_records``, which then plans again from a fresh read.
+        self.create_only: set[str] = set()
 
     async def _get_session(self) -> AsyncSession:
         """Return the open session, creating and beginning a transaction if needed."""

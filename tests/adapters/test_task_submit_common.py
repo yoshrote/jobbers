@@ -137,8 +137,14 @@ async def test_enqueue_does_not_duplicate_task_blob_write(task_adapter):
 
 
 @pytest.mark.asyncio
-async def test_enqueue_registers_dag_run(task_adapter):
-    """enqueue() registers the task's DAG run, matching submit_task()'s behavior."""
+async def test_enqueue_writes_only_the_queue_entry(task_adapter):
+    """
+    enqueue() adds the queue entry and nothing else: run membership is task-state data.
+
+    It goes with the record, in the task state's transaction (stage_register_dag_run), so a
+    separate queue's after-commit enqueue cannot leave a committed task outside its run, where
+    a DAG cancel's listing would miss it.
+    """
     state, submit = task_adapter
     dag_run_id = ULID.from_str("01JQC31AJP7TSA9X8AEP64XG09")
     task = make_task()
@@ -147,9 +153,8 @@ async def test_enqueue_registers_dag_run(task_adapter):
 
     await submit.enqueue(task)
 
-    run = await state.get_dag_run(dag_run_id)
-    assert run is not None
-    assert ULID1 in run.task_ids
+    assert await state.get_dag_run(dag_run_id) is None
+    assert (await submit.get_next_task(queues={"default"}, pop_timeout=0)).id == ULID1
 
 
 @pytest.mark.asyncio
@@ -172,12 +177,12 @@ async def test_submit_task_dag_run_shared_by_multiple_tasks(task_adapter):
 
 
 @pytest.mark.asyncio
-async def test_enqueue_dag_run_reregistration_is_idempotent(task_adapter):
+async def test_stage_register_dag_run_registers_and_is_idempotent(task_adapter):
     """
-    Re-enqueuing the same task into the same dag_run_id (e.g. a retry re-dispatch) does not error.
+    Staged membership registers the task in its run, and registering it again does not error.
 
-    Exercises the IntegrityError-guarded nested-transaction insert in _register_dag_run's
-    dag_run_pending upsert -- the same (dag_run_id, task_id) pair is registered twice.
+    A retry re-registers the same (dag_run_id, task_id) pair; on SQL that exercises the
+    IntegrityError-guarded insert in _register_dag_run.
     """
     state, submit = task_adapter
     dag_run_id = ULID.from_str("01JQC31AJP7TSA9X8AEP64XG09")
@@ -186,7 +191,9 @@ async def test_enqueue_dag_run_reregistration_is_idempotent(task_adapter):
     await state.save_task(task)
 
     for _ in range(2):
-        await submit.enqueue(task)
+        pipe = state.pipeline(transaction=True)
+        state.stage_register_dag_run(pipe, task)
+        await pipe.execute()
 
     run = await state.get_dag_run(dag_run_id)
     assert run is not None

@@ -124,8 +124,7 @@ async def test_get_or_create_sql_pops_pool_params_from_url_for_non_sqlite(monkey
     mock_engine.sync_engine = MagicMock()
 
     with (
-        patch("jobbers.db.create_async_engine", return_value=mock_engine) as mock_create,
-        patch("jobbers.db.event.listens_for", return_value=lambda fn: fn),
+        patch("jobbers.db.create_sql_engine", return_value=mock_engine) as mock_create,
         patch("jobbers.db.run_migrations", new=AsyncMock()),
         patch("jobbers.db.async_sessionmaker", return_value=AsyncMock()),
     ):
@@ -155,8 +154,7 @@ async def test_get_or_create_sql_ignores_pool_params_for_sqlite(monkeypatch):
     mock_engine.sync_engine = MagicMock()
 
     with (
-        patch("jobbers.db.create_async_engine", return_value=mock_engine) as mock_create,
-        patch("jobbers.db.event.listens_for", return_value=lambda fn: fn),
+        patch("jobbers.db.create_sql_engine", return_value=mock_engine) as mock_create,
         patch("jobbers.db.run_migrations", new=AsyncMock()),
         patch("jobbers.db.async_sessionmaker", return_value=AsyncMock()),
     ):

@@ -507,8 +507,14 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     # DAG run cancellation — a persisted marker, since "cancelling" can't be derived
     # from the completed/failed counters alone (a run can be cancelling with zero
     # failures recorded yet).
-    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
-        """Idempotently record that cancellation was requested for this run."""
+    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
+        """
+        Idempotently record that cancellation was requested for this run; return whether the run exists.
+
+        Checks the run exists and marks it in one step, so a run deleted meanwhile (the
+        Cleaner's sweep) gets no flag: nothing would remove one, since the sweep walks
+        only existing runs.
+        """
         ...
 
     async def is_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
@@ -662,6 +668,17 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
     def stage_register_dag_run_task(
         self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID, *, closed: bool
     ) -> None: ...
+    def stage_register_dag_run(self, pipe: TransactionHandle, task: Task) -> None:
+        """
+        Stage a submitted task's DAG-run registration: the run's index entry and record, and its pending membership.
+
+        A no-op for a task outside a run. Staged with the task's record whatever the
+        queue: membership is task-state data, and a DAG cancel lists the run's tasks after
+        marking it, so it must find every task whose record committed before the mark.
+        ``stage_submit_task`` stages it too.
+        """
+        ...
+
     async def read_for_watch(self, pipe: TransactionHandle, task_id: ULID) -> Task | None: ...
 
     async def stage_init_fanout(
@@ -726,6 +743,7 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         *,
         require: Callable[[Task], bool] | None = None,
         with_heartbeat: bool = False,
+        unless_cancelling: ULID | None = None,
     ) -> bool:
         """
         Save *task* only if its stored status is still ``expected``, with extra staged ops.
@@ -748,6 +766,14 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         every heartbeat in the queue makes the transaction retry. Only the Cleaner's
         stall write asks.
 
+        ``unless_cancelling`` names a DAG run whose cancel flag is read under the same
+        guard: if the run is marked cancelling, nothing is written and False is
+        returned. ``StateManager.transition`` passes it for every write that puts a DAG
+        task back in its queue or the scheduler, so no such write can land behind a
+        cancel that already listed the task. Redis WATCHes the run's flag key; SQL locks
+        the run's ``dag_runs`` row after the task row, the order every status change
+        takes them in.
+
         Locking strategy: WATCH/MULTI (Redis) or SELECT FOR UPDATE (SQL).
         """
         ...
@@ -760,6 +786,7 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         *,
         require: Callable[[Task], bool] | None = None,
         with_heartbeat: bool = False,
+        unless_cancelling: ULID | None = None,
     ) -> list[Any] | None:
         """
         ``atomic_save_if_status``, returning the transaction's per-op results, or None if not applied.

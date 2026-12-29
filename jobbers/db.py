@@ -4,9 +4,8 @@ import os
 from typing import TYPE_CHECKING
 
 import redis.asyncio as redis
-from sqlalchemy import event
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from jobbers.adapters import (
     RedisDeadQueue,
@@ -27,6 +26,7 @@ from jobbers.adapters.redis_json import RedisJSONRoutingBackend
 from jobbers.adapters.sql import SQLRoutingBackend
 from jobbers.adapters.static import StaticCronDAGScheduler, StaticRoutingBackend
 from jobbers.migrations.runner import run_migrations
+from jobbers.utils.sql_engine import create_sql_engine
 
 if TYPE_CHECKING:
     from jobbers.protocols import (
@@ -192,14 +192,8 @@ async def _get_or_create_sql(features: set[str]) -> async_sessionmaker[AsyncSess
             if param in remaining_query:
                 engine_kwargs[param] = cast(remaining_query.pop(param))  # type: ignore[arg-type]
         url = url.set(query=remaining_query)
-    _engine = create_async_engine(url, **engine_kwargs)
-
-    @event.listens_for(_engine.sync_engine, "connect")
-    def set_sqlite_pragma(dbapi_conn: object, connection_record: object) -> None:
-        if db_path.startswith("sqlite"):
-            cursor = dbapi_conn.cursor()  # type: ignore[attr-defined]
-            cursor.execute("PRAGMA foreign_keys=ON")
-            cursor.close()
+    # SQLite gets an explicit BEGIN, so a savepoint cannot commit early (see create_sql_engine).
+    _engine = create_sql_engine(url, **engine_kwargs)
 
     await run_migrations(_engine, features=features)
     _session_factory = async_sessionmaker(_engine, expire_on_commit=False)

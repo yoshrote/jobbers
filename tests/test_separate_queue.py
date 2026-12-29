@@ -344,3 +344,37 @@ async def test_cron_dispatch_crashing_before_the_reschedule_fires_again_not_neve
 
     assert await sm.cron_dag_scheduler.get_next_run_at(entry.id) == run_at  # still due
     assert await sm.task_submit.get_next_task(["default"], pop_timeout=1) is not None  # the run exists
+
+
+@pytest.mark.asyncio
+async def test_a_task_spawned_just_before_a_cancel_is_in_the_run_the_cancel_lists(sm, monkeypatch):
+    """
+    The spawn committed before the cancel marked the run; its queue entry follows the commit.
+
+    The cancel lists the run's tasks after marking it, so the task must already be one of
+    them when its record commits: its run membership goes with the record, not with the
+    queue entry written after. Otherwise the cancel misses it and a worker runs it.
+    """
+    (root,) = parse_mermaid_dag('flowchart TD\n    A["work"]')
+    dag_run_id, _ = await sm.submit_dag(root, name="t")
+    late = Task(id=ULID(), name="next", version=0, queue="default", dag_run_id=dag_run_id)
+    real = sm.task_submit.enqueue
+    cancelled: list[Any] = []
+
+    async def _cancel_lands_before_the_entry(task: Task) -> None:
+        if task.id == late.id and not cancelled:
+            cancelled.append(await sm.request_dag_cancellation(dag_run_id))
+        await real(task)
+
+    monkeypatch.setattr(sm.task_submit, "enqueue", _cancel_lands_before_the_entry)
+    await sm.spawn([late.model_copy(deep=True)], register=False)
+    monkeypatch.undo()
+
+    assert cancelled
+    assert cancelled[0] is not None
+    assert late.id in {r.task_id for r in cancelled[0].tasks if r.status == "cancelled"}
+    assert (await _stored(sm, late.id)).status == TaskStatus.CANCELLED
+    while (popped := await _pop(sm)) is not None:  # leftover entries: each claim fails
+        popped.set_status(TaskStatus.STARTED)
+        assert not await sm.claim_task(popped)
+    assert CALLS["next"] == 0

@@ -176,14 +176,17 @@ class _UnitOfWork:
         """
         Submit the task (already set ``SUBMITTED``): its record, run membership and queue entry.
 
-        With a separate queue the record is committed first, ``SUBMITTED`` in no queue,
-        and the entry (with run membership, which ``enqueue`` writes) follows: a crash in
-        between is a task the Cleaner's unclaimed-task check puts back.
+        With a separate queue the record and its run membership are committed first,
+        ``SUBMITTED`` in no queue, and the entry follows: a crash in between is a task the
+        Cleaner's unclaimed-task check puts back. Membership is never left to follow the
+        commit: a DAG cancel marks the run, then lists its tasks, and must find every task
+        whose record committed before the mark.
         """
         state = self._sm._atomic_state
         if self._sm._queue_shared:
             return self.state(lambda pipe: state.stage_submit_task(pipe, task))
         self.save_record(task)
+        self.state(lambda pipe: state.stage_register_dag_run(pipe, task))
         self._after.append(lambda: self._sm.task_submit.enqueue(task))
         return self
 
@@ -295,6 +298,14 @@ def _same_submission(read: Task) -> Callable[[Task], bool]:
         return stored.submitted_at == seen
 
     return _check
+
+
+# A write that takes a DAG task from one of these statuses into a queue or the scheduler
+# puts work back into its run: a retry, a shutdown RESUBMIT, scheduler dispatch, the
+# Cleaner's put-back of an unclaimed task. ``transition`` guards each on the run's cancel
+# flag. (A resume or DLQ retry starts from a stuck status, and lifts the cancel first.)
+_LIVE_STATUSES = frozenset({TaskStatus.STARTED, TaskStatus.SCHEDULED, TaskStatus.SUBMITTED})
+_PUT_BACK_STATUSES = frozenset({TaskStatus.SUBMITTED, TaskStatus.SCHEDULED})
 
 
 def _cancel_at_spawn(task: Task) -> None:
@@ -610,6 +621,16 @@ class StateManager:
         Cleaner's stall): a worker killed after such a write committed must not leave a
         finished task holding a heartbeat, which nothing would then remove, and which
         would list it as running.
+
+        **No work goes back into a cancelling run.** A write that puts a DAG task from a
+        live status back in its queue or the scheduler (a retry, a shutdown ``RESUBMIT``,
+        scheduler dispatch, the Cleaner's put-back) is refused if the run is marked
+        cancelling, read under the same guard as the compare-and-set, and the task is
+        recorded ``CANCELLED`` instead (``*task*`` is updated to match; True is returned,
+        since a write applied). A DAG cancel marks the run, then cancels what it lists;
+        a task it listed as running was left to the broadcast, which skips a task whose
+        function has returned or raised, so without this a retry landing after the
+        listing ran the task again in the cancelled run.
         """
         if task.status not in ALLOWED_TRANSITIONS.get(expected, frozenset()):
             raise ValueError(f"task {task.id}: {expected} -> {task.status} is not an allowed transition")
@@ -617,16 +638,50 @@ class StateManager:
             uow = self._unit_of_work()
         if expected == TaskStatus.STARTED and task.status != TaskStatus.STARTED:
             uow.remove_heartbeat(task)
+        guard_run = (
+            task.dag_run_id
+            if task.dag_run_id is not None
+            and task.status in _PUT_BACK_STATUSES
+            and expected in _LIVE_STATUSES
+            else None
+        )
 
         def _stage(pipe: TransactionHandle) -> None:
             uow.stage(pipe)
             self._stage_outcome(pipe, task)
 
         applied = await self._atomic_state.atomic_save_if_status(
-            task, expected, _stage, require=require, with_heartbeat=with_heartbeat
+            task,
+            expected,
+            _stage,
+            require=require,
+            with_heartbeat=with_heartbeat,
+            unless_cancelling=guard_run,
         )
         if applied:
             await uow.run_after()
+            return True
+        if guard_run is not None and await self.is_dag_run_cancelling(guard_run):
+            return await self._cancel_instead_of_put_back(task, expected=expected, require=require)
+        return False
+
+    async def _cancel_instead_of_put_back(
+        self, task: Task, *, expected: TaskStatus, require: Callable[[Task], bool] | None
+    ) -> bool:
+        """Record a task ``CANCELLED`` that a write would have put back into its cancelling run (see ``transition``)."""
+        was = task.status
+        task.errors.append(
+            f"not {'scheduled' if was == TaskStatus.SCHEDULED else 'queued'}: its DAG run is being cancelled"
+        )
+        task.set_status(TaskStatus.CANCELLED)
+        uow = self._unit_of_work()
+        if expected == TaskStatus.SCHEDULED:
+            uow.scheduler_remove(task)
+        elif expected == TaskStatus.SUBMITTED:
+            uow.remove_from_queue(task)
+        applied = await self.transition(task, expected=expected, uow=uow, require=require)
+        if applied:
+            logger.info("Task %s cancelled instead of %s: its DAG run is being cancelled.", task.id, was)
         return applied
 
     async def create_task(self, task: Task, *, uow: _UnitOfWork | None = None) -> bool:
@@ -835,18 +890,16 @@ class StateManager:
         async def _put_back(stored: Task) -> Task | None:
             task = stored.model_copy(deep=True)
             task.set_status(TaskStatus.SUBMITTED)  # a new submitted_at: the claim guard's token
-            # The dead worker's claim wrote its heartbeat before its compare-and-set
-            # (claim_task), so it may have left one: the task would show as running, and
-            # if cancelled before a worker claims it, keep the entry for good.
-            task.heartbeat_at = None
+            # No heartbeat to clean up: the claim creates the lease in its own transaction,
+            # so a task whose claim never committed holds none.
             applied = await self.transition(
                 task,
                 expected=TaskStatus.SUBMITTED,
-                uow=self._unit_of_work().remove_heartbeat(task).requeue(task),
+                uow=self._unit_of_work().requeue(task),
                 require=_same_submission(stored),
             )
-            if not applied:
-                return None
+            if not applied or task.status != TaskStatus.SUBMITTED:
+                return None  # lost to a claim, or cancelled instead: its DAG run is being cancelled
             unclaimed_tasks_requeued.add(1, {"queue": task.queue, "task": task.name})
             logger.warning(
                 "Task %s was stored SUBMITTED in no queue (popped by a worker that died "
@@ -1094,7 +1147,7 @@ class StateManager:
         applied = await self.transition(
             task, expected=TaskStatus.STARTED, uow=self._unit_of_work().scheduler_add(task, run_at)
         )
-        if applied:
+        if applied and task.status == TaskStatus.SCHEDULED:
             logger.info("Task %s scheduled for retry at %s.", task.id, run_at)
         return applied
 
@@ -1106,7 +1159,7 @@ class StateManager:
         """
         task.set_status(TaskStatus.SUBMITTED)
         applied = await self.requeue_if_started(task)
-        if applied:
+        if applied and task.status == TaskStatus.SUBMITTED:
             logger.info("Task %s requeued for immediate retry.", task.id)
         return applied
 
@@ -1160,7 +1213,8 @@ class StateManager:
         uow = self._unit_of_work().scheduler_remove(dispatched).requeue(dispatched)
         if not await self.transition(dispatched, expected=TaskStatus.SCHEDULED, uow=uow):
             return task
-        logger.info("Task %s dispatched to queue %s.", task.id, task.queue)
+        if dispatched.status == TaskStatus.SUBMITTED:
+            logger.info("Task %s dispatched to queue %s.", task.id, task.queue)
         return dispatched
 
     async def _previous_cron_run_active(self, entry: CronDAGEntry) -> bool:
@@ -1515,9 +1569,8 @@ class StateManager:
 
         Returns None if the run does not exist.
         """
-        if await self.get_dag_run(dag_run_id) is None:
-            return None
-        await self.task_state.mark_dag_run_cancelling(dag_run_id)
+        if not await self.task_state.mark_dag_run_cancelling(dag_run_id):
+            return None  # no such run; checked and marked in one step, so a swept run gets no flag
         # Listed after the mark: a spawn decides under its guard whether the run is
         # cancelling, so one that committed before the mark queued its task, which this
         # listing then includes; listed first, that task would be missed and run.

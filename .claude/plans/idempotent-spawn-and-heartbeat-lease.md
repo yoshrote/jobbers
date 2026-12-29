@@ -145,6 +145,45 @@ Tests: `tests/test_review_round5.py` (Redis and SQL), and contract tests in
 `tests/adapters/test_task_state_common.py` (a record write never creates a heartbeat;
 the plan sees the runs being cancelled).
 
+## Follow-up review (round 6)
+
+Root cause of findings 1-4: a write depended on a fact checked or written in a different
+step from the write itself.
+
+- **No work goes back into a cancelling run (finding 2, and the `RESUBMIT` shutdown).**
+  `_handle_retry` read the cancel flag outside any guard, so a retry landing after the
+  cancel listed the task as running requeued it. `transition` now guards every put-back
+  of a DAG task (a live status to `SUBMITTED`/`SCHEDULED`) with
+  `atomic_save_if_status(unless_cancelling=)`, reading the flag under the status
+  guard (Redis WATCHes `DAG_RUN_CANCELLING`; SQL locks `dag_runs` after the task row),
+  and records the task `CANCELLED` when it is set (`_cancel_instead_of_put_back`).
+- **Run membership goes with the record (finding 1).** With a separate queue, `enqueue`
+  wrote the membership after the commit, so a cancel's listing could miss a committed
+  task. Membership is staged in the task state's transaction (`stage_register_dag_run`);
+  `enqueue` writes only the queue entry.
+- **SQL creates insert-only (finding 3).** A record read absent was created with the
+  upsert, so a creator acting on a stale read overwrote another's task. It is now a plain
+  insert (`SQLTransactionBatch.create_only`); a duplicate key reruns the plan.
+- **Check-and-mark in one step (finding 4).** `mark_dag_run_cancelling` checks the run
+  exists and sets the flag together (a Redis script over the run index) and returns
+  whether it did, so a run swept mid-request leaks no flag.
+- **Finding 5.** The unclaimed put-back's stale comment and no-op heartbeat removal are
+  gone; a put-back the guard turns into a cancel is not counted as requeued.
+
+- **SQLite savepoints committed early (found by the crash sweep).** The driver sends no
+  `BEGIN` before a `SAVEPOINT`, so a savepoint that ran first opened the transaction and
+  committed it on release: a fan-out dispatch killed partway kept its collector's record,
+  and the resume skipped the fan-out. Every engine now comes from `create_sql_engine`,
+  which sends `BEGIN IMMEDIATE` itself on SQLite (immediate: under a deferred `BEGIN`, a redo's spawn and its concurrent heartbeat refresh, each reading then writing, had SQLite refuse one with `database is locked`). With real transactions the test database moved
+  from `:memory:` (one connection every session shared) to a file per test, and the batch
+  a read opens is closed by its owner on every exit, a `BaseException` included
+  (`atomic_save_if_status_results`, `_transact_once`). The create-only replan is capped at
+  `_CREATE_CONFLICT_ATTEMPTS` (5), then raises.
+
+Tests: `tests/test_review_round6.py` (Redis and SQL), `tests/test_sql_engine.py`, and
+`test_a_task_spawned_just_before_a_cancel_is_in_the_run_the_cancel_lists` in
+`tests/test_separate_queue.py`.
+
 ## Tests
 
 `tests/test_spawn_and_lease.py`, on Redis and SQL, each failing before its fix:

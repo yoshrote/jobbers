@@ -1,10 +1,10 @@
 import datetime as dt
+import os
 
 import pytest
 import pytest_asyncio
 from redis.exceptions import ResponseError
-from sqlalchemy import event
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from ulid import ULID
 
 from jobbers.adapters._shared import SharedTaskAdapterMixin
@@ -27,6 +27,7 @@ from jobbers.adapters.sql import (
     SQLTaskSubmit,
 )
 from jobbers.constants import DEFAULT_QUEUE
+from jobbers.migrations import schema as sql_schema
 from jobbers.migrations.runner import run_migrations
 from jobbers.models.cron_dag import CronDAGEntry
 from jobbers.models.dag import DAGRunDetail, DagRunStatus, ScopeCloseResult
@@ -34,7 +35,11 @@ from jobbers.models.queue_config import QueueConfig
 from jobbers.models.task import Task, stored_task_matches
 from jobbers.models.task_status import TaskStatus
 from jobbers.state_manager import StateManager
+from jobbers.utils.sql_engine import create_sql_engine
 from tests._redis_helpers import real_redis_connection
+
+# Opt-in: run the SQL tests on this database instead of a SQLite file (see session_factory).
+_TEST_SQL_URL = os.environ.get("JOBBERS_TEST_SQL_URL")
 
 
 @pytest.fixture(autouse=True)
@@ -199,8 +204,11 @@ class DummyTaskState:
     async def record_dag_run_task_terminal(self, dag_run_id: ULID, task_id: ULID, outcome: object) -> None:
         """No-op: saga-mode tests exercising this only assert on the task-save sequence."""
 
-    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
+    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
+        if await self.get_dag_run(dag_run_id) is None:
+            return False
         self._cancelling.add(dag_run_id)
+        return True
 
     async def is_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
         return dag_run_id in self._cancelling
@@ -315,6 +323,9 @@ class AtomicDummyTaskState(DummyTaskState):
         pipe.zadd(self.TASKS_BY_QUEUE(queue=task.queue), {bytes(task.id): task.submitted_at.timestamp()})  # type: ignore[union-attr]
         self._store[task.id] = task
 
+    def stage_register_dag_run(self, pipe: object, task: Task) -> None:
+        """Membership goes with the record; this stub does not track it on submit."""
+
     def stage_remove_from_queue(self, pipe: object, task: Task) -> None:
         pipe.zrem(self.TASKS_BY_QUEUE(queue=task.queue), bytes(task.id))  # type: ignore[union-attr]
         pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))  # type: ignore[union-attr]
@@ -354,9 +365,13 @@ class AtomicDummyTaskState(DummyTaskState):
         *,
         require: object = None,
         with_heartbeat: bool = False,
+        unless_cancelling: ULID | None = None,
     ) -> bool:
         return (
-            await self.atomic_save_if_status_results(task, expected, stage_extra, require=require) is not None
+            await self.atomic_save_if_status_results(
+                task, expected, stage_extra, require=require, unless_cancelling=unless_cancelling
+            )
+            is not None
         )
 
     async def atomic_save_if_status_results(
@@ -367,9 +382,12 @@ class AtomicDummyTaskState(DummyTaskState):
         *,
         require: object = None,
         with_heartbeat: bool = False,
+        unless_cancelling: ULID | None = None,
     ) -> list[object] | None:
         current = self._store.get(task.id)
         if not stored_task_matches(current, expected, require):  # type: ignore[arg-type]
+            return None
+        if unless_cancelling is not None and await self.is_dag_run_cancelling(unless_cancelling):
             return None
         pipe = self._data_store.pipeline(transaction=True)  # type: ignore[union-attr]
         self.stage_save(pipe, task)
@@ -874,15 +892,28 @@ def dummy_routing_backend() -> DummyRoutingBackend:
 
 
 @pytest_asyncio.fixture
-async def session_factory():
-    """In-memory SQLite async_sessionmaker with schema applied."""
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+async def session_factory(tmp_path):
+    """
+    SQLite async_sessionmaker with schema applied, on a file of its own.
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def set_sqlite_pragma(dbapi_conn: object, connection_record: object) -> None:
-        cursor = dbapi_conn.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
+    A file, not ``:memory:``: an in-memory database lives on one connection, which every
+    session shares, so two sessions open at once (the Cleaner's concurrent detectors, a
+    worker's concurrent tasks) would share one transaction, or, with the explicit ``BEGIN``
+    ``create_sql_engine`` sends, collide. A file gives each session its own connection, as
+    a deployment does.
+
+    Set ``JOBBERS_TEST_SQL_URL`` to run every SQL test on another database instead, such as
+    Postgres, whose row locks (``FOR UPDATE``) SQLite does not have: e.g.
+    ``postgresql+asyncpg://jobbers:jobbers@localhost:5432/jobbers_test``. Every table in it
+    is dropped before each test.
+    """
+    if _TEST_SQL_URL:
+        # A database of its own (never a deployment's): rebuilt empty for each test.
+        engine = create_sql_engine(_TEST_SQL_URL)
+        async with engine.begin() as conn:
+            await conn.run_sync(sql_schema.metadata.drop_all)
+    else:
+        engine = create_sql_engine(f"sqlite+aiosqlite:///{tmp_path / 'jobbers.db'}")
 
     await run_migrations(engine)
     factory = async_sessionmaker(engine, expire_on_commit=False)

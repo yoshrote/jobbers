@@ -8,13 +8,14 @@ from typing import TYPE_CHECKING
 
 import redis.asyncio as redis
 from sqlalchemy import inspect
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.schema import CreateColumn
 
 from jobbers.migrations.schema import TABLE_GROUPS, metadata
+from jobbers.utils.sql_engine import create_sql_engine
 
 if TYPE_CHECKING:
     from sqlalchemy import Connection, Table
+    from sqlalchemy.ext.asyncio import AsyncEngine
 
 
 class SchemaMismatchError(RuntimeError):
@@ -128,7 +129,7 @@ async def run_cli() -> None:
     from jobbers.db import needed_sql_features
 
     db_path = os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
-    engine = create_async_engine(db_path)
+    engine = create_sql_engine(db_path)
     try:
         await run_migrations(engine, features=needed_sql_features())
     finally:

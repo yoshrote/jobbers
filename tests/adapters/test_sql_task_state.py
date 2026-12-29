@@ -263,21 +263,34 @@ async def test_submit_task_rolls_back_task_queue_write_if_dag_run_registration_f
         assert result.first() is None
 
 
-@pytest.mark.asyncio
-async def test_read_for_watch_closes_session_on_failure(session_factory):
-    """
-    read_for_watch() closes and discards its batch's session if its own SELECT raises.
+class _Killed(BaseException):
+    """Stands in for a cancelled worker task: not an Exception, so no except-Exception runs."""
 
-    Regression test: read_for_watch() calls pipe._get_session() directly, opening a session
-    and beginning a transaction *outside* SQLTransactionBatch.execute()'s own try/finally. If
-    the SELECT itself raised (lock timeout, transient DB error), the exception propagated
-    without ever reaching execute() or its cleanup, leaking a pooled connection.
+
+def _capture_pipes(state, monkeypatch) -> list:
+    pipes: list = []
+    real = state.pipeline
+
+    def _pipeline(*args, **kwargs):
+        pipes.append(real(*args, **kwargs))
+        return pipes[-1]
+
+    monkeypatch.setattr(state, "pipeline", _pipeline)
+    return pipes
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_closes_the_batch_its_caller_opened(session_factory, monkeypatch):
+    """
+    atomic_save_if_status closes the batch its read opened when that read raises.
+
+    The read runs outside SQLTransactionBatch.execute()'s own try/finally, so the caller that
+    opened the batch closes it on every exit, or a pooled connection leaks.
     """
     state = SQLTaskState(session_factory)
     task = make_task(ULID1, submitted_at=FROZEN_TIME)
     await state.save_task(task)
-
-    pipe = state.pipeline(transaction=True)
+    pipes = _capture_pipes(state, monkeypatch)
     original_execute = AsyncSession.execute
 
     async def _failing_execute(self, statement, *args, **kwargs):
@@ -286,6 +299,29 @@ async def test_read_for_watch_closes_session_on_failure(session_factory):
         return await original_execute(self, statement, *args, **kwargs)
 
     with patch.object(AsyncSession, "execute", _failing_execute), pytest.raises(RuntimeError, match="boom"):
-        await state.read_for_watch(pipe, ULID1)
+        await state.atomic_save_if_status(task, task.status, lambda pipe: None)
 
-    assert pipe._session is None
+    assert pipes[0]._session is None
+
+
+@pytest.mark.asyncio
+async def test_a_kill_between_the_reads_and_the_commit_closes_the_batch(session_factory, monkeypatch):
+    """
+    transact_on_records closes the batch when a BaseException lands after its reads.
+
+    A cancelled worker task raises CancelledError, which no ``except Exception`` catches;
+    left open, the session would hold its connection, and on SQLite a read transaction,
+    until garbage collection. The crash-point sweep found it as a later session's BEGIN
+    colliding with the leaked one.
+    """
+    state = SQLTaskState(session_factory)
+    await state.save_task(make_task(ULID1, submitted_at=FROZEN_TIME))
+    pipes = _capture_pipes(state, monkeypatch)
+
+    def _plan(stored, cancelling):
+        raise _Killed
+
+    with pytest.raises(_Killed):
+        await state.transact_on_records([ULID1], _plan)
+
+    assert pipes[0]._session is None

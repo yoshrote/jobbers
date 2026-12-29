@@ -8,22 +8,18 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from sqlalchemy import case, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
-from ulid import ULID
 
-from jobbers.adapters.sql.task_state import _row_to_task, _task_to_row
+from jobbers.adapters.sql.task_state import _insert_new_task, _register_dag_run, _row_to_task, _task_to_row
 from jobbers.migrations.schema import (
-    dag_run_pending,
-    dag_runs,
     rate_limit_anchors,
     rate_limit_entries,
     task_queue,
     tasks,
 )
-from jobbers.models.dag import DagRunStatus
 from jobbers.models.task import TaskAlreadyExistsError
 
 if TYPE_CHECKING:
@@ -33,49 +29,6 @@ if TYPE_CHECKING:
 
     from jobbers.models.queue_config import QueueConfig
     from jobbers.models.task import Task
-
-
-async def _register_dag_run(session: AsyncSession, task: Task) -> None:
-    """
-    Register the task's DAG run in ``dag_runs`` and its pending entry, if it isn't already tracked.
-
-    Operates on a session already inside an open transaction (mirrors
-    ``SQLTaskState.stage_submit_task``'s identical inline closure) so callers can fold this
-    into their own transaction instead of committing it separately.
-    """
-    if task.dag_run_id is None:
-        return
-    dag_run_id_str = str(task.dag_run_id)
-    task_id_str = str(task.id)
-    existing = await session.execute(select(dag_runs).where(dag_runs.c.dag_run_id == dag_run_id_str))
-    if existing.first() is None:
-        await session.execute(
-            insert(dag_runs).values(
-                dag_run_id=dag_run_id_str,
-                submitted_at=task.submitted_at,
-                name=task.dag_run_name or "",
-                status=DagRunStatus.RUNNING.value,
-                completed_count=0,
-                failed_count=0,
-            )
-        )
-    already_member = False
-    async with session.begin_nested() as sp:
-        try:
-            await session.execute(
-                insert(dag_run_pending).values(dag_run_id=dag_run_id_str, task_id=task_id_str)
-            )
-        except IntegrityError:
-            await sp.rollback()
-            already_member = True
-    if already_member:
-        # A task resubmitted after it closed -- an error handler re-fired by a second
-        # failure of its source -- is pending again, as on Redis.
-        await session.execute(
-            update(dag_run_pending)
-            .where(dag_run_pending.c.dag_run_id == dag_run_id_str, dag_run_pending.c.task_id == task_id_str)
-            .values(closed=False)
-        )
 
 
 class SQLTaskSubmit:
@@ -142,9 +95,10 @@ class SQLTaskSubmit:
         """
         Add an already-persisted task's ID to its queue (saga-safe re-enqueue).
 
-        Assumes the caller has already saved the task blob via
-        ``TaskStateProtocol.save_task()`` — unlike ``submit_task()``, this does not
-        upsert the ``tasks`` row, only ``task_queue`` and DAG-run registration.
+        Writes the queue entry only. The record and the task's DAG-run membership are
+        task-state data, committed before this by the caller's transaction
+        (``StateManager``'s ``_UnitOfWork.submit``), so a cancel listing the run's tasks
+        between that commit and this entry already finds the task.
         """
         assert task.submitted_at  # noqa: S101
         task_id_str = str(task.id)
@@ -161,7 +115,6 @@ class SQLTaskSubmit:
                             task_id=task_id_str, queue=task.queue, submitted_at=task.submitted_at
                         )
                     )
-                await _register_dag_run(session, task)
 
     async def submit_task(self, task: Task) -> bool:
         """
@@ -297,17 +250,3 @@ class SQLTaskSubmit:
                         rate_limit_entries.c.submitted_at < cutoff,
                     )
                 )
-
-
-async def _insert_new_task(session: AsyncSession, row: dict[str, Any]) -> None:
-    """
-    Insert a new task row; raise TaskAlreadyExistsError if one with its id exists.
-
-    The primary key decides, so of two submitters creating one id concurrently exactly
-    one succeeds. Raising out of the caller's transaction rolls back everything it wrote.
-    """
-    try:
-        async with session.begin_nested():
-            await session.execute(insert(tasks).values(**row))
-    except IntegrityError as exc:
-        raise TaskAlreadyExistsError(ULID.from_str(row["id"])) from exc

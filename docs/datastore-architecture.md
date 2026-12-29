@@ -107,14 +107,16 @@ Saga mode makes the following consistency tradeoffs explicit:
 | Protocol method | SQL implementation |
 | --- | --- |
 | `save_task` / `get_task` | `INSERT OR REPLACE` / `SELECT` on a tasks table |
-| `atomic_save_if_status` | `SELECT ... FOR UPDATE`, then the upsert and the staged writes, in one transaction |
+| `atomic_save_if_status` | `SELECT ... FOR UPDATE`, then (with `unless_cancelling`) `SELECT ... FOR UPDATE` on the run's `dag_runs` row to read its cancel flag, then the upsert and the staged writes, in one transaction |
 | `stage_set_heartbeat` (the claim's lease) / `update_task_heartbeat` | `UPDATE tasks SET heartbeat_at = ?` |
 | `refresh_task_heartbeat` (a worker's beat) | `UPDATE tasks SET heartbeat_at = ? WHERE heartbeat_at IS NOT NULL` |
-| `transact_on_records` | `SELECT ... FOR UPDATE` on the present task rows in id order, then on the run's `dag_runs` row (its cancel flag, and the anchor for records that do not exist yet), then a second read of each record that was absent, then the staged writes, in one transaction. Task rows always come before `dag_runs`, the order every status change takes them in: the opposite order deadlocks on Postgres. |
+| `transact_on_records` | `SELECT ... FOR UPDATE` on the present task rows in id order, then on the run's `dag_runs` row (its cancel flag, and the anchor for records that do not exist yet), then a second read of each record that was absent, then the staged writes, in one transaction. A record read as absent is created with a plain `INSERT`, not the upsert: an absent row cannot be locked, so a creator acting on a stale read hits the duplicate key, rolls back and reruns its plan from a fresh read rather than overwriting a task another creator wrote and a worker may have claimed. Task rows always come before `dag_runs`, the order every status change takes them in: the opposite order deadlocks on Postgres. |
 | `remove_task_heartbeat` / `stage_remove_heartbeat` | `UPDATE tasks SET heartbeat_at = NULL` |
 | `init_fan_in` / `fan_in_complete` | Fan-in table with savepoint-protected INSERT |
 | `get_stale_tasks` | `SELECT ... WHERE heartbeat_at < ?` |
 | `clean_terminal_tasks` | `DELETE WHERE status IN (...) AND completed_at < ?` |
+
+On SQLite every engine (`create_sql_engine`) sends `BEGIN IMMEDIATE` itself, with the driver's own transaction handling off. The driver sends none before a `SAVEPOINT`, so the savepoint-guarded inserts above would otherwise open the transaction themselves and commit it when they end, and a transaction that failed afterwards would keep their writes. `IMMEDIATE` takes SQLite's write lock at the start, so transactions take turns, waiting up to the driver's 5-second busy timeout: under a deferred `BEGIN`, two transactions that both read and then write (a guarded read, then the write it decides) find SQLite refusing the second at once with `database is locked`, to avoid a deadlock. SQLite allows one writer at a time anyway; a deployment that needs concurrent writers uses Postgres.
 
 `pipeline()` returns a `SQLTransactionBatch` — a staged-transaction object that accumulates SQL callables and executes them in a single `BEGIN ... COMMIT`. A compare-and-set uses `SELECT FOR UPDATE` (non-SQLite) instead of Redis WATCH/MULTI. No retry loop is needed; SQL's pessimistic row lock provides the same concurrency guarantee.
 

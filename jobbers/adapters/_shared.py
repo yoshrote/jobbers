@@ -384,10 +384,29 @@ class SharedTaskAdapterMixin(ABC):
                 *(str(t) for t in task_ids),
             )
 
-    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
-        """Idempotently record that cancellation was requested for this run (SET NX)."""
+    # KEYS: run index, the run's cancel flag. ARGV: run id, now. Sets the flag only for a run
+    # still in the index, so a run swept between a cancel's look and its mark gets no flag
+    # (the sweep walks only the index, so nothing would ever remove it).
+    _MARK_CANCELLING_LUA = """
+if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+    return 0
+end
+redis.call('SET', KEYS[2], ARGV[2], 'NX')
+return 1
+"""
+
+    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
+        """Record that cancellation was requested for this run, if it exists (see protocol)."""
         now = dt.datetime.now(dt.UTC).timestamp()
-        await self.data_store.set(self.DAG_RUN_CANCELLING(dag_run_id=dag_run_id), now, nx=True)
+        marked = await self.data_store.eval(
+            self._MARK_CANCELLING_LUA,
+            2,
+            self.DAG_RUNS,
+            self.DAG_RUN_CANCELLING(dag_run_id=dag_run_id),
+            bytes(dag_run_id),
+            str(now),
+        )
+        return bool(marked)
 
     async def is_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
         """Cheap check: has cancellation been requested for this run."""
@@ -444,6 +463,7 @@ class SharedTaskAdapterMixin(ABC):
         *,
         require: Callable[[Task], bool] | None = None,
         with_heartbeat: bool = False,
+        unless_cancelling: ULID | None = None,
     ) -> bool:
         """
         Save *task* only if its stored status is still ``expected``, with extra staged ops.
@@ -455,7 +475,12 @@ class SharedTaskAdapterMixin(ABC):
         """
         return (
             await self.atomic_save_if_status_results(
-                task, expected, stage_extra, require=require, with_heartbeat=with_heartbeat
+                task,
+                expected,
+                stage_extra,
+                require=require,
+                with_heartbeat=with_heartbeat,
+                unless_cancelling=unless_cancelling,
             )
             is not None
         )
@@ -468,9 +493,11 @@ class SharedTaskAdapterMixin(ABC):
         *,
         require: Callable[[Task], bool] | None = None,
         with_heartbeat: bool = False,
+        unless_cancelling: ULID | None = None,
     ) -> list[Any] | None:
         """``atomic_save_if_status``, returning the transaction's results (save first), or None if not applied."""
         heartbeats = self.HEARTBEAT_SCORES(queue=task.queue)
+        flag = None if unless_cancelling is None else self.DAG_RUN_CANCELLING(dag_run_id=unless_cancelling)
 
         async def plan(pipe: Pipeline) -> Callable[[Pipeline], None] | None:
             current = await self.read_for_watch(pipe, task.id)
@@ -478,6 +505,8 @@ class SharedTaskAdapterMixin(ABC):
                 score: float | None = await pipe.zscore(heartbeats, bytes(task.id))
                 current.heartbeat_at = None if score is None else dt.datetime.fromtimestamp(score, dt.UTC)
             if not stored_task_matches(current, expected, require):
+                return None
+            if flag is not None and await pipe.exists(flag):
                 return None
 
             def stage(p: Pipeline) -> None:
@@ -489,6 +518,8 @@ class SharedTaskAdapterMixin(ABC):
         keys = [self.TASK_DETAILS(task_id=task.id)]
         if with_heartbeat:
             keys.append(heartbeats)
+        if flag is not None:
+            keys.append(flag)
         return await self._watched_transaction(keys, plan)
 
     async def transact_on_records(
@@ -1336,18 +1367,18 @@ class _SharedRedisTaskSubmitBase:
         """
         Add an already-persisted task's ID to its queue (saga-safe re-enqueue).
 
-        Assumes the caller has already saved the task blob via
-        ``TaskStateProtocol.save_task()`` — this only stages the queue-membership
-        ZADD and DAG-run registration, without rewriting the blob and without
-        ``submit_task()``'s "skip the ZADD if the blob already exists" guard (which
-        is what makes ``submit_task()`` unsafe to call for a task whose blob was
-        just saved, or that was already submitted once before, e.g. a requeue).
+        Writes the queue entry only (the ZADD), without rewriting the blob and without
+        ``submit_task()``'s "skip the ZADD if the blob already exists" guard (which is
+        what makes ``submit_task()`` unsafe to call for a task whose blob was just saved,
+        or that was already submitted once before, e.g. a requeue). The record and the
+        task's DAG-run membership are task-state data, committed before this by the
+        caller's transaction (``StateManager``'s ``_UnitOfWork.submit``), so a cancel
+        listing the run's tasks in between already finds the task.
         """
         assert task.submitted_at  # noqa: S101
-        pipe = self._data_store.pipeline(transaction=True)
-        pipe.zadd(self.TASKS_BY_QUEUE(queue=task.queue), {bytes(task.id): task.submitted_at.timestamp()})
-        self._state.stage_register_dag_run(pipe, task)
-        await pipe.execute()
+        await self._data_store.zadd(
+            self.TASKS_BY_QUEUE(queue=task.queue), {bytes(task.id): task.submitted_at.timestamp()}
+        )
 
     async def submit_task(self, task: Task) -> bool:
         """
