@@ -431,6 +431,7 @@ class SharedTaskAdapterMixin(ABC):
         stage_extra: Callable[[TransactionHandle], None],
         *,
         require: Callable[[Task], bool] | None = None,
+        with_heartbeat: bool = False,
     ) -> bool:
         """
         Save *task* only if its stored status is still ``expected``, with extra staged ops.
@@ -441,7 +442,10 @@ class SharedTaskAdapterMixin(ABC):
         committing both atomically. Retries on WatchError.
         """
         return (
-            await self.atomic_save_if_status_results(task, expected, stage_extra, require=require) is not None
+            await self.atomic_save_if_status_results(
+                task, expected, stage_extra, require=require, with_heartbeat=with_heartbeat
+            )
+            is not None
         )
 
     async def atomic_save_if_status_results(
@@ -451,11 +455,16 @@ class SharedTaskAdapterMixin(ABC):
         stage_extra: Callable[[TransactionHandle], None],
         *,
         require: Callable[[Task], bool] | None = None,
+        with_heartbeat: bool = False,
     ) -> list[Any] | None:
         """``atomic_save_if_status``, returning the transaction's results (save first), or None if not applied."""
+        heartbeats = self.HEARTBEAT_SCORES(queue=task.queue)
 
         async def plan(pipe: Pipeline) -> Callable[[Pipeline], None] | None:
             current = await self.read_for_watch(pipe, task.id)
+            if current is not None and with_heartbeat:
+                score: float | None = await pipe.zscore(heartbeats, bytes(task.id))
+                current.heartbeat_at = None if score is None else dt.datetime.fromtimestamp(score, dt.UTC)
             if not stored_task_matches(current, expected, require):
                 return None
 
@@ -465,7 +474,10 @@ class SharedTaskAdapterMixin(ABC):
 
             return stage
 
-        return await self._watched_transaction([self.TASK_DETAILS(task_id=task.id)], plan)
+        keys = [self.TASK_DETAILS(task_id=task.id)]
+        if with_heartbeat:
+            keys.append(heartbeats)
+        return await self._watched_transaction(keys, plan)
 
     async def submit_tasks_if_new(self, tasks: list[Task], *, enqueue: bool = True) -> list[Task]:
         """
@@ -935,6 +947,12 @@ class SharedTaskAdapterMixin(ABC):
             await self.data_store.exists(
                 self.DAG_RUN_FANIN(dag_run_id=dag_run_id), self.DAG_RUN_SCOPE_META(dag_run_id=dag_run_id)
             )
+        )
+
+    async def discard_dag_run_fan_ins(self, dag_run_id: ULID) -> None:
+        """Delete the run's fan-in countdown and member hashes (see ``TaskStateProtocol``)."""
+        await self.data_store.delete(
+            self.DAG_RUN_FANIN(dag_run_id=dag_run_id), self.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id)
         )
 
     async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int | None = None) -> None:

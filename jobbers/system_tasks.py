@@ -66,8 +66,8 @@ async def rerun_router(**params: Any) -> dict[str, Any]:
 
     Running it again is safe, which matters because it can be stopped part way (a SIGTERM
     after the choice was submitted leaves it ``STALLED``, and a resume runs it again). The
-    router picks the same candidate, under the same pre-assigned id, and the choice is
-    submitted ``only_new``: if the earlier run already submitted it, it is left alone,
+    router picks the same candidate, under the same pre-assigned id, and submitting never
+    overwrites a task: if the earlier run already submitted it, it is left alone,
     whatever it has done since. A per-item re-drive is skipped if the earlier run already
     dispatched the fan-out. The resume clears this task's registrant mark in its arm, as
     for any retried task, but that costs nothing: this task never reports itself as one
@@ -96,7 +96,7 @@ async def rerun_router(**params: Any) -> dict[str, Any]:
         return {"routed": None}
 
     submitted = await submit_router_choice(
-        state_manager, parent, spec, chosen, registrant=get_current_task().id, only_new=True
+        state_manager, parent, spec, chosen, registrant=get_current_task().id
     )
     logger.info(
         "Router '%s' re-run on task %s routed to %s (%s).",

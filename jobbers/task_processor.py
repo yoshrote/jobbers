@@ -274,7 +274,6 @@ async def submit_router_choice(
     chosen: DAGTaskSpec,
     *,
     registrant: ULID,
-    only_new: bool = False,
 ) -> Task:
     """
     Submit the candidate a router picked, initialising any fan-ins inside that branch.
@@ -287,13 +286,13 @@ async def submit_router_choice(
     ``jobbers__rerun_router`` system task. *registrant* is the task the choice counts as a
     successor of in its arm scope: the parent inline, the re-running task on a resume.
 
-    *only_new* is for redone post-processing: a choice the first attempt already submitted
-    is left alone, and so are the joins inside its branch, which re-initialising would
-    reset under tasks already running.
+    A choice already submitted (by an earlier attempt, or an earlier run of the rerun
+    task) is left alone, and so are the joins inside its branch, which re-initialising
+    would reset under tasks already running.
     """
     task = parent._build_callback_task(chosen, [parent.id])
-    if only_new and not await state_manager.unsubmitted([task]):
-        await state_manager.submit_in_scope([task], registrant=registrant, only_new=True)
+    if not await state_manager.unsubmitted([task]):
+        await state_manager.submit_in_scope([task], registrant=registrant)
         return task
     # Fan-in sets inside the chosen branch are initialised now rather than at
     # submit time: the unchosen branches never run, so pre-populating their
@@ -308,7 +307,7 @@ async def submit_router_choice(
         await asyncio.gather(
             *(state_manager.init_fan_in(task.dag_run_id, key, ids) for key, ids in fan_ins.items())
         )
-    await state_manager.submit_in_scope([task], registrant=registrant, only_new=only_new)
+    await state_manager.submit_in_scope([task], registrant=registrant)
     return task
 
 
@@ -725,7 +724,7 @@ class TaskProcessor:
 
         if task.has_callbacks():
             callbacks = await task.generate_callbacks(self.state_manager.task_state, redo=redo)
-            await self.state_manager.submit_in_scope(callbacks, registrant=task.id, only_new=redo)
+            await self.state_manager.submit_in_scope(callbacks, registrant=task.id)
 
         # Last, once everything this task spawned is registered: close it in its arm
         # scope. Here rather than in finalize_dag_run_task, because closing the last open
@@ -762,17 +761,17 @@ class TaskProcessor:
             task.dag_run_id, task.scope_id, task.id, terminal_id=terminal_id
         )
         if result.completed_fanout is not None:
-            await self._submit_collector(task.dag_run_id, result.completed_fanout, only_new=redo)
+            await self._submit_collector(task.dag_run_id, result.completed_fanout)
         elif redo and result.remaining == -1:
             # Already closed: the failed attempt got this far, so what may have been lost
             # is the collector this close was due to submit. Closing again reports nothing,
             # so ask whether the fan-out is finished; if it is, the collector is due, and
-            # only_new leaves it alone if another arm's close submitted it.
+            # the submit leaves it alone if another arm's close submitted it.
             fanout = await self.state_manager.get_scope_fanout(task.dag_run_id, task.scope_id)
             if fanout is not None and fanout[1] == 0:
-                await self._submit_collector(task.dag_run_id, fanout[0], only_new=True)
+                await self._submit_collector(task.dag_run_id, fanout[0])
 
-    async def _submit_collector(self, dag_run_id: ULID, fanout_id: ULID, *, only_new: bool = False) -> None:
+    async def _submit_collector(self, dag_run_id: ULID, fanout_id: ULID) -> None:
         """
         Submit a fan-out's collector now that every arm instance has finished.
 
@@ -790,7 +789,7 @@ class TaskProcessor:
             )
             return
         collector.parent_ids = await self.state_manager.get_fanout_terminals(dag_run_id, fanout_id)
-        await self.state_manager.submit_tasks_batch([collector], only_new=only_new)
+        await self.state_manager.submit_tasks_batch([collector])
 
     async def _post_process_retrying(
         self, task: Task, dynamic_fanout: DynamicFanOut | None, *, redo: bool = False
@@ -1025,9 +1024,7 @@ class TaskProcessor:
         if chosen is None:
             return False
         try:
-            await submit_router_choice(
-                self.state_manager, parent, cb.router, chosen, registrant=parent.id, only_new=redo
-            )
+            await submit_router_choice(self.state_manager, parent, cb.router, chosen, registrant=parent.id)
         except RouterError as exc:
             return exc
         return True
@@ -1256,7 +1253,7 @@ class TaskProcessor:
         if not arms:
             # Degenerate case: no arms -- submit the collector immediately, as a plain
             # successor of the dispatcher.
-            await self.state_manager.submit_in_scope([collector_task], registrant=registrant, only_new=redo)
+            await self.state_manager.submit_in_scope([collector_task], registrant=registrant)
             return
 
         arm_tasks: list[Task] = []

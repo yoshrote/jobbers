@@ -89,7 +89,6 @@ ALLOWED_WRITERS = {
         "resubmit_dead_tasks",
     ): "a standalone DLQ entry whose record is gone: nothing to compare",
     ("state_manager.py", "create_task"): "a task's first write: the compare-and-set on its absence",
-    ("state_manager.py", "submit_tasks_batch"): "new tasks (only_new goes through submit_tasks_if_new)",
     ("state_manager.py", "dispatch_fanout"): "a fan-out's new arms and pre-saved collector",
     ("state_manager.py", "_dispatch_cron_dag_locked"): "a cron run's new root task",
     ("state_manager.py", "record_terminal_task"): "a task terminal before it exists (a router placeholder)",

@@ -305,7 +305,7 @@ class Task(BaseModel):
         *redo* is set (post-processing being redone after CONTINUATION_FAILED). Then the
         -1 may be this task's own report from the failed attempt, whose join submission
         was lost, so the join is returned if none of its predecessors is still pending.
-        The caller submits with ``only_new``, which leaves it alone if it was submitted.
+        Submitting it leaves it alone if it was already submitted (``submit_tasks_batch``).
 
         A `FanInCallback` here is always an explicit join (`A --> J; B --> J`). A fan-out's
         collector is not reached this way: it waits on the fan-out's arm instances, and

@@ -360,6 +360,7 @@ class SQLTaskState:
         stage_extra: Callable[[TransactionHandle], None],
         *,
         require: Callable[[Task], bool] | None = None,
+        with_heartbeat: bool = False,
     ) -> bool:
         """
         Save *task* only if its stored status is still ``expected``, with extra staged ops.
@@ -380,6 +381,7 @@ class SQLTaskState:
         stage_extra: Callable[[TransactionHandle], None],
         *,
         require: Callable[[Task], bool] | None = None,
+        with_heartbeat: bool = False,
     ) -> list[Any] | None:
         """``atomic_save_if_status``, returning the batch's per-op results (save first), or None if not applied."""
         pipe = self.pipeline(transaction=True)
@@ -1006,6 +1008,13 @@ class SQLTaskState:
 
     async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int | None = None) -> None:
         """No-op: SQL fan-in tracking has no TTL to refresh (see dag_run_fan_in_alive)."""
+
+    async def discard_dag_run_fan_ins(self, dag_run_id: ULID) -> None:
+        """Delete the run's fan-in rows and their anchors (see ``TaskStateProtocol``)."""
+        async with self._sf() as session:
+            async with session.begin():
+                for table in (task_fan_in, fan_in_anchors):
+                    await session.execute(delete(table).where(table.c.dag_run_id == str(dag_run_id)))
 
     async def clean_dag_runs(
         self, now: dt.datetime, max_age: dt.timedelta, *, include_in_progress: bool = False

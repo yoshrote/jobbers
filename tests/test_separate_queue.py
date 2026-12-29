@@ -166,7 +166,7 @@ async def test_a_dag_runs_to_completion(sm):
 @pytest.mark.asyncio
 async def test_a_redone_continuation_enqueues_what_it_submits(sm, monkeypatch):
     """
-    ``only_new`` submits save the records without queue entries and enqueue after.
+    Batch submits save the records without queue entries and enqueue after.
 
     The first attempt's successor submit fails, so the task ends CONTINUATION_FAILED; the
     resume's redo goes through ``submit_tasks_if_new(enqueue=False)``.

@@ -1122,7 +1122,7 @@ async def test_handle_dynamic_fanout_no_children_submits_collector_immediately()
     (submitted,) = state_manager.submit_in_scope.call_args.args[0]
     assert submitted.id == collector.id
     assert submitted.dag_run_id == dag_run_id
-    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id, "only_new": False}
+    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id}
 
 
 @pytest.mark.asyncio
@@ -1545,7 +1545,7 @@ async def test_post_process_triggers_dag_callbacks():
     state_manager.submit_in_scope.assert_awaited_once()
     submitted = state_manager.submit_in_scope.call_args[0][0][0]
     assert submitted.name == child_spec.name
-    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id, "only_new": False}
+    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id}
 
 
 @pytest.mark.asyncio
@@ -1595,7 +1595,7 @@ async def test_post_process_skips_cancelling_check_for_non_dag_task():
 
     state_manager.is_dag_run_cancelling.assert_not_awaited()
     state_manager.submit_in_scope.assert_awaited_once()
-    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id, "only_new": False}
+    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id}
 
 
 @pytest.mark.asyncio

@@ -2364,3 +2364,20 @@ async def test_reinitialising_a_fan_in_starts_it_over(task_adapter):
     await state.init_fan_in(run, key, {ULID1, ULID2})
     assert await state.fan_in_complete(run, key, ULID1) == 1
     assert await state.fan_in_complete(run, key, ULID2) == 0
+
+
+@pytest.mark.asyncio
+async def test_discard_dag_run_fan_ins_deletes_only_that_runs_sets(task_adapter):
+    """A run whose root was refused drops its joins; another run's are untouched."""
+    state, _ = task_adapter
+    refused, other = ULID(), ULID()
+    await state.init_fan_in(refused, "fan-in:a", {ULID1, ULID2})
+    await state.init_fan_in(refused, "fan-in:b", {ULID1})
+    await state.init_fan_in(other, "fan-in:c", {ULID1})
+
+    await state.discard_dag_run_fan_ins(refused)
+
+    assert await state.get_fan_in_remaining(refused, "fan-in:a") is None
+    assert await state.get_fan_in_remaining(refused, "fan-in:b") is None
+    assert await state.get_fan_in_remaining(other, "fan-in:c") == 1
+    await state.discard_dag_run_fan_ins(ULID())  # a run with nothing tracked is a no-op

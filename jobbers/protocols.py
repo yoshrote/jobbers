@@ -336,6 +336,18 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         """Extend (never shrink) this run's fan-in and scope tracking TTL. No-op if it doesn't exist."""
         ...
 
+    async def discard_dag_run_fan_ins(self, dag_run_id: ULID) -> None:
+        """
+        Delete every fan-in set of a run that never started: one whose root was refused.
+
+        A DAG's fan-ins are written before its root is submitted, so a fast predecessor
+        never reports into a set that does not exist yet. A root refused by its queue's
+        rate limit leaves them behind in a run that never joins the run index, which is
+        all the Cleaner sweeps (``clean_dag_runs``), so nothing else would delete them.
+        Only for a run with nothing submitted: it deletes the sets whatever their state.
+        """
+        ...
+
     # Arm-instance scopes. Each fan-out arm instance is a scope (Task.scope_id); a fan-out
     # completes when every one of its instances has no pending task left, and its
     # collector's parents are the tasks that ended each instance (its "terminals"). Only
@@ -668,6 +680,7 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         stage_extra: Callable[[TransactionHandle], None],
         *,
         require: Callable[[Task], bool] | None = None,
+        with_heartbeat: bool = False,
     ) -> bool:
         """
         Save *task* only if its stored status is still ``expected``, with extra staged ops.
@@ -682,6 +695,14 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         committing both atomically. Returns False -- nothing staged or committed --
         otherwise.
 
+        ``with_heartbeat`` makes the stored task given to ``require`` carry its current
+        heartbeat (``heartbeat_at``), and a heartbeat written between the read and the
+        commit makes the write retry from the read, so a guard on the heartbeat holds at
+        commit. SQL keeps the heartbeat in the task's row, so it always does; Redis keeps
+        it in the queue's heartbeat set and watches that set only when asked, because then
+        every heartbeat in the queue makes the transaction retry. Only the Cleaner's
+        stall write asks.
+
         Locking strategy: WATCH/MULTI (Redis) or SELECT FOR UPDATE (SQL).
         """
         ...
@@ -693,6 +714,7 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         stage_extra: Callable[[TransactionHandle], None],
         *,
         require: Callable[[Task], bool] | None = None,
+        with_heartbeat: bool = False,
     ) -> list[Any] | None:
         """
         ``atomic_save_if_status``, returning the transaction's per-op results, or None if not applied.

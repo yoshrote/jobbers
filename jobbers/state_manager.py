@@ -548,11 +548,22 @@ class StateManager:
         CAS-guarded write. Only applies the write (and only adds a DLQ entry) if the
         *stored* status is still STARTED; otherwise the worker's outcome wins and this
         is a no-op. Returns whether the write was applied.
+
+        It is also guarded on the stored heartbeat still being the one the Cleaner judged
+        stale (``task.heartbeat_at``): a worker that heartbeats between the read and this
+        write is alive, and keeps its task.
         """
+        judged = task.heartbeat_at
+
+        def _same_heartbeat(stored: Task) -> bool:
+            return stored.heartbeat_at == judged
+
         uow = self._unit_of_work().remove_heartbeat(task)
         if needs_dlq:
             uow.dlq_add(task, now)
-        return await self.transition(task, expected=TaskStatus.STARTED, uow=uow)
+        return await self.transition(
+            task, expected=TaskStatus.STARTED, uow=uow, require=_same_heartbeat, with_heartbeat=True
+        )
 
     def _unit_of_work(self) -> _UnitOfWork:
         """Start collecting the writes that accompany one status change (see ``transition``)."""
@@ -565,6 +576,7 @@ class StateManager:
         expected: TaskStatus,
         uow: _UnitOfWork | None = None,
         require: Callable[[Task], bool] | None = None,
+        with_heartbeat: bool = False,
     ) -> bool:
         """
         Save *task* in its new status if its stored status is still *expected*: the one way to change a status.
@@ -576,7 +588,8 @@ class StateManager:
         records nothing, so a task the Cleaner marked STALLED is never counted again by its
         worker's late outcome. *uow* carries the writes to other stores that go with the change (see
         ``_UnitOfWork``); they happen only if the write applies. *require*, if given, must
-        also accept the stored task. Returns whether the write applied.
+        also accept the stored task; *with_heartbeat* gives it the stored heartbeat (see
+        ``AtomicTaskStateProtocol.atomic_save_if_status``). Returns whether the write applied.
         """
         if task.status not in ALLOWED_TRANSITIONS.get(expected, frozenset()):
             raise ValueError(f"task {task.id}: {expected} -> {task.status} is not an allowed transition")
@@ -587,7 +600,9 @@ class StateManager:
             uow.stage(pipe)
             self._stage_outcome(pipe, task)
 
-        applied = await self._atomic_state.atomic_save_if_status(task, expected, _stage, require=require)
+        applied = await self._atomic_state.atomic_save_if_status(
+            task, expected, _stage, require=require, with_heartbeat=with_heartbeat
+        )
         if applied:
             await uow.run_after()
         return applied
@@ -798,10 +813,14 @@ class StateManager:
         async def _put_back(stored: Task) -> Task | None:
             task = stored.model_copy(deep=True)
             task.set_status(TaskStatus.SUBMITTED)  # a new submitted_at: the claim guard's token
+            # The dead worker's claim wrote its heartbeat before its compare-and-set
+            # (claim_task), so it may have left one: the task would show as running, and
+            # if cancelled before a worker claims it, keep the entry for good.
+            task.heartbeat_at = None
             applied = await self.transition(
                 task,
                 expected=TaskStatus.SUBMITTED,
-                uow=self._unit_of_work().requeue(task),
+                uow=self._unit_of_work().remove_heartbeat(task).requeue(task),
                 require=_same_submission(stored),
             )
             if not applied:
@@ -1239,10 +1258,15 @@ class StateManager:
         rejected root task only skips this one firing -- the entry's next run is
         unaffected. Letting TaskRateLimitedError propagate here would crash the
         Scheduler's dispatch loop, since it runs via an unguarded asyncio.gather().
+
+        The run's fan-in sets committed with the dispatch are deleted again: the run never
+        joins the run index, so the Cleaner would never find them.
         """
         try:
             await self.submit_task(task)
         except TaskRateLimitedError:
+            if task.dag_run_id is not None:
+                await self.task_state.discard_dag_run_fan_ins(task.dag_run_id)
             logger.warning(
                 "Cron entry %s's root task %s was rejected by queue '%s' rate limiting; skipping this run.",
                 entry.id,
@@ -1679,23 +1703,25 @@ class StateManager:
 
     # ── New cross-store coordination methods ─────────────────────────────────
 
-    async def submit_tasks_batch(self, tasks: list[Task], *, only_new: bool = False) -> list[Task]:
+    async def submit_tasks_batch(self, tasks: list[Task]) -> list[Task]:
         """
-        Set tasks to SUBMITTED and persist them; return the tasks submitted.
+        Submit the tasks never submitted before (stored record absent or ``UNSUBMITTED``); return those.
 
-        One transaction for the records; the queue entries join it when the queue shares
-        the task state's connection, and follow the commit otherwise (see
-        ``_UnitOfWork.submit``). Queues must already be resolved on each task.
+        Creating a task never overwrites one: every other task is left exactly as stored.
+        All of these are tasks a completed task spawns (successors, router choices,
+        collectors, joins), with pre-assigned ids, so one already stored was submitted by
+        an earlier attempt of the same post-processing and may be running. A first
+        attempt the Cleaner marked a frozen continuation can still be running when a
+        resume's redo submits the same tasks, so neither may assume it is the only writer.
+
+        The check and the record writes are one transaction (``submit_tasks_if_new``); the
+        queue entries join it when the queue shares the task state's connection, and
+        follow the commit otherwise. Queues must already be resolved on each task.
 
         A DAG task whose run is being cancelled is not submitted: it is recorded
         ``CANCELLED`` instead (``_record_cancelled_at_spawn``), so the cancel stops the run
         where it is without rewriting the task that spawned it, and a resume continues from
         there. It is not in the returned list.
-
-        *only_new* submits only the tasks whose stored record is absent or
-        ``UNSUBMITTED`` and leaves the rest alone: redone post-processing uses it so that
-        a successor the first attempt already submitted is not submitted again. The check
-        and the record writes are one transaction (``submit_tasks_if_new``).
         """
         if not tasks:
             return []
@@ -1703,28 +1729,20 @@ class StateManager:
         if cancelling:
             held = [t for t in tasks if t.dag_run_id in cancelling]
             tasks = [t for t in tasks if t.dag_run_id not in cancelling]
-            await self._record_cancelled_at_spawn(held, only_new=only_new)
+            await self._record_cancelled_at_spawn(held)
             if not tasks:
                 return []
-        if only_new:
-            fresh = await self._atomic_state.submit_tasks_if_new(tasks, enqueue=self._queue_shared)
-            if not self._queue_shared:
-                await asyncio.gather(*(self.task_submit.enqueue(t) for t in fresh))
-            return fresh
-
-        uow = self._unit_of_work()
-        for task in tasks:
-            task.set_status(TaskStatus.SUBMITTED)
-            uow.submit(task)
-        await uow.commit()
-        return tasks
+        fresh = await self._atomic_state.submit_tasks_if_new(tasks, enqueue=self._queue_shared)
+        if not self._queue_shared:
+            await asyncio.gather(*(self.task_submit.enqueue(t) for t in fresh))
+        return fresh
 
     async def _cancelling_runs(self, tasks: Iterable[Task]) -> set[ULID]:
         """Return the DAG runs among *tasks*' runs that are being cancelled."""
         run_ids = {t.dag_run_id for t in tasks if t.dag_run_id is not None}
         return {r for r in run_ids if await self.is_dag_run_cancelling(r)}
 
-    async def _record_cancelled_at_spawn(self, tasks: list[Task], *, only_new: bool) -> None:
+    async def _record_cancelled_at_spawn(self, tasks: list[Task]) -> None:
         """
         Record tasks spawned into a cancelling DAG run as ``CANCELLED``, never queued.
 
@@ -1732,11 +1750,9 @@ class StateManager:
         win that race, so it is not rewritten. What the cancel stops is the work after it.
         Each is recorded as a cancelled queued task is left (``record_terminal_task``):
         stuck and pending in its run and arm, without a DLQ entry, so a resume submits it.
-        *only_new* leaves out tasks already stored past ``UNSUBMITTED``.
+        Like any spawn, it leaves out tasks already stored past ``UNSUBMITTED``.
         """
-        if only_new:
-            tasks = await self.unsubmitted(tasks)
-        for task in tasks:
+        for task in await self.unsubmitted(tasks):
             _cancel_at_spawn(task)
             await self.record_terminal_task(task, dead_letter=False)
 
@@ -1830,7 +1846,6 @@ class StateManager:
         tasks: list[Task],
         *,
         registrant: ULID | None,
-        only_new: bool = False,
     ) -> list[Task]:
         """
         Submit tasks that may belong to a fan-out arm, registering them in their scope first.
@@ -1844,26 +1859,21 @@ class StateManager:
         is not counted as one of the arm's terminals. Tasks with no
         ``scope_id`` -- the top level of a run -- are submitted as-is.
 
-        *only_new* (redone post-processing) leaves out tasks already submitted, and does
-        not register them either: one that ran and closed would be pending again, and its
-        scope would never close. The registrant is still marked, which is idempotent.
-        Returns the tasks submitted.
+        A task already submitted (by an earlier attempt of the same post-processing) is not
+        submitted again (``submit_tasks_batch``), and is not registered either: one that
+        ran and closed would be pending again, and its scope would never close. The
+        registrant is still marked, which is idempotent. Returns the tasks submitted.
         """
         if not tasks:
             return []
-        candidates = tasks
-        if only_new:
-            tasks = await self.unsubmitted(tasks)
-        fresh_ids = {t.id for t in tasks}
-        by_scope: dict[tuple[ULID, ULID], list[ULID]] = {}
-        for t in candidates:
+        by_scope: dict[tuple[ULID, ULID], list[Task]] = {}
+        for t in tasks:
             if t.scope_id is not None and t.dag_run_id is not None:
-                ids = by_scope.setdefault((t.dag_run_id, t.scope_id), [])
-                if t.id in fresh_ids:
-                    ids.append(t.id)
-        for (dag_run_id, scope_id), ids in by_scope.items():
-            await self.register_scope_tasks(dag_run_id, scope_id, ids, registrant=registrant)
-        return await self.submit_tasks_batch(tasks, only_new=only_new)
+                by_scope.setdefault((t.dag_run_id, t.scope_id), []).append(t)
+        for (dag_run_id, scope_id), members in by_scope.items():
+            fresh = [t.id for t in await self.unsubmitted(members)]
+            await self.register_scope_tasks(dag_run_id, scope_id, fresh, registrant=registrant)
+        return await self.submit_tasks_batch(tasks)
 
     async def requeue_task(self, task: Task) -> bool:
         """
@@ -2193,7 +2203,8 @@ class StateManager:
         anything is written if any root's queue is rate-limited: the roots are submitted
         one at a time, so the limit could let some through and reject the rest. A
         single root rejected by its rate limit raises ``TaskRateLimitedError`` with
-        nothing submitted.
+        nothing submitted, and its fan-in sets are deleted again: the run never joins the
+        run index, so the Cleaner would never find them.
         """
         await self.check_dag_queues(root.to_spec() for root in roots)
         if len(roots) > 1:
@@ -2218,7 +2229,15 @@ class StateManager:
         submitted: list[Task] = []
         for root in roots:
             task = root.to_task(dag_run_id=dag_run_id, dag_run_name=name)
-            await self.submit_task(task)
+            try:
+                await self.submit_task(task)
+            except TaskRateLimitedError:
+                # Refused, not failed: nothing was written for it. With a root already
+                # submitted (a rate limit added after the multi-root check) the run is
+                # live and its fan-ins in use, so they stay.
+                if not submitted:
+                    await self.task_state.discard_dag_run_fan_ins(dag_run_id)
+                raise
             submitted.append(task)
         return dag_run_id, submitted
 

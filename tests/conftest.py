@@ -212,6 +212,9 @@ class DummyTaskState:
     async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int | None = None) -> None:
         """No-op: saga-mode tests exercising this only assert on the task-save/enqueue sequence."""
 
+    async def discard_dag_run_fan_ins(self, dag_run_id: ULID) -> None:
+        """No-op: init_fan_in records nothing here."""
+
     # Arm-instance scopes: recorded, not modelled. Scope semantics (counts, terminals,
     # cascade) are covered against the real adapters in test_task_state_common.py; an
     # orchestration test only needs to see that the calls were made.
@@ -332,14 +335,26 @@ class AtomicDummyTaskState(DummyTaskState):
         raise NotImplementedError("AtomicDummyTaskState.stage_close_dag_run_task")
 
     async def atomic_save_if_status(
-        self, task: Task, expected: object, stage_extra: object, *, require: object = None
+        self,
+        task: Task,
+        expected: object,
+        stage_extra: object,
+        *,
+        require: object = None,
+        with_heartbeat: bool = False,
     ) -> bool:
         return (
             await self.atomic_save_if_status_results(task, expected, stage_extra, require=require) is not None
         )
 
     async def atomic_save_if_status_results(
-        self, task: Task, expected: object, stage_extra: object, *, require: object = None
+        self,
+        task: Task,
+        expected: object,
+        stage_extra: object,
+        *,
+        require: object = None,
+        with_heartbeat: bool = False,
     ) -> list[object] | None:
         current = self._store.get(task.id)
         if not stored_task_matches(current, expected, require):  # type: ignore[arg-type]

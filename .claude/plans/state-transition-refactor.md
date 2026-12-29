@@ -266,7 +266,7 @@ the DAG-run staging.
 
 Tests: `tests/test_separate_queue.py` runs every queue-writing path against the real Redis
 and SQL adapters with `force_saga=True` (a DAG to completion, a redone continuation's
-`only_new` submit, a crash between commit and enqueue, a cancelled task's leftover entry,
+create-only submit, a crash between commit and enqueue, a cancelled task's leftover entry,
 scheduler dispatch, a retry and a resume). Dropping any of the after-commit enqueues, or the
 requeue's outcome forget, fails them. `saga_state_manager` now runs `AtomicDummyTaskState`
 with `force_saga=True`.
@@ -331,3 +331,35 @@ Reproduced in `tests/test_review_round3.py` (Redis and SQL) and, for finding 5,
 - **D. A fetch waits at most the poll interval (finding 3).** `--poll-interval` (default
   `DEFAULT_POLL_INTERVAL`, 1s) is `BZPOPMIN`'s timeout and SQL's wait between polls.
 - Finding 8: the Plan view's tooltip no longer mentions error paths.
+
+## Fourth code review: findings 1-5 by root cause (done, except 4)
+
+Reproduced in `tests/test_review_round4.py` (Redis and SQL); every reproduction failed
+before its fix, beside control tests that pass either way.
+
+- **A. A guard covers everything its decision read (findings 2, 3).**
+  - Finding 2, the leftover of the last round's "creating a task never overwrites one":
+    `submit_tasks_batch` is create-only on every call (`submit_tasks_if_new`), and the
+    `only_new` flag is gone from it, `submit_in_scope`, `submit_router_choice` and
+    `_submit_collector`. A first attempt the Cleaner marked a frozen continuation can still
+    be running beside the resume's redo, so neither may overwrite what the other
+    submitted. `submit_in_scope` reads first only for tasks in a scope, to skip
+    registering one already submitted.
+  - Finding 3: the stall write requires the stored heartbeat to be the one judged stale.
+    `atomic_save_if_status(_results)` and `transition` take `with_heartbeat`: on Redis the
+    read then loads the task's heartbeat score and the queue's heartbeat set is watched
+    too (only for this write, since every heartbeat in the queue then makes it retry);
+    SQL keeps the heartbeat in the row.
+- **B. State written ahead of a step goes when the step is abandoned (findings 1, 5).**
+  - Finding 1: a root refused by its rate limit deletes the run's fan-in sets
+    (`TaskStateProtocol.discard_dag_run_fan_ins`), in `submit_dag` (only if no root was
+    submitted) and in cron's `_dispatch_cron_root_task`.
+  - Finding 5: the unclaimed put-back removes the dead worker's heartbeat in its unit of
+    work.
+  - Residual: a crash between writing a run's fan-ins and its root's refusal still leaves
+    them. Rare, and it costs storage only.
+- **Finding 4 not reproducible.** Both ways out of `SCHEDULED` (dispatch, and a cancel's
+  `_cancel_if_unstarted`) remove the scheduler entry, so a dispatch that loses its
+  compare-and-set finds it gone. Only a saga-mode crash between a cancel's commit and its
+  removal strands one, and `recover_orphans` already deletes hash entries whose task is
+  not `SCHEDULED`. Left for a decision.
