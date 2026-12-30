@@ -186,3 +186,49 @@ def test_task_records_are_deleted_only_through_a_guarded_read():
     assert staged_callers <= ALLOWED_STAGED_DELETE_CALLERS, sorted(
         staged_callers - ALLOWED_STAGED_DELETE_CALLERS
     )
+
+
+# ── Spawn markers come from one module ───────────────────────────────────────
+#
+# A marker stops a spawn when it has a record, so every write of one step's output must
+# carry the same markers; a call site that built its own once left a router placeholder
+# beside a choice another attempt had already submitted. Every ``markers=`` in the
+# package is either a parameter passed through unchanged or a call to a function of
+# jobbers/spawn_markers.py, which states the rule once.
+
+
+def _marker_functions() -> set[str]:
+    path = pathlib.Path(__file__).parent.parent / "jobbers" / "spawn_markers.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return {
+        node.name for node in tree.body if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
+    }
+
+
+def test_every_spawn_marker_comes_from_spawn_markers():
+    allowed = _marker_functions()
+    root = pathlib.Path(__file__).parent.parent / "jobbers"
+    built_here: list[str] = []
+    seen = 0
+    for path in root.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if kw.arg != "markers":
+                    continue
+                seen += 1
+                value = kw.value
+                passed_through = isinstance(value, ast.Name) and value.id == "markers"
+                from_module = (
+                    isinstance(value, ast.Call)
+                    and isinstance(value.func, ast.Name)
+                    and value.func.id in allowed
+                )
+                if not (passed_through or from_module):
+                    built_here.append(f"{path.name}:{node.lineno}: markers={ast.unparse(value)}")
+    assert seen, "found no markers= arguments: the check is not looking at the right calls"
+    assert not built_here, "markers built at a call site, not by jobbers/spawn_markers.py:\n" + "\n".join(
+        built_here
+    )

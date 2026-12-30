@@ -212,3 +212,47 @@ async def test_cancelling_a_redo_claimed_mid_request_is_refused(sm):
 
     publish.assert_not_awaited()
     assert (await _stored(sm, task.id)).status == TaskStatus.STARTED
+
+
+@pytest.mark.asyncio
+async def test_a_task_finishing_between_the_cancels_read_and_write_is_refused(sm):
+    """A task claimed and completed after the cancel read it SUBMITTED is decided again, as COMPLETED: refused."""
+    task = await _submitted(sm)
+    real = sm.task_state.get_task
+    done: list[bool] = []
+
+    async def _read_then_finish(*args: Any, **kwargs: Any) -> Any:
+        result = await real(*args, **kwargs)
+        if not done:
+            done.append(True)
+            popped = await _pop(sm)
+            assert popped is not None
+            popped.set_status(TaskStatus.STARTED)
+            assert await sm.claim_task(popped)
+            popped.set_status(TaskStatus.COMPLETED)
+            assert await sm.complete_task(popped)
+        return result
+
+    publish = AsyncMock()
+    with (
+        patch.object(sm.task_state, "get_task", _read_then_finish),
+        patch.object(sm.cancellation_bus, "publish_cancellation", publish),
+        pytest.raises(TaskException, match="'completed' and cannot be cancelled"),
+    ):
+        await sm.request_task_cancellation(task.id)
+
+    publish.assert_not_awaited()
+    assert (await _stored(sm, task.id)).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_whose_task_never_settles_gives_up(sm):
+    """A task that moves on under every attempt is reported, not retried forever."""
+    task = await _submitted(sm)
+    with (
+        patch.object(sm, "_cancel_if_unstarted", AsyncMock(return_value=None)) as attempt,
+        pytest.raises(TaskException, match="kept changing status"),
+    ):
+        await sm.request_task_cancellation(task.id)
+    assert attempt.await_count > 1
+    assert (await _stored(sm, task.id)).status == TaskStatus.SUBMITTED

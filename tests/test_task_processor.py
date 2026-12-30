@@ -1125,7 +1125,7 @@ async def test_handle_dynamic_fanout_no_children_submits_collector_immediately()
     (submitted,) = state_manager.spawn.call_args.args[0]
     assert submitted.id == collector.id
     assert submitted.dag_run_id == dag_run_id
-    assert state_manager.spawn.call_args.kwargs == {"registrant": parent.id, "markers": ()}
+    assert state_manager.spawn.call_args.kwargs == {"registrant": parent.id, "markers": [collector.id]}
 
 
 @pytest.mark.asyncio

@@ -814,39 +814,36 @@ class StateManager:
 
     async def request_task_cancellation(self, task_id: ULID) -> Task | None:
         """
-        Publish a cancellation request for a task.
+        Cancel a task: unstarted, take it off its queue or scheduler; running, ask its worker.
 
         Returns None if the task does not exist.
         Raises TaskException if the task status does not permit cancellation.
+
+        One decision, made from the stored task and made again from a fresh read whenever
+        the task moves on under it (a worker claims it, the scheduler queues it, it
+        finishes): every path is decided by the same rules, rather than a second copy of
+        them for "it moved on".
         """
         task = await self.task_state.get_task(task_id)
-        if task is None:
-            return None
-        match task.status:
-            case TaskStatus.SCHEDULED | TaskStatus.SUBMITTED:
-                cancelled, moved_on = await self._cancel_unstarted([task])
-                if cancelled:
-                    return cancelled[0]
-                if not moved_on:
-                    return None  # deleted while being cancelled
-                # A worker claimed it, or it finished, between the read and the cancel.
-                task = moved_on[0]
-                if task.status in _UNSTARTED_STATUSES:
-                    raise TaskException(f"Task {task_id} kept changing status; try the cancel again.")
-                if task.status != TaskStatus.STARTED:
-                    raise TaskException(f"Task has status '{task.status}' and cannot be cancelled.")
-                if task.continuation_pending:
+        for _ in range(_CANCEL_ATTEMPTS):
+            if task is None:
+                return None  # never existed, or deleted while being cancelled
+            match task.status:
+                case TaskStatus.SCHEDULED | TaskStatus.SUBMITTED:
+                    cancelled = await self._cancel_if_unstarted(task)
+                    if cancelled is not None:
+                        return cancelled
+                    task = await self.task_state.get_task(task_id)  # moved on: decide again
+                case TaskStatus.STARTED if task.continuation_pending:
+                    # A continuation redo: the function already completed, and a cancel
+                    # never interrupts post-processing (shield_from_user_cancel).
                     raise _redo_not_cancellable(task_id)
-                await self._cancel_running(task)
-            case TaskStatus.STARTED if task.continuation_pending:
-                # A continuation redo: the function already completed, and a cancel never
-                # interrupts post-processing (shield_from_user_cancel).
-                raise _redo_not_cancellable(task_id)
-            case TaskStatus.STARTED:
-                await self._cancel_running(task)
-            case _:
-                raise TaskException(f"Task has status '{task.status}' and cannot be cancelled.")
-        return task
+                case TaskStatus.STARTED:
+                    await self._cancel_running(task)
+                    return task
+                case _:
+                    raise TaskException(f"Task has status '{task.status}' and cannot be cancelled.")
+        raise TaskException(f"Task {task_id} kept changing status; try the cancel again.")
 
     async def _cancel_running(self, task: Task) -> None:
         """
@@ -1319,16 +1316,16 @@ class StateManager:
         fanout: FanoutInit,
         arms: list[Task],
         ttl: int | None,
-        markers: Sequence[ULID] = (),
+        markers: Sequence[ULID],
     ) -> bool:
         """
         Record a fan-out and submit its arms, once: arm joins, the pre-saved collector, ``init_fanout``, the arms.
 
-        One ``spawn``: the collector's id is a marker, so a fan-out whose collector has a
-        record was dispatched (by this or another attempt of the same post-processing)
-        and nothing is written; otherwise the whole fan-out is written in one
-        transaction. *markers* adds others, such as a per-item router's id, under which a
-        placeholder means the fan-out was abandoned. Returns whether it dispatched.
+        One ``spawn`` guarded by *markers* (``fanout_markers``): the collector's id, so a
+        fan-out whose collector has a record was dispatched (by this or another attempt
+        of the same post-processing) and nothing is written, and a per-item router's id,
+        under which a placeholder means the fan-out was abandoned. Otherwise the whole
+        fan-out is written in one transaction. Returns whether it dispatched.
 
         The arms are registered in their scopes by ``init_fanout``, so ``spawn`` does not
         register them. In a run being cancelled the fan-out is still recorded, but its arms
@@ -1344,7 +1341,7 @@ class StateManager:
         spawned = await self.spawn(
             arms,
             register=False,
-            markers=[collector.id, *markers],
+            markers=markers,
             fan_ins=fan_ins,
             fan_in_ttl=ttl,
             extra=record_fanout,

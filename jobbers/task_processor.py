@@ -36,6 +36,12 @@ from jobbers.models.task import Task
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
 from jobbers.models.task_status import TaskStatus
 from jobbers.registry import get_router_config, get_task_config
+from jobbers.spawn_markers import (
+    fanout_markers,
+    fanout_placeholder_markers,
+    router_choice_markers,
+    router_placeholder_markers,
+)
 from jobbers.state_manager import StateManager
 from jobbers.utils.di import DependencyResolver
 from jobbers.utils.di import Depends as _Depends
@@ -270,7 +276,7 @@ async def submit_router_choice(
     chosen: DAGTaskSpec,
     *,
     registrant: ULID,
-    markers: Sequence[ULID] = (),
+    markers: Sequence[ULID],
 ) -> Task | None:
     """
     Submit the candidate a router picked, initialising any fan-ins inside that branch.
@@ -287,9 +293,9 @@ async def submit_router_choice(
     earlier run of the rerun task) is left alone, and so are the joins inside its branch,
     which are initialised in the same transaction as the choice and only when it is
     created: re-initialising them would reset their counts under tasks already running.
-    *markers* (the inline path passes the router's id) stop the spawn when one has a
-    record: a router a placeholder stands for is that placeholder's to retry. Returns the
-    task, or None if a marker stopped it.
+    *markers* (``router_choice_markers``) stop the spawn when one has a record: a router
+    a placeholder stands for is that placeholder's to retry. Returns the task, or None if
+    a marker stopped it.
     """
     task = parent._build_callback_task(chosen, [parent.id])
     # Fan-in sets inside the chosen branch are initialised with the choice rather than at
@@ -1081,7 +1087,12 @@ class TaskProcessor:
             return False
         try:
             submitted = await submit_router_choice(
-                self.state_manager, parent, cb.router, chosen, registrant=parent.id, markers=[cb.router.id]
+                self.state_manager,
+                parent,
+                cb.router,
+                chosen,
+                registrant=parent.id,
+                markers=router_choice_markers(cb.router),
             )
         except RouterError as exc:
             return exc
@@ -1114,8 +1125,9 @@ class TaskProcessor:
         placeholder = build_router_placeholder(
             parent, cb.router, exc, parent_is_terminal_on_decline=parent_is_terminal_on_decline
         )
-        markers = [candidate.id for candidate in cb.router.candidates]
-        if await self._record_halt_placeholder(parent, placeholder, markers=markers):
+        if await self._record_halt_placeholder(
+            parent, placeholder, markers=router_placeholder_markers(cb.router)
+        ):
             router_failures.add(
                 1, {"router": cb.router.router, "reason": exc.reason, "mode": RouterMode.SIMPLE}
             )
@@ -1124,7 +1136,7 @@ class TaskProcessor:
             )
 
     async def _record_halt_placeholder(
-        self, parent: Task, placeholder: Task, *, markers: Sequence[ULID] = ()
+        self, parent: Task, placeholder: Task, *, markers: Sequence[ULID]
     ) -> bool:
         """
         Write a FAILED placeholder, pending in the parent's arm scope if it has one; return whether it was written.
@@ -1172,7 +1184,6 @@ class TaskProcessor:
         or abandoned (a placeholder exists under the per-item router's id, unless this is
         that placeholder re-driving it), both checked in the dispatch's own transaction.
         """
-        abandoned = [cb.arm_router.id] if cb.arm_router is not None and cb.arm_router.id != registrant else []
         items = parent.results.get(FANOUT_ITEMS_KEY)
         if not isinstance(items, list):
             logger.warning(
@@ -1219,7 +1230,12 @@ class TaskProcessor:
         # initialised, and the join never fired.
         collector_node = _spec_to_dag_node(cb.collector)
         await self._dispatch_fanout(
-            parent, arms, collector_node, cb.fan_in_ttl, registrant=registrant, markers=abandoned
+            parent,
+            arms,
+            collector_node,
+            cb.fan_in_ttl,
+            registrant=registrant,
+            markers=fanout_markers(cb.collector.id, cb.arm_router, rerunning=registrant),
         )
 
     async def _handle_per_item_router_failure(
@@ -1244,8 +1260,9 @@ class TaskProcessor:
         placeholder = build_router_placeholder(
             parent, cb.arm_router, exc, parent_is_terminal_on_decline=False, fanout_callback=cb
         )
-        # The collector's id is a marker: a fan-out another attempt dispatched is not abandoned.
-        if await self._record_halt_placeholder(parent, placeholder, markers=[cb.collector.id]):
+        if await self._record_halt_placeholder(
+            parent, placeholder, markers=fanout_placeholder_markers(cb.collector.id)
+        ):
             router_failures.add(
                 1,
                 {"router": cb.arm_router.router, "reason": exc.reason, "mode": RouterMode.PER_ITEM},
@@ -1275,6 +1292,7 @@ class TaskProcessor:
             fanout.collector,
             fanout.fan_in_ttl,
             registrant=None,
+            markers=fanout_markers(fanout.collector.id),
         )
 
     async def _dispatch_fanout(
@@ -1285,7 +1303,7 @@ class TaskProcessor:
         ttl: int | None,
         *,
         registrant: ULID | None,
-        markers: Sequence[ULID] = (),
+        markers: Sequence[ULID],
     ) -> None:
         """
         Dispatch a fan-out: one arm instance (scope) per arm, and the collector waiting on them.

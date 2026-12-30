@@ -49,7 +49,13 @@ the mistake hard to write, not another spot fix.
   request returns the stored task. On SQL that is a plain insert, and a duplicate key
   reruns the plan from a fresh read (capped at 5 attempts).
 - **Markers make a multi-record step all-or-nothing.** For example, a fan-out's collector
-  record is proof the whole dispatch happened.
+  record is proof the whole dispatch happened. They come from `jobbers/spawn_markers.py`,
+  never from the call site: a placeholder written with no markers once landed beside a
+  choice another attempt had submitted.
+- **When a compare-and-set loses, decide again from a fresh read** with the same rules,
+  never a hand-written second copy of them for "it moved on" (`request_task_cancellation`).
+  A retry is the exception: the loser leaves the task alone, because a task stuck again by
+  then is a new failure nobody has looked at.
 - **Companion writes are staged with the record, or recorded to be redone.** Never write
   them "after" with nothing to catch a crash in between.
 - **What a task carries must not be written by whoever happens to hold a copy.** Records
@@ -219,7 +225,8 @@ The aim is that a run's per-task cost stays flat as the run grows.
 | Complexity check, items 1–5 | A 2,785-line `StateManager`; a parser function at complexity 71; long `process` and worker `main` | Code that had not been split by concern | `e2ea484`, `8410645` |
 | Branch review | SQL create upserting; static config read strictly; one Cleaner failure ending the pass; a redo shielded after its claim; `endpoint` read as `end`; DAG cancels counted twice; watchers stopped before tasks drained | Each its own: a create that was not an insert, a read path that missed the lenient rule, an await before the guard it needed | `9245eaa` |
 | Second branch review | A losing user cancel skipping a completed task's post-processing and sharing its task object; the run sweep deleting a run resumed after its read; a redo's router placeholder beside an existing choice; a claimed redo's cancel reported accepted | A decision read outside the write it guards (the sweep, the placeholder), and one object written by two coroutines. A late cancel now cancels the task's DAG run instead (the user's rule: the task stands as it ran, the run stops) | `4841291` |
-| Refactor: guarded deletes, one writer per attempt | The Redis terminal sweep deleting a task a DLQ resubmit had just requeued (found while looking for the pattern) | Deletes had no guarded primitive: now `delete_tasks_if`, enforced by an AST test. The cancel monitor and the attempt both wrote the task: now the monitor only decides, and the attempt writes. Verifying it, a full run hung on a lost pub/sub cancel (see Backend lessons) | after `4841291` |
+| Refactor: guarded deletes, one writer per attempt | The Redis terminal sweep deleting a task a DLQ resubmit had just requeued (found while looking for the pattern) | Deletes had no guarded primitive: now `delete_tasks_if`, enforced by an AST test. The cancel monitor and the attempt both wrote the task: now the monitor only decides, and the attempt writes. Verifying it, a full run hung on a lost pub/sub cancel (see Backend lessons) | `c4626c4` |
+| Refactor: one decision per cancel, markers in one place | (none new) | The single-task cancel re-decided by hand when its compare-and-set lost, and the redo check was missing from that copy: now one decision table rerun from a fresh read. Markers were chosen at each spawn call site, and one placeholder had none: now `jobbers/spawn_markers.py`, enforced by an AST test | after `c4626c4` |
 
 ## Still open
 
