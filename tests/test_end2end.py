@@ -20,7 +20,7 @@ from jobbers.adapters.sql import SQLQueueConfigAdapter, SQLRoutingBackend
 from jobbers.models.dag import DagRunStatus
 from jobbers.models.queue_config import QueueConfig
 from jobbers.models.task_status import TaskStatus
-from jobbers.registry import clear_registry
+from jobbers.registry import reset_registry
 from jobbers.state_manager import StateManager
 from jobbers.task_processor import TaskProcessor
 from jobbers.utils.mermaid_dag import parse_mermaid_dag
@@ -30,10 +30,10 @@ from jobbers.utils.mermaid_dag import parse_mermaid_dag
 
 @pytest.fixture(autouse=True)
 def register_e2e_tasks():
-    clear_registry()
+    reset_registry()
     importlib.reload(end2end)
     yield
-    clear_registry()
+    reset_registry()
 
 
 @pytest_asyncio.fixture
@@ -216,40 +216,6 @@ async def test_diamond_fan_out_fan_in(sm: StateManager) -> None:
 # ── Scenario 4: Error callback fires on permanent failure ─────────────────────
 
 
-@pytest.mark.asyncio
-async def test_error_callback_fires_on_failure(sm: StateManager) -> None:
-    """When A fails permanently its error callback (-.-> edge) is submitted; the success callback is not."""
-    # A fails permanently; B is the (never-reached) success callback;
-    # C is the error callback that should fire when A fails.
-    diagram = """
-    flowchart TD
-      A["always_fail_task@1"] --> B["echo_task@1(value=success_cb)"]
-      A -.-> C["echo_task@1(value=error_cb)"]
-    """
-    roots = parse_mermaid_dag(diagram)
-    await sm.submit_dag(*roots, name="test-run")
-    await run_until_done(sm)
-
-    a_node = roots[0]
-    # _successors entry: (successor, fan_in_key, error_node)
-    c_node = a_node._successors[0][2]
-
-    task_a = await sm.task_state.get_task(a_node.id)
-    task_c = await sm.task_state.get_task(c_node.id)
-
-    assert task_a is not None
-    assert task_a.status == TaskStatus.FAILED
-    assert task_a.retry_attempt == 2
-    assert len(task_a.errors) == 3
-
-    assert task_c is not None
-    assert task_c.status == TaskStatus.COMPLETED
-    assert task_c.results == {"value": "error_cb"}
-
-    dlq = await sm.dead_queue.get_by_ids([str(a_node.id)])
-    assert len(dlq) == 1
-
-
 # ── Scenario 5: Downstream task never submitted when parent fails ──────────────
 
 
@@ -401,7 +367,7 @@ async def test_cancel_running_task(sm: StateManager) -> None:
     _, submitted = await sm.submit_dag(*roots, name="test-run")
     task_id = submitted[0].id
 
-    cancel_listener = asyncio.create_task(sm.run_cancel_listener())
+    cancel_listener = asyncio.create_task(sm.cancels.run_cancel_listener())
     drain_bg = asyncio.create_task(drain(sm))
     await _wait_for_started(sm, task_id)
     await asyncio.sleep(0.05)  # let the cancel listener subscribe
@@ -431,7 +397,7 @@ async def test_cancel_dag_root_leaves_downstream_unsubmitted(sm: StateManager) -
     a_node = roots[0]
     b_node = a_node._successors[0][0]
 
-    cancel_listener = asyncio.create_task(sm.run_cancel_listener())
+    cancel_listener = asyncio.create_task(sm.cancels.run_cancel_listener())
     drain_bg = asyncio.create_task(drain(sm))
     await _wait_for_started(sm, a_node.id)
     await asyncio.sleep(0.05)  # let the cancel listener subscribe

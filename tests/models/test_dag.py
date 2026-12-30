@@ -17,7 +17,7 @@ from jobbers.models.dag import (
     TaskResult,
     collect_fan_in_keys,
 )
-from jobbers.registry import clear_registry, register_task
+from jobbers.registry import register_task, reset_registry
 
 
 def make_spec(name: str = "task", **kwargs) -> DAGTaskSpec:
@@ -219,7 +219,7 @@ def test_collect_fan_in_keys_walks_into_dynamic_fanout_collector():
         dag_callbacks=[FanInCallback(task=grand_collector, fan_in_key=fan_key)],
     )
     arm_root = make_spec("arm_root")
-    fanout_cb = DynamicFanOutCallback(arm_root=arm_root, collector=collector, items_key="items")
+    fanout_cb = DynamicFanOutCallback(arm_root=arm_root, collector=collector)
     dispatcher = DAGTaskSpec(name="dispatcher", dag_callbacks=[fanout_cb])
 
     result = collect_fan_in_keys(dispatcher)
@@ -236,7 +236,7 @@ def test_collect_fan_in_keys_does_not_walk_into_arm_root():
     )
     arm_root = DAGTaskSpec(name="arm_root", dag_callbacks=[SimpleCallback(task=arm_step)])
     collector = make_spec("collector")
-    fanout_cb = DynamicFanOutCallback(arm_root=arm_root, collector=collector, items_key="items")
+    fanout_cb = DynamicFanOutCallback(arm_root=arm_root, collector=collector)
     dispatcher = DAGTaskSpec(name="dispatcher", dag_callbacks=[fanout_cb])
 
     result = collect_fan_in_keys(dispatcher)
@@ -258,7 +258,7 @@ def test_dag_node_fan_in_predecessors_walks_into_fanout_collector():
         dag_callbacks=[FanInCallback(task=grand_collector, fan_in_key=fan_key)],
     )
     arm_root_spec = make_spec("arm_root")
-    fanout_cb = DynamicFanOutCallback(arm_root=arm_root_spec, collector=collector_spec, items_key="items")
+    fanout_cb = DynamicFanOutCallback(arm_root=arm_root_spec, collector=collector_spec)
 
     dispatcher_node = DAGNode("dispatcher")
     dispatcher_node.add_fanout_callback(fanout_cb)
@@ -394,199 +394,6 @@ def test_dag_node_fan_in_predecessors_chain_before_merge():
     assert preds[expected_key] == {b1.id, b2.id}
 
 
-# ── DAGNode.find_terminals ────────────────────────────────────────────────────
-
-
-def test_find_terminals_single_node():
-    """A node with no successors is its own terminal."""
-    node = DAGNode("task")
-    assert DAGNode.find_terminals([node]) == [node]
-
-
-def test_find_terminals_linear_chain():
-    """find_terminals follows .then() chains to the leaf node."""
-    root = DAGNode("a")
-    mid = DAGNode("b")
-    leaf = DAGNode("c")
-    root.then(mid.then(leaf))
-    assert DAGNode.find_terminals([root]) == [leaf]
-
-
-def test_find_terminals_diamond():
-    """find_terminals resolves to the merge target for a diamond sub-graph."""
-    root = DAGNode("root")
-    b1 = DAGNode("branch_1")
-    b2 = DAGNode("branch_2")
-    merger = DAGNode("merge_node")
-    root.then(b1, b2)
-    DAGNode.merge(b1, b2, into=merger)
-    assert DAGNode.find_terminals([root]) == [merger]
-
-
-def test_find_terminals_multiple_roots():
-    """Each root contributes its own terminal(s) without cross-contamination."""
-    root_a = DAGNode("a")
-    leaf_a = DAGNode("a_leaf")
-    root_a.then(leaf_a)
-    root_b = DAGNode("b")  # single-step arm
-    terminals = DAGNode.find_terminals([root_a, root_b])
-    assert {t.id for t in terminals} == {leaf_a.id, root_b.id}
-
-
-def test_find_terminals_deduplicates_shared_merge_target():
-    """Two branches that converge on the same merge node produce one terminal entry."""
-    b1 = DAGNode("b1")
-    b2 = DAGNode("b2")
-    merger = DAGNode("merger")
-    root = DAGNode("root")
-    root.then(b1, b2)
-    DAGNode.merge(b1, b2, into=merger)
-    terminals = DAGNode.find_terminals([root])
-    assert terminals == [merger]
-
-
-def test_find_terminals_treats_nested_dispatcher_as_its_own_terminal():
-    """
-    An arm that is itself a nested dispatcher is intentionally its own terminal here.
-
-    This is by design, not a gap: the outer collector's FanInCallback is wired to this
-    node provisionally; if the nested DynamicFanOutCallback's own propagate_fan_in is
-    True (the default), _handle_declarative_fanout delegates that FanInCallback to the
-    nested collector at runtime once this node actually executes and reveals its nested
-    fan-out. If propagate_fan_in is False, this node completing — not its nested tree
-    completing — is exactly what the caller asked to close the outer fan-in.
-    """
-    dispatcher = DAGNode("dispatcher")
-    dispatcher.add_fanout_callback(
-        DynamicFanOutCallback(
-            arm_root=make_spec("inner_arm"),
-            collector=make_spec("inner_collector"),
-            items_key="items",
-        )
-    )
-    assert DAGNode.find_terminals([dispatcher]) == [dispatcher]
-
-
-# ── error callbacks ───────────────────────────────────────────────────────────
-
-
-def test_simple_callback_error_callback_defaults_none():
-    """SimpleCallback.error_callback is None by default."""
-    spec = make_spec("child")
-    cb = SimpleCallback(task=spec)
-    assert cb.error_callback is None
-
-
-def test_fan_in_callback_error_callback_defaults_none():
-    """FanInCallback.error_callback is None by default."""
-    collector = make_spec("collector")
-    cb = FanInCallback(task=collector, fan_in_key=f"dag:fan-in:{collector.id}")
-    assert cb.error_callback is None
-
-
-def test_dag_node_then_on_error_embeds_error_spec():
-    """then(on_error=...) stores the error callback spec in the SimpleCallback."""
-    child = DAGNode("child")
-    err = DAGNode("on_error")
-    root = DAGNode("root")
-    root.then(child, on_error=err)
-
-    task = root.to_task()
-    assert len(task.dag_callbacks) == 1
-    cb = task.dag_callbacks[0]
-    assert isinstance(cb, SimpleCallback)
-    assert cb.error_callback is not None
-    assert cb.error_callback.id == err.id
-    assert cb.error_callback.name == "on_error"
-
-
-def test_dag_node_then_without_on_error_has_no_error_callback():
-    """then() with no on_error leaves error_callback as None."""
-    child = DAGNode("child")
-    root = DAGNode("root")
-    root.then(child)
-
-    task = root.to_task()
-    assert task.dag_callbacks[0].error_callback is None
-
-
-def test_dag_node_merge_on_error_embeds_error_spec():
-    """merge(on_error=...) stores the error callback spec in each FanInCallback."""
-    collector = DAGNode("collector")
-    b1 = DAGNode("branch1")
-    b2 = DAGNode("branch2")
-    err = DAGNode("on_error")
-    DAGNode.merge(b1, b2, into=collector, on_error=err)
-
-    task_b1 = b1.to_task()
-    task_b2 = b2.to_task()
-
-    assert isinstance(task_b1.dag_callbacks[0], FanInCallback)
-    assert task_b1.dag_callbacks[0].error_callback is not None
-    assert task_b1.dag_callbacks[0].error_callback.id == err.id
-
-    assert isinstance(task_b2.dag_callbacks[0], FanInCallback)
-    assert task_b2.dag_callbacks[0].error_callback is not None
-    assert task_b2.dag_callbacks[0].error_callback.id == err.id
-
-
-def test_dag_node_merge_without_on_error_has_no_error_callback():
-    """merge() with no on_error leaves error_callback as None."""
-    collector = DAGNode("collector")
-    branch = DAGNode("branch")
-    DAGNode.merge(branch, into=collector)
-
-    task = branch.to_task()
-    assert task.dag_callbacks[0].error_callback is None
-
-
-def test_fresh_copy_remaps_error_callback_id():
-    """_remap remaps the error_callback ULID so cron runs never share keys."""
-    err_spec = make_spec("err_handler")
-    child_spec = make_spec("child")
-    root = DAGTaskSpec(
-        name="root",
-        dag_callbacks=[SimpleCallback(task=child_spec, error_callback=err_spec)],
-    )
-    fresh, id_map = root.fresh_copy()
-
-    cb = fresh.dag_callbacks[0]
-    assert isinstance(cb, SimpleCallback)
-    assert cb.error_callback is not None
-    assert cb.error_callback.id != err_spec.id
-    assert id_map[err_spec.id] == cb.error_callback.id
-
-
-def test_fresh_copy_fan_in_remaps_error_callback_id():
-    """_remap also remaps error_callback inside FanInCallback."""
-    err_spec = make_spec("err_handler")
-    collector = make_spec("collector")
-    fan_key = f"dag:fan-in:{collector.id}"
-    branch = DAGTaskSpec(
-        name="branch",
-        dag_callbacks=[FanInCallback(task=collector, fan_in_key=fan_key, error_callback=err_spec)],
-    )
-    root = DAGTaskSpec(name="root", dag_callbacks=[SimpleCallback(task=branch)])
-    fresh, id_map = root.fresh_copy()
-
-    fresh_branch = fresh.dag_callbacks[0].task
-    fan_in_cb = fresh_branch.dag_callbacks[0]
-    assert isinstance(fan_in_cb, FanInCallback)
-    assert fan_in_cb.error_callback is not None
-    assert fan_in_cb.error_callback.id != err_spec.id
-    assert id_map[err_spec.id] == fan_in_cb.error_callback.id
-
-
-def test_fresh_copy_none_error_callback_stays_none():
-    """_remap leaves error_callback as None when not set."""
-    child_spec = make_spec("child")
-    root = DAGTaskSpec(name="root", dag_callbacks=[SimpleCallback(task=child_spec)])
-    fresh, _ = root.fresh_copy()
-
-    cb = fresh.dag_callbacks[0]
-    assert cb.error_callback is None
-
-
 # ── FromParent ────────────────────────────────────────────────────────────────
 
 
@@ -615,7 +422,7 @@ def register_collector():
         return fn
 
     yield _register
-    clear_registry()
+    reset_registry()
 
 
 def test_merge_raises_for_singular_from_parent_on_collector(register_collector):

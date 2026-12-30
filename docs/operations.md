@@ -23,7 +23,11 @@ Run the migration tool before starting any process for the first time:
 jobbers_migrate
 ```
 
-This creates the SQL tables for whichever of `ROUTING_BACKEND` / `TASK_BACKEND` / `DLQ_BACKEND` / `TASK_SCHEDULER_BACKEND` / `CRON_DAG_SCHEDULER_BACKEND` are actually set to `sql` (an all-non-SQL deployment creates nothing) — same selective logic every process already applies to itself at startup. When `ROUTING_BACKEND=redis_json`, it also creates the RediSearch routing indexes ahead of time instead of waiting for the first process to start.
+This creates the SQL tables for whichever of `ROUTING_BACKEND` / `TASK_BACKEND` / `DLQ_BACKEND` / `TASK_SCHEDULER_BACKEND` / `CRON_DAG_SCHEDULER_BACKEND` are actually set to `sql` (an all-non-SQL deployment creates nothing) — same selective logic every process already applies to itself at startup.
+
+Run it again after upgrading. It brings an existing database up to date in place: it adds the tables, columns and indexes a release introduced, and existing rows get each new column's default. If it finds something it can't fix by adding (a missing column with no default, or a leftover column that is required but no longer written), it stops with an error naming it and changes nothing; recreate the database, or fix that column by hand. It never drops anything, and doesn't compare column types.
+
+When `ROUTING_BACKEND=redis_json`, it also creates the RediSearch routing indexes ahead of time instead of waiting for the first process to start.
 
 ### Frontend
 
@@ -102,7 +106,7 @@ Run one or more Manager instances. Because all state lives in Redis and SQL, any
 | `ROUTING_BACKEND` | `sql` | Where queue/role config is stored: `sql`, `redis`, `redis_json`, or `static`. See [routing-backend-feature-matrix.md](routing-backend-feature-matrix.md). |
 | `REDIS_URL` | `redis://localhost:6379` | Redis connection URL |
 | `SQL_PATH` | `sqlite+aiosqlite:///jobbers.db` | SQLAlchemy URL; used when any backend is set to `sql`. Use `postgresql+asyncpg://...` for multi-worker deployments — SQLite does not support `SELECT FOR UPDATE` and is unsafe when multiple workers share the same SQL task state. |
-| `FORCE_SAGA_MODE` | `false` | Set to `true` to disable atomic pipeline mode and force saga coordination across all adapters. Useful for debugging cross-backend state issues. |
+| `FORCE_SAGA_MODE` | `false` | Set to `true` to write the queue, scheduler, DLQ and cron scheduler after the task state's transaction (saga coordination) even when they share its datastore. The task state's own writes (records, DAG-run membership and outcomes, scopes) stay one transaction either way. Not needed for mixed backends: a store on a different datastore is always written that way. Useful for debugging cross-store state issues. |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | `http://localhost:4317` | OTLP gRPC endpoint for metrics |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | `http://localhost:4317` | OTLP gRPC endpoint for traces |
 | `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | `http://localhost:4317` | OTLP gRPC endpoint for logs |
@@ -121,6 +125,8 @@ jobbers_worker <task_module>
 
 Starts a worker process that pulls tasks from Redis queues and executes them. Like the manager, it loads `<task_module>` to register task functions. Pass `--static-config routing.json` to use a static routing backend.
 
+**`--poll-interval SECONDS`** (default `1.0`) is how long an idle worker waits for a task before it re-reads its queues: the timeout of Redis's blocking pop, and the wait between polls on SQL, which has no blocking pop. It bounds how long a queue pause, a role change or freed capacity takes to reach an idle worker, and on SQL how long a newly queued task can wait for one. Lower it for faster reaction at the cost of one more round trip per interval per idle worker; raising it makes idle workers cheaper and slower to notice changes. A busy worker is unaffected: it re-reads its queues before every fetch.
+
 **Environment variables:**
 
 | Variable | Default | Description |
@@ -137,6 +143,8 @@ Scale horizontally by running more worker processes. Workers are fully independe
 On `SIGTERM`, each in-flight task is handled according to its `on_shutdown` policy before the process exits.
 
 #### Queue configuration refresh
+
+> Changing queue config or role membership on a running system: see [queue-operations.md](queue-operations.md).
 
 Workers do not require a restart to pick up changes to their role's queue list or to individual queue configurations (concurrency limits, rate limits). The mechanism works as follows:
 
@@ -158,9 +166,9 @@ curl -X POST http://localhost:8000/roles/default/refresh
 # {"role": "default", "refresh_tag": "01JT..."}
 ```
 
-**Immediate notification via pub/sub.** In addition to polling, each worker subscribes to the Redis channel `queue-config-refresh:{role}` when it starts. Whenever a tag is bumped the Manager publishes to that channel, so workers that are idle (sleeping between polls) will receive the notification on their next loop iteration rather than waiting for the next BZPOPMIN timeout.
+**Notification via pub/sub.** In addition to polling, each worker subscribes to the Redis channel `queue-config-refresh:{role}` when it starts. Whenever a tag is bumped the Manager publishes to that channel, and the worker picks the change up on its next loop iteration.
 
-**Typical propagation latency.** For workers actively pulling tasks the lag is one loop iteration — effectively immediate. For idle workers it is bounded by the BZPOPMIN timeout (default: no timeout, returns on the next task arrival) plus the time to the next `queues()` call. In practice the pub/sub message arrives before the next task, so the effective lag is low.
+**Typical propagation latency.** For workers actively pulling tasks the lag is one loop iteration — effectively immediate. An idle worker waits at most its `--poll-interval` (default 1 second) for a task before the next iteration, so that bounds its lag. (The wait used to have no timeout on Redis, so an idle worker could miss a role change or a pause until a task arrived, and then take that task from a queue it should no longer read.)
 
 **Observability.** Two OTel metrics track refresh activity on each worker:
 
@@ -181,16 +189,20 @@ jobbers_cleaner \
   --rate-limit-age 604800
 ```
 
-Duration arguments (`--stale-time`, `--completed-task-age`, `--dlq-age`, `--rate-limit-age`) are in seconds. Range arguments (`--min-queue-age`, `--max-queue-age`) take Unix epoch timestamps in seconds. All arguments are optional.
+Duration arguments (`--stale-time`, `--frozen-continuation-age`, `--unclaimed-task-age`, `--completed-task-age`, `--dlq-age`, `--rate-limit-age`) are in seconds. All arguments are optional.
 
 | Argument | Description |
 | --- | --- |
 | `--stale-time <s>` | Mark tasks whose heartbeat is older than this as `stalled`. |
-| `--completed-task-age <s>` | Delete stored state for terminal tasks older than this. |
+| `--completed-task-age <s>` | Delete standalone terminal tasks that finished longer ago than this, and whole DAG runs (their tasks, fan-in and scope tracking) whose last task finished longer ago than this. DAG tasks are only ever deleted with their run. A run with a task still `submitted`, `started` or `scheduled` is kept however old it is, whatever the run's own status. |
+| `--clear-scheduled-and-dlq` | Cancel every scheduled task (delayed retries and delayed submissions) and empty the dead letter queue, for resetting in development. DAG runs record the cancellations. A dead-lettered task keeps its `failed` record, so its run stays resumable. |
+| `--report-stranded-scheduled` | Read-only. Logs a warning for every deleted queue that still holds scheduled tasks; the Scheduler never dispatches those. Recreate the queue and put it in a role to release them. |
+| `--cancel-queued-tasks` | Cancel every task waiting in a queue, for resetting queues in development. Each task is taken off its queue and marked `cancelled`, so a DAG run records it and stays resumable. Running tasks and scheduled retries are untouched. A task a worker picks up during the reset runs instead of being cancelled, so stop workers first for a clean slate. Replaces `--min-queue-age`/`--max-queue-age`, which removed queue entries without updating their tasks and left DAG runs waiting forever. |
+| `--frozen-continuation-age <s>` | Mark a completed DAG task whose post-processing (successors, joins, fan-out dispatch, router choices) never finished this long after it completed as `continuation_failed`, so its run becomes resumable. This catches a worker killed mid-post-processing, which otherwise leaves the run reporting `running` with nothing in flight. Resume then redoes only the post-processing, without calling the function. Must exceed your slowest legitimate post-processing; 600 is a reasonable start. A worker that finishes after the Cleaner acted cannot undo the mark; the resume completes what is missing. |
+| `--unclaimed-task-age <s>` | Put back in its queue any task stored `submitted` more than this long ago that is in no queue. That is a task a worker took off its queue and was killed before claiming: nothing else would ever run it, the stall check cannot see it (it never had a heartbeat), and in a DAG run it keeps the run in progress forever. Safe at any value: a task taken just before the scan is raced fairly, and either the worker's claim or the put-back applies, never both. A put-back of a live task only sends it to the back of its queue. 300 is a reasonable start. |
+| `--sweep-in-progress-dag-runs` | With `--completed-task-age`, also delete DAG runs that still have tasks in flight. For developer environments, where abandoned runs (a worker killed mid-task, no heartbeat interval set) would otherwise be kept forever. A swept run's remaining joins and collectors never fire. Scheduled retries of the deleted tasks are removed from the scheduler too. |
 | `--dlq-age <s>` | Remove dead letter queue entries older than this. |
 | `--rate-limit-age <s>` | Prune rate-limit tracking entries older than this. |
-| `--min-queue-age <s>` | Lower bound (epoch seconds) for queue entries to consider. |
-| `--max-queue-age <s>` | Upper bound (epoch seconds) for queue entries to consider. |
 | `--recover-orphaned-scheduled` | Re-enqueue scheduled tasks that are missing from the scheduler backend (e.g. after a Redis flush). |
 | `--drop-stale-indexes` | Drop RediSearch indexes left behind by older schema versions (RedisJSON backends only; no-op otherwise). |
 
@@ -206,8 +218,9 @@ Putting the drop in `jobbers_migrate` would collapse steps 1 and 4 into the same
 Recommended cron setup:
 
 ```cron
-# Every 5 minutes: detect stalled tasks
-*/5 * * * * jobbers_cleaner --stale-time 300
+# Every 5 minutes: detect stalled tasks, frozen DAG continuations and tasks a worker
+# took off a queue but never claimed
+*/5 * * * * jobbers_cleaner --stale-time 300 --frozen-continuation-age 600 --unclaimed-task-age 300
 
 # Nightly: prune old state
 0 2 * * * jobbers_cleaner --completed-task-age 86400 --dlq-age 2592000 --rate-limit-age 604800

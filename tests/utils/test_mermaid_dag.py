@@ -15,10 +15,11 @@ from jobbers.models.dag import (
     FanInCallback,
     FanInCardinalityError,
     FromParent,
+    RouterCallback,
     SimpleCallback,
 )
 from jobbers.models.task_status import TaskStatus
-from jobbers.registry import clear_registry, register_task
+from jobbers.registry import register_task, reset_registry
 from jobbers.utils.mermaid_dag import (
     MermaidParseError,
     _parse_label,
@@ -38,7 +39,7 @@ def register_collector():
         return fn
 
     yield _register
-    clear_registry()
+    reset_registry()
 
 
 # ── _parse_param_value ────────────────────────────────────────────────────────
@@ -74,62 +75,50 @@ def test_parse_param_value(raw: str, expected: object) -> None:
 
 
 def test_parse_label_name_only() -> None:
-    name, version, queue, params = _parse_label("fetch_data")
+    name, version, params = _parse_label("fetch_data")
     assert name == "fetch_data"
     assert version == 0
-    assert queue == "default"
     assert params == {}
-
-
-def test_parse_label_name_and_queue() -> None:
-    name, version, queue, params = _parse_label("fetch_data:heavy")
-    assert name == "fetch_data"
-    assert version == 0
-    assert queue == "heavy"
 
 
 def test_parse_label_name_version_only() -> None:
-    name, version, queue, params = _parse_label("fetch_data@3")
+    name, version, params = _parse_label("fetch_data@3")
     assert name == "fetch_data"
     assert version == 3
-    assert queue == "default"
     assert params == {}
 
 
-def test_parse_label_name_version_queue() -> None:
-    name, version, queue, params = _parse_label("fetch_data@2:heavy")
-    assert name == "fetch_data"
-    assert version == 2
-    assert queue == "heavy"
-
-
-def test_parse_label_name_queue_params() -> None:
-    name, version, queue, params = _parse_label("fetch_data:heavy(url=https://example.com,limit=100)")
+def test_parse_label_name_params() -> None:
+    name, version, params = _parse_label("fetch_data(url=https://example.com,limit=100)")
     assert name == "fetch_data"
     assert version == 0
-    assert queue == "heavy"
     assert params == {"url": "https://example.com", "limit": 100}
 
 
-def test_parse_label_version_queue_params() -> None:
-    name, version, queue, params = _parse_label("fetch_data@5:heavy(limit=100)")
+def test_parse_label_version_params() -> None:
+    name, version, params = _parse_label("fetch_data@5(limit=100)")
     assert name == "fetch_data"
     assert version == 5
-    assert queue == "heavy"
     assert params == {"limit": 100}
 
 
 def test_parse_label_strips_status_suffix() -> None:
-    name, version, queue, params = _parse_label("fetch_data:default(limit=5){COMPLETED|2026-03-30}")
+    name, version, params = _parse_label("fetch_data(limit=5){COMPLETED|2026-03-30}")
     assert name == "fetch_data"
     assert version == 0
-    assert queue == "default"
     assert params == {"limit": 5}
 
 
 def test_parse_label_bool_params() -> None:
-    _, _, _, params = _parse_label("my_task(dry_run=true,verbose=false)")
+    _, _, params = _parse_label("my_task(dry_run=true,verbose=false)")
     assert params == {"dry_run": True, "verbose": False}
+
+
+@pytest.mark.parametrize("label", ["fetch_data:heavy", "fetch_data@2:heavy", "fetch_data:heavy(limit=1)"])
+def test_parse_label_queue_segment_names_its_replacement(label: str) -> None:
+    """A queue is an edge label now; the retired :queue segment says where it went."""
+    with pytest.raises(MermaidParseError, match=r"-->\|heavy\| B"):
+        _parse_label(label)
 
 
 def test_parse_label_invalid() -> None:
@@ -312,42 +301,23 @@ def test_parse_diamond_raises_for_singular_from_parent_on_collector(register_col
         parse_mermaid_dag(text)
 
 
-# ── parse_mermaid_dag — error callbacks ──────────────────────────────────────
+# ── parse_mermaid_dag — error edges ──────────────────────────────────────
 
 
-def test_parse_error_callback() -> None:
-    text = """
-    flowchart TD
-        A["fetch_data"]
-        B["process_data"]
-        err["notify_failure(channel=ops)"]
-        A --> B
-        A -.-> err
-    """
-    roots = parse_mermaid_dag(text)
-    assert len(roots) == 1
-    root = roots[0]
-    # err node should NOT be a root.
-    assert root._name == "fetch_data"
-    # The success edge should carry the on_error node.
-    assert len(root._successors) == 1
-    _successor, _fan_in_key, on_error = root._successors[0]
-    assert on_error is not None
-    assert on_error._name == "notify_failure"
-    assert on_error._parameters == {"channel": "ops"}
-
-
-def test_parse_multiple_error_callbacks_raises() -> None:
-    text = """
-    flowchart TD
-        A["fetch_data"]
-        err1["handler_a"]
-        err2["handler_b"]
-        A -.-> err1
-        A -.-> err2
-    """
-    with pytest.raises(MermaidParseError, match="multiple"):
-        parse_mermaid_dag(text)
+@pytest.mark.parametrize(
+    "diagram",
+    [
+        pytest.param(
+            'flowchart TD\n A["fetch_data"] --> B["process_data"]\n A -.-> err["notify"]\n',
+            id="beside-a-success-edge",
+        ),
+        pytest.param('flowchart TD\n A["fetch_data"] -.-> err["notify"]\n', id="on-a-leaf"),
+    ],
+)
+def test_parse_rejects_an_error_edge(diagram: str) -> None:
+    """There are no error callbacks: '-.->' is an unknown edge, with a hint saying why."""
+    with pytest.raises(MermaidParseError, match="There are no error edges"):
+        parse_mermaid_dag(diagram)
 
 
 # ── parse_mermaid_dag — node with queue and params ───────────────────────────
@@ -356,7 +326,8 @@ def test_parse_multiple_error_callbacks_raises() -> None:
 def test_parse_queue_and_params() -> None:
     text = """
     flowchart TD
-        A["fetch_data:heavy_queue(limit=50,dry_run=false)"]
+        A["fetch_data(limit=50,dry_run=false)"]
+        start((start)) -->|heavy_queue| A
     """
     roots = parse_mermaid_dag(text)
     assert len(roots) == 1
@@ -384,8 +355,8 @@ def test_parse_version_defaults_to_zero() -> None:
     assert roots[0]._version == 0  # type: ignore[attr-defined]
 
 
-def test_parse_version_with_queue_and_params() -> None:
-    text = 'flowchart TD\n    A["my_task@2:heavy(limit=10)"]'
+def test_parse_version_with_params_and_root_queue() -> None:
+    text = 'flowchart TD\n    A["my_task@2(limit=10)"]\n    start((start)) -->|heavy| A'
     roots = parse_mermaid_dag(text)
     root = roots[0]
     assert root._version == 2  # type: ignore[attr-defined]
@@ -400,7 +371,8 @@ def test_parse_strips_status_suffix() -> None:
     """Output diagrams with {STATUS} sections should round-trip cleanly."""
     text = """
     flowchart TD
-        01JXXX["fetch_data:heavy{COMPLETED|2026-03-30}"]:::completed
+        01JXXX["fetch_data{COMPLETED|2026-03-30}"]:::completed
+        start((start)) -->|heavy| 01JXXX
         01JYYY["process_data{STARTED}"]:::running
         01JXXX --> 01JYYY
     """
@@ -423,6 +395,120 @@ def test_parse_invalid_label_raises() -> None:
         parse_mermaid_dag('flowchart TD\n    A["123badname"]')
 
 
+# ── queues as edge labels ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("queue", ["heavy_jobs", "Q1", "_internal", "shard_1"])
+def test_parse_accepts_valid_queue_names(queue: str) -> None:
+    roots = parse_mermaid_dag(f'flowchart TD\n    A["t"] -->|{queue}| B["other"]')
+    (callback,) = roots[0].to_spec().dag_callbacks
+    assert isinstance(callback, SimpleCallback)
+    assert callback.task.queue == queue
+
+
+@pytest.mark.parametrize("queue", ["priority-shard-a", "1shard", "my.queue"])
+def test_parse_rejects_queue_names_a_queue_could_never_have(queue: str) -> None:
+    """
+    Reject a queue name no queue could actually have.
+
+    The label follows QUEUE_NAME_PATTERN, which the queue itself enforces. Hyphens are
+    the live case: they were legal in the old lane label, so a diagram carrying one must
+    fail loudly rather than parse into a queue that can never be created.
+    """
+    with pytest.raises(MermaidParseError, match="not a valid queue name"):
+        parse_mermaid_dag(f'flowchart TD\n    A["t"] -->|{queue}| B["other"]')
+
+
+def test_unlabelled_edge_means_the_default_queue() -> None:
+    """An edge label sets only its own target: the next node, unlabelled, is back on default."""
+    spec = parse_mermaid_dag('flowchart TD\n    A["a"] -->|heavy| B["b"] --> C["c"]')[0].to_spec()
+    (to_b,) = spec.dag_callbacks
+    assert isinstance(to_b, SimpleCallback)
+    (to_c,) = to_b.task.dag_callbacks
+    assert isinstance(to_c, SimpleCallback)
+    assert (spec.queue, to_b.task.queue, to_c.task.queue) == ("default", "heavy", "default")
+
+
+def test_fan_out_label_sets_every_arms_queue() -> None:
+    spec = parse_mermaid_dag('flowchart TD\n    A["a"] ==>|heavy| B["b"]\n    B --o|light| C["c"]')[
+        0
+    ].to_spec()
+    (cb,) = spec.dag_callbacks
+    assert isinstance(cb, DynamicFanOutCallback)
+    assert cb.arm_root is not None
+    assert (cb.arm_root.queue, cb.collector.queue) == ("heavy", "light")
+
+
+def test_label_into_a_router_is_rejected() -> None:
+    text = 'flowchart TD\n    A["a"] -->|heavy| R{"route"}\n    R --> B["b"]'
+    with pytest.raises(MermaidParseError, match="does not run on a queue"):
+        parse_mermaid_dag(text)
+
+
+def test_join_edges_must_agree_on_the_queue() -> None:
+    text = """
+    flowchart TD
+        A["a"] --> B["b"]
+        A --> C["c"]
+        B -->|heavy| J["join"]
+        C -->|light| J
+    """
+    with pytest.raises(MermaidParseError, match="different queues"):
+        parse_mermaid_dag(text)
+
+
+def test_join_takes_the_labelled_edges_queue() -> None:
+    """Unlabelled edges into a join defer to labelled ones, as long as those agree."""
+    text = """
+    flowchart TD
+        A["a"] --> B["b"]
+        A --> C["c"]
+        B -->|heavy| J["join"]
+        C --> J
+    """
+    spec = parse_mermaid_dag(text)[0].to_spec()
+    to_b = spec.dag_callbacks[0]
+    assert isinstance(to_b, SimpleCallback)
+    (to_j,) = to_b.task.dag_callbacks
+    assert isinstance(to_j, FanInCallback)
+    assert to_j.task.queue == "heavy"
+
+
+def test_start_marker_sets_a_roots_queue() -> None:
+    roots = parse_mermaid_dag('flowchart TD\n    begin((start)) -->|heavy| A["a"]\n    A --> B["b"]')
+    assert len(roots) == 1
+    assert roots[0]._queue == "heavy"  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("diagram", "match"),
+    [
+        ('start((start)) --> A["a"]', "has no label"),
+        ('start((start)) -->|heavy| A["a"]\n    B["b"] --> A', "also has incoming edges"),
+        ('start((start)) ==>|heavy| A["a"]', "only labels roots"),
+        ('start((start)) -->|heavy| A["a"]\n    A --> start', "points at start marker"),
+        ('start((start)) -->|heavy| R{"route"}\n    R --> A["a"]', "cannot be a root"),
+    ],
+    ids=["unlabelled", "not-a-root", "fanout-edge", "edge-into-marker", "router-root"],
+)
+def test_start_marker_rejected_shapes(diagram: str, match: str) -> None:
+    with pytest.raises(MermaidParseError, match=match):
+        parse_mermaid_dag(f"flowchart TD\n    {diagram}")
+
+
+def test_round_trip_preserves_queues_on_edges_and_roots() -> None:
+    text = 'flowchart TD\n    start((start)) -->|heavy_jobs| A["fetch_data"]\n    A -->|bulk_a| B["process"]'
+    emitted = dag_spec_to_mermaid(parse_mermaid_dag(text)[0].to_spec())
+    assert "start -->|heavy_jobs| " in emitted
+    assert "-->|bulk_a| " in emitted
+    assert ":heavy_jobs" not in emitted
+    reparsed = parse_mermaid_dag(emitted)[0]
+    assert reparsed._queue == "heavy_jobs"  # type: ignore[attr-defined]
+    (cb,) = reparsed.to_spec().dag_callbacks
+    assert isinstance(cb, SimpleCallback)
+    assert cb.task.queue == "bulk_a"
+
+
 # ── dag_spec_to_mermaid ───────────────────────────────────────────────────────
 
 
@@ -442,13 +528,16 @@ def test_generator_single_node() -> None:
 def test_generator_queue_omitted_when_default() -> None:
     spec = _simple_spec("fetch_data", queue="default")
     diagram = dag_spec_to_mermaid(spec)
-    assert ":default" not in diagram
+    assert "|default|" not in diagram
+    assert "start" not in diagram
 
 
-def test_generator_queue_included_when_not_default() -> None:
+def test_generator_root_queue_drawn_from_a_start_marker() -> None:
     spec = _simple_spec("fetch_data", queue="heavy")
     diagram = dag_spec_to_mermaid(spec)
-    assert ":heavy" in diagram
+    assert "start((start))" in diagram
+    assert f"start -->|heavy| {spec.id}" in diagram
+    assert ":heavy" not in diagram
 
 
 def test_generator_version_omitted_when_zero() -> None:
@@ -476,17 +565,6 @@ def test_generator_linear_chain() -> None:
     assert f"{a.id} --> {b.id}" in diagram
     assert "step_a" in diagram
     assert "step_b" in diagram
-
-
-def test_generator_error_callback_edge() -> None:
-    err = _simple_spec("notify_failure")
-    a = DAGTaskSpec(
-        id=ULID(),
-        name="fetch_data",
-        dag_callbacks=[SimpleCallback(task=_simple_spec("process"), error_callback=err)],
-    )
-    diagram = dag_spec_to_mermaid(a)
-    assert f"{a.id} -.-> {err.id}" in diagram
 
 
 def test_generator_status_overlay() -> None:
@@ -552,7 +630,8 @@ def test_round_trip_linear() -> None:
     """Parse → generate → parse should produce equivalent structure."""
     original = """
     flowchart TD
-        A["fetch_data:heavy(limit=10)"]
+        A["fetch_data(limit=10)"]
+        start((start)) -->|heavy| A
         B["process_data"]
         C["save_results"]
         A --> B
@@ -609,17 +688,17 @@ def test_round_trip_diamond() -> None:
     assert len(preds) == 2
 
 
-# ── parse_mermaid_dag — dynamic fan-out (-->> / --o) ────────────────────────
+# ── parse_mermaid_dag — dynamic fan-out (==> / --o) ────────────────────────
 
 
 def test_parse_fanout_single_step_arm() -> None:
-    """A -->> B; B --o C wires a DynamicFanOutCallback onto A."""
+    """A ==> B; B --o C wires a DynamicFanOutCallback onto A."""
     text = """
     flowchart TD
         A["fetch_records"]
         B["process_record"]
         C["aggregate_results"]
-        A -->> B
+        A ==> B
         B --o C
     """
     roots = parse_mermaid_dag(text)
@@ -631,35 +710,56 @@ def test_parse_fanout_single_step_arm() -> None:
     assert isinstance(cb, DynamicFanOutCallback)
     assert cb.arm_root.name == "process_record"
     assert cb.collector.name == "aggregate_results"
-    assert cb.items_key == "items"
 
 
-def test_parse_fanout_custom_items_key() -> None:
-    r"""A --\"batches\">> B; B --o C uses 'batches' as items_key."""
-    text = """
+@pytest.mark.parametrize(
+    "line",
+    [
+        'A["a"] --- B["b"]',
+        'A["a"] -> B["b"]',
+        'A["a"] ==o B["b"]',
+        'A["a"] -.- B["b"]',
+        'A["a"] --> B["b"] -.- C["c"]',
+        'A["a"] & B["b"] --> C["c"]',
+        'A["a"] --> B["b"] C["c"]',
+    ],
+)
+def test_parse_rejects_an_unknown_arrow(line: str) -> None:
+    """An arrow Jobbers doesn't understand fails, rather than dropping the edge and making its ends roots."""
+    with pytest.raises(MermaidParseError, match="Unrecognised edge"):
+        parse_mermaid_dag(f"flowchart TD\n    {line}\n")
+
+
+def test_parse_ignores_mermaid_statements_without_edges() -> None:
+    """Lines like ``class`` and ``direction`` carry no edge, so the arrow check leaves them alone."""
+    roots = parse_mermaid_dag('flowchart TD\n    A["a"] --> B["b"]\n    class A done\n    direction TB\n')
+    assert [r._name for r in roots] == ["a"]
+
+
+@pytest.mark.parametrize("edge", ["A -->> B", 'A --"batches">> B'])
+def test_parse_retired_fanout_syntax_names_the_replacement(edge: str) -> None:
+    """'-->>' and '--"key">>' are not mermaid; rather than lex as '-->' plus a stray '>', they fail loudly."""
+    text = f"""
     flowchart TD
         A["split_work"]
         B["process_batch"]
         C["merge_batches"]
-        A --"batches">> B
+        {edge}
         B --o C
     """
-    roots = parse_mermaid_dag(text)
-    spec = roots[0].to_spec()
-    cb = spec.dag_callbacks[0]
-    assert isinstance(cb, DynamicFanOutCallback)
-    assert cb.items_key == "batches"
+    with pytest.raises(MermaidParseError, match="written '==>'"):
+        parse_mermaid_dag(text)
 
 
 def test_parse_fanout_multi_step_arm() -> None:
-    """A -->> B; B --> E; E --o C: arm chain B → E, terminal is E."""
+    """A ==> B; B --> E; E --o C: arm chain B → E, terminal is E."""
     text = """
     flowchart TD
         A["fetch_records"]
         B["start_processing"]
         E["finish_processing"]
         C["aggregate_results"]
-        A -->> B
+        A ==> B
         B --> E
         E --o C
     """
@@ -678,7 +778,7 @@ def test_parse_fanout_multi_step_arm() -> None:
 
 def test_parse_fanout_arm_with_internal_fan_in() -> None:
     """
-    A-->>B; B-->C; B-->D; C-->E; D-->E; E-->G; G--oF: the arm itself contains a diamond.
+    A==>B; B-->C; B-->D; C-->E; D-->E; E-->G; G--oF: the arm itself contains a diamond.
 
     Regression coverage for the arm-internal fan-in wiring (validate_fan_in_cardinality
     + DAGNode.merge, mermaid_dag.py's arm_fan_in_collectors branch) and the
@@ -694,7 +794,7 @@ def test_parse_fanout_arm_with_internal_fan_in() -> None:
         E["arm_merge"]
         G["arm_terminal"]
         F["collector"]
-        A -->> B
+        A ==> B
         B --> C
         B --> D
         C --> E
@@ -728,7 +828,7 @@ def test_parse_fanout_arm_with_internal_fan_in() -> None:
 
 
 def test_parse_fanout_dispatcher_not_root_when_preceded() -> None:
-    """X --> A; A -->> B; B --o C: X is root, A is not."""
+    """X --> A; A ==> B; B --o C: X is root, A is not."""
     text = """
     flowchart TD
         X["kickoff"]
@@ -736,7 +836,7 @@ def test_parse_fanout_dispatcher_not_root_when_preceded() -> None:
         B["process_record"]
         C["aggregate_results"]
         X --> A
-        A -->> B
+        A ==> B
         B --o C
     """
     roots = parse_mermaid_dag(text)
@@ -752,36 +852,36 @@ def test_parse_fanout_dispatcher_not_root_when_preceded() -> None:
 
 
 def test_parse_multiple_fanout_dispatchers_rejected() -> None:
-    """Two -->> edges from the same source node raise MermaidParseError."""
+    """Two ==> edges from the same source node raise MermaidParseError."""
     text = """
     flowchart TD
         A["dispatch"]
         B["arm_type_1"]
         C["arm_type_2"]
         D["collector"]
-        A -->> B
-        A -->> C
+        A ==> B
+        A ==> C
         B --o D
         C --o D
     """
-    with pytest.raises(MermaidParseError, match="multiple '-->>'"):
+    with pytest.raises(MermaidParseError, match="multiple '==>'"):
         parse_mermaid_dag(text)
 
 
 def test_parse_fanout_missing_fanin_raises() -> None:
-    """A -->> B with no --o edge raises MermaidParseError."""
+    """A ==> B with no --o edge raises MermaidParseError."""
     text = """
     flowchart TD
         A["dispatch"]
         B["process"]
-        A -->> B
+        A ==> B
     """
     with pytest.raises(MermaidParseError, match="no '--o'"):
         parse_mermaid_dag(text)
 
 
 def test_parse_nested_fanout_correct_collectors() -> None:
-    """A -->> B; B -->> R; R --o D; D --o C: A gets collector=C, B gets collector=D."""
+    """A ==> B; B ==> R; R --o D; D --o C: A gets collector=C, B gets collector=D."""
     text = """
     flowchart TD
         A["split_batches"]
@@ -789,8 +889,8 @@ def test_parse_nested_fanout_correct_collectors() -> None:
         R["process_record"]
         D["aggregate_batch"]
         C["aggregate_all"]
-        A -->> B
-        B -->> R
+        A ==> B
+        B ==> R
         R --o D
         D --o C
     """
@@ -817,23 +917,154 @@ def test_parse_nested_fanout_correct_collectors() -> None:
     )
 
 
-# ── Generator — dynamic fan-out (-->> / --o) ────────────────────────────────
+# ── Fan-out arms as scopes ───────────────────────────────────────────────────
+# An arm (everything between a '==>' and its '--o') is a scope of its own. Each case
+# below parsed without error before arms were scoped, and silently lost an edge or
+# produced a DAG that could not complete.
+
+
+@pytest.mark.parametrize(
+    ("diagram", "match"),
+    [
+        pytest.param(
+            'flowchart TD\n A["a"] ==> X["x"]\n X --> Y["y"]\n Y --o C["c"]\n Z["z"] --> Y\n',
+            "crosses a fan-out arm boundary",
+            id="edge-into-an-arm-from-outside",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] ==> X["x"]\n X --> M["m"]\n M --o C["c"]\n X --> C\n',
+            "only through '--o'",
+            id="arm-node-reaches-collector-by-chain-edge",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] ==> X["x"]\n B["b"] ==> X\n X --o C["c"]\n',
+            "in the arms of both",
+            id="two-fanouts-share-an-arm",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] --> B["b"]\n B --o C["c"]\n',
+            "not inside a fan-out arm",
+            id="fan-in-edge-outside-an-arm",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] ==> X["x"]\n X --o C1["c1"]\n X --> Y["y"]\n Y --o C2["c2"]\n',
+            "different collectors",
+            id="arm-with-two-collectors",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] --> B["b"]\n B --> C["c"]\n C --> B\n',
+            "Cycle through node",
+            id="cycle",
+        ),
+    ],
+)
+def test_arm_scope_violations_are_rejected(diagram: str, match: str) -> None:
+    with pytest.raises(MermaidParseError, match=match):
+        parse_mermaid_dag(diagram)
+
+
+@pytest.mark.parametrize(
+    "diagram",
+    [
+        pytest.param(
+            'flowchart TD\n A["a"] ==> B["b"]\n B ==> Y["y"]\n Y --o IC["ic"]\n IC --o OC["oc"]\n B --> Q["q"]\n',
+            id="nested-dispatcher-with-a-successor",
+        ),
+        pytest.param(
+            'flowchart TD\n A["a"] ==> B["b"]\n B ==> Y["y"]\n Y --o IC["ic"]\n IC --> Z["z"]\n Z --o OC["oc"]\n',
+            id="chain-after-a-nested-collector",
+        ),
+    ],
+)
+def test_work_beside_or_after_a_nested_fanout_stays_in_the_arm(diagram: str) -> None:
+    """
+    A nested fan-out need not be its arm's tail.
+
+    These were parse errors while a nested dispatcher handed its arm's obligation to its
+    collector: anything beside or after them ran untracked. The nested collector is now
+    pending in the enclosing arm instance, so the arm closes only when all of it is done.
+    """
+    (root,) = parse_mermaid_dag(diagram)
+    outer = root.to_spec().dag_callbacks[0]
+    assert isinstance(outer, DynamicFanOutCallback)
+    assert outer.collector.name == "oc"
+
+
+def test_a_nested_fanout_mid_arm_is_accepted() -> None:
+    """X --> B; B ==> ...: B is X's chain terminal, and its collector closes the arm."""
+    spec = parse_mermaid_dag("""
+    flowchart TD
+        A["split"] ==> X["prepare"]
+        X --> B["fan_again"]
+        B ==> Y["leaf"]
+        Y --o IC["inner_collect"]
+        IC --o OC["outer_collect"]
+    """)[0].to_spec()
+    outer = spec.dag_callbacks[0]
+    assert isinstance(outer, DynamicFanOutCallback)
+    assert outer.arm_root.name == "prepare"
+    assert outer.collector.name == "outer_collect"
+    (to_b,) = outer.arm_root.dag_callbacks
+    assert isinstance(to_b, SimpleCallback)
+    inner = to_b.task.dag_callbacks[0]
+    assert isinstance(inner, DynamicFanOutCallback)
+    assert inner.collector.name == "inner_collect"
+
+
+def test_converging_per_item_branches_inside_an_arm_are_not_a_fan_in() -> None:
+    """Only one candidate runs per item, so 'M' has one parent per arm instance."""
+    spec = parse_mermaid_dag("""
+    flowchart TD
+        A["fetch"] ==> R{"route_by_region"}
+        R -->|us| US["process"]
+        R -->|eu| EU["process"]
+        US --> M["merge_record"]
+        EU --> M
+        M --o C["aggregate"]
+    """)[0].to_spec()
+    fanout = spec.dag_callbacks[0]
+    assert isinstance(fanout, DynamicFanOutCallback)
+    for candidate in fanout.arm_router.candidates:
+        (cb,) = candidate.dag_callbacks
+        assert isinstance(cb, SimpleCallback)
+        assert cb.task.name == "merge_record"
+
+
+def test_a_router_branch_through_a_fanout_converges_as_an_alternative() -> None:
+    """The fan-out's collector is in branch B, so C and S are alternatives into D."""
+    spec = parse_mermaid_dag("""
+    flowchart TD
+        A["classify"] --> R{"route_by_size"}
+        R --> B["split"]
+        R --> S["small"]
+        B ==> X["part"]
+        X --o C["collect"]
+        C --> D["report"]
+        S --> D
+    """)[0].to_spec()
+    (router_cb,) = spec.dag_callbacks
+    assert isinstance(router_cb, RouterCallback)
+    small = next(c for c in router_cb.router.candidates if c.name == "small")
+    assert [type(c) for c in small.dag_callbacks] == [SimpleCallback]
+
+
+# ── Generator — dynamic fan-out (==> / --o) ────────────────────────────────
 
 
 def test_generator_fanout_emits_fanout_and_fanin_edges() -> None:
-    """dag_spec_to_mermaid emits -->> from dispatcher to arm root and --o from arm terminal to collector."""
+    """dag_spec_to_mermaid emits ==> from dispatcher to arm root and --o from arm terminal to collector."""
     text = """
     flowchart TD
         A["fetch_records"]
         B["process_record"]
         C["aggregate_results"]
-        A -->> B
+        A ==> B
         B --o C
     """
     roots = parse_mermaid_dag(text)
     spec = roots[0].to_spec()
     diagram = dag_spec_to_mermaid(spec)
-    assert "-->>" in diagram
+    assert "==>" in diagram
     assert "--o" in diagram
     # Should not emit --> between dispatcher and arm root
     lines = [ln.strip() for ln in diagram.splitlines()]
@@ -842,19 +1073,19 @@ def test_generator_fanout_emits_fanout_and_fanin_edges() -> None:
     assert isinstance(cb, DynamicFanOutCallback)
     arm_id = str(cb.arm_root.id)
     col_id = str(cb.collector.id)
-    assert any("-->>" in ln and arm_id in ln for ln in lines)
+    assert any("==>" in ln and arm_id in ln for ln in lines)
     assert any("--o" in ln and col_id in ln for ln in lines)
 
 
 def test_generator_fanout_expanded_multi_step_arm() -> None:
-    """Expanded mode (default) walks the arm chain: internal --> edges and --o from the terminal leaf."""
+    """The generator walks the arm chain: internal --> edges and --o from the terminal leaf."""
     text = """
     flowchart TD
         A["fetch_records"]
         B["start_processing"]
         E["finish_processing"]
         C["aggregate_results"]
-        A -->> B
+        A ==> B
         B --> E
         E --o C
     """
@@ -867,7 +1098,7 @@ def test_generator_fanout_expanded_multi_step_arm() -> None:
     arm_step_id = str(cb.arm_root.dag_callbacks[0].task.id)  # type: ignore[union-attr]
     col_id = str(cb.collector.id)
 
-    diagram = dag_spec_to_mermaid(spec, expand_fanouts=True)
+    diagram = dag_spec_to_mermaid(spec)
     lines = [ln.strip() for ln in diagram.splitlines()]
 
     # arm_root --> step is emitted
@@ -886,44 +1117,14 @@ def test_generator_fanout_expanded_multi_step_arm() -> None:
     assert "finish_processing" in diagram
 
 
-def test_generator_fanout_compact_hides_arm_internals() -> None:
-    """Compact mode (expand_fanouts=False) emits arm_root --o collector; arm internals are not shown."""
-    text = """
-    flowchart TD
-        A["fetch_records"]
-        B["start_processing"]
-        E["finish_processing"]
-        C["aggregate_results"]
-        A -->> B
-        B --> E
-        E --o C
-    """
-    roots = parse_mermaid_dag(text)
-    spec = roots[0].to_spec()
-    cb = spec.dag_callbacks[0]
-    assert isinstance(cb, DynamicFanOutCallback)
-    arm_root_id = str(cb.arm_root.id)
-    col_id = str(cb.collector.id)
-
-    diagram = dag_spec_to_mermaid(spec, expand_fanouts=False)
-    lines = [ln.strip() for ln in diagram.splitlines()]
-
-    # dispatcher -->> arm_root
-    assert any("-->>" in ln and arm_root_id in ln for ln in lines)
-    # arm_root --o collector (compact shorthand)
-    assert any(f"{arm_root_id} --o" in ln and col_id in ln for ln in lines)
-    # Internal step must NOT appear in the diagram
-    assert "finish_processing" not in diagram
-
-
-def test_generator_fanout_single_step_compact_and_expanded_equal() -> None:
-    """For a single-step arm, compact and expanded produce the same diagram structure."""
+def test_generator_fanout_single_step_arm() -> None:
+    """A single-step arm's root is its own leaf: dispatcher ==> root, root --o collector."""
     text = """
     flowchart TD
         A["fetch_records"]
         B["process_record"]
         C["aggregate_results"]
-        A -->> B
+        A ==> B
         B --o C
     """
     roots = parse_mermaid_dag(text)
@@ -933,52 +1134,10 @@ def test_generator_fanout_single_step_compact_and_expanded_equal() -> None:
     arm_id = str(cb.arm_root.id)
     col_id = str(cb.collector.id)
 
-    for expand in (True, False):
-        diagram = dag_spec_to_mermaid(spec, expand_fanouts=expand)
-        lines = [ln.strip() for ln in diagram.splitlines()]
-        assert any("-->>" in ln and arm_id in ln for ln in lines)
-        assert any(f"{arm_id} --o" in ln and col_id in ln for ln in lines)
-
-
-def test_generator_fanout_compact_nested_shows_inner_fanout() -> None:
-    """Compact mode walks nested DynamicFanOutCallback: inner -->> and --o are visible."""
-    text = """
-    flowchart TD
-        A["split_batches"]
-        B["process_batch"]
-        R["process_record"]
-        D["aggregate_batch"]
-        C["aggregate_all"]
-        A -->> B
-        B -->> R
-        R --o D
-        D --o C
-    """
-    roots = parse_mermaid_dag(text)
-    spec = roots[0].to_spec()
-    diagram = dag_spec_to_mermaid(spec, expand_fanouts=False)
+    diagram = dag_spec_to_mermaid(spec)
     lines = [ln.strip() for ln in diagram.splitlines()]
-
-    outer_cb = spec.dag_callbacks[0]
-    assert isinstance(outer_cb, DynamicFanOutCallback)
-    _a_id = str(spec.id)
-    b_id = str(outer_cb.arm_root.id)
-    c_id = str(outer_cb.collector.id)
-    inner_cb = outer_cb.arm_root.dag_callbacks[0]
-    assert isinstance(inner_cb, DynamicFanOutCallback)
-    r_id = str(inner_cb.arm_root.id)
-    d_id = str(inner_cb.collector.id)
-
-    # Outer: A -->> B; B --o C
-    assert any("-->>" in ln and b_id in ln for ln in lines), "A -->> B missing"
-    assert any(f"{b_id} --o" in ln and c_id in ln for ln in lines), "B --o C missing"
-    # Inner: B -->> R; R --o D  (visible even in compact mode)
-    assert any("-->>" in ln and r_id in ln for ln in lines), "B -->> R missing"
-    assert any(f"{r_id} --o" in ln and d_id in ln for ln in lines), "R --o D missing"
-    # process_batch node is present
-    assert "process_batch" in diagram
-    # process_record node is present (it's an arm root of the inner fanout)
-    assert "process_record" in diagram
+    assert any("==>" in ln and arm_id in ln for ln in lines)
+    assert any(f"{arm_id} --o" in ln and col_id in ln for ln in lines)
 
 
 def test_generator_fanout_expanded_round_trip() -> None:
@@ -989,13 +1148,13 @@ def test_generator_fanout_expanded_round_trip() -> None:
         B["start_processing"]
         E["finish_processing"]
         C["aggregate_results"]
-        A -->> B
+        A ==> B
         B --> E
         E --o C
     """
     roots = parse_mermaid_dag(text)
     spec = roots[0].to_spec()
-    expanded_diagram = dag_spec_to_mermaid(spec, expand_fanouts=True)
+    expanded_diagram = dag_spec_to_mermaid(spec)
 
     # Re-parse the expanded diagram — must produce a valid DAG with the same structure.
     roots2 = parse_mermaid_dag(expanded_diagram)
@@ -1032,8 +1191,8 @@ def test_generator_fanout_expanded_nested_no_spurious_edge() -> None:
         R["process_record"]
         D["aggregate_batch"]
         C["aggregate_all"]
-        A -->> B
-        B -->> R
+        A ==> B
+        B ==> R
         R --o D
         D --o C
     """
@@ -1047,7 +1206,7 @@ def test_generator_fanout_expanded_nested_no_spurious_edge() -> None:
     assert isinstance(inner_cb, DynamicFanOutCallback)
     d_id = str(inner_cb.collector.id)
 
-    diagram = dag_spec_to_mermaid(spec, expand_fanouts=True)
+    diagram = dag_spec_to_mermaid(spec)
     lines = [ln.strip() for ln in diagram.splitlines()]
 
     # The spurious edge: the dispatcher (B) must NOT connect directly to the outer collector.

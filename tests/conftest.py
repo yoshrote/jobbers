@@ -1,10 +1,13 @@
+import asyncio
 import datetime as dt
+import os
+import shutil
+from collections.abc import Sequence
 
 import pytest
 import pytest_asyncio
 from redis.exceptions import ResponseError
-from sqlalchemy import event
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from ulid import ULID
 
 from jobbers.adapters._shared import SharedTaskAdapterMixin
@@ -18,16 +21,35 @@ from jobbers.adapters.redis import (
     RedisTaskSubmit,
 )
 from jobbers.adapters.redis_json import RedisJSONTaskState, RedisJSONTaskSubmit
-from jobbers.adapters.sql import SQLRoutingBackend
+from jobbers.adapters.sql import (
+    SQLCronDAGScheduler,
+    SQLDeadQueue,
+    SQLRoutingBackend,
+    SQLTaskScheduler,
+    SQLTaskState,
+    SQLTaskSubmit,
+)
+from jobbers.constants import DEFAULT_QUEUE
+from jobbers.migrations import schema as sql_schema
 from jobbers.migrations.runner import run_migrations
 from jobbers.models.cron_dag import CronDAGEntry
-from jobbers.models.dag import DAGRunDetail, DagRunStatus
+from jobbers.models.dag import DAGRunDetail, DagRunStatus, ScopeCloseResult
 from jobbers.models.queue_config import QueueConfig
-from jobbers.models.task import Task
-from jobbers.models.task_routing import RoutingConfig
+from jobbers.models.saga import PendingSagaWrite, SagaWrite
+from jobbers.models.task import Task, stored_task_matches
 from jobbers.models.task_status import TaskStatus
 from jobbers.state_manager import StateManager
+from jobbers.utils.sql_engine import create_sql_engine
 from tests._redis_helpers import real_redis_connection
+
+# Opt-in: run the SQL tests on this database instead of a SQLite file (see session_factory).
+_TEST_SQL_URL = os.environ.get("JOBBERS_TEST_SQL_URL")
+
+
+@pytest.fixture(autouse=True)
+def _no_continuation_retry_delay(monkeypatch):
+    """Keep the inline post-processing retry, but without its real waits between attempts."""
+    monkeypatch.setattr("jobbers.task_processor.CONTINUATION_RETRY_DELAYS", (0.0,))
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -54,17 +76,18 @@ def task_adapter(redis, request):
 
 @pytest_asyncio.fixture
 async def routing_backend(session_factory):
-    """SQLRoutingBackend backed by the in-memory SQLite session factory."""
+    """SQLRoutingBackend backed by the file-backed SQLite session factory."""
     return SQLRoutingBackend(session_factory)
 
 
 class DummyTaskState:
     """
-    Non-atomic TaskStateProtocol stub for StateManager orchestration tests.
+    In-memory TaskStateProtocol stub: the unstaged half of ``AtomicDummyTaskState``.
 
-    Does NOT implement AtomicTaskStateProtocol, so StateManager sets _atomic_state=None
-    and uses saga mode for all state-save paths.  Heartbeat tracking is in-memory so
-    that get_stale_tasks() can return results without a real Redis sorted set.
+    StateManager requires an atomic task state, so it is not used on its own there; the
+    DLQ and scheduler adapters in the fixtures take it as their task reader. Heartbeat
+    tracking is in-memory so that get_stale_tasks() can return results without a real
+    Redis sorted set.
     """
 
     TASKS_BY_QUEUE = SharedTaskAdapterMixin.TASKS_BY_QUEUE
@@ -78,6 +101,12 @@ class DummyTaskState:
         self._store: dict[ULID, Task] = {}
         self._heartbeats: dict[ULID, float] = {}
         self._cancelling: set[ULID] = set()
+        self._cancel_requests: set[ULID] = set()
+        self._saga_writes: dict[tuple[SagaWrite, ULID], PendingSagaWrite] = {}
+        # (dag_run_id, task_id, closed) for every register_dag_run_task call.
+        self.registered_dag_run_tasks: list[tuple[ULID, ULID, bool]] = []
+        # Every scope operation, in call order (see the scope methods below).
+        self.scope_calls: list[tuple[object, ...]] = []
 
     # ── TaskStateProtocol: reads ──────────────────────────────────────────────
 
@@ -90,19 +119,21 @@ class DummyTaskState:
     async def task_exists(self, task_id: ULID) -> bool:
         return task_id in self._store
 
-    async def compare_and_set_status(self, task_id: ULID, expected: object, new: object) -> bool:
-        task = self._store.get(task_id)
-        if task is None or task.status != expected:
-            return False
-        task.set_status(new)  # type: ignore[arg-type]
-        return True
+    async def get_unqueued_submitted_tasks(self, queues: object, submitted_before: dt.datetime) -> list[Task]:
+        # The dummy keeps no queue membership of its own; the real backends are tested in
+        # test_task_state_common.py and test_unclaimed_tasks.py.
+        return []
 
-    async def save_task_if_status(self, task: Task, expected: object) -> bool:
-        current = self._store.get(task.id)
-        if current is None or current.status != expected:
-            return False
-        self._store[task.id] = task
-        return True
+    async def get_frozen_continuations(self, completed_before: dt.datetime) -> list[Task]:
+        return [
+            t
+            for t in self._store.values()
+            if t.dag_run_id is not None
+            and t.status == TaskStatus.COMPLETED
+            and t.continuation_pending
+            and t.completed_at is not None
+            and t.completed_at < completed_before
+        ]
 
     async def get_active_tasks(self, queues: object) -> list[Task]:
         return [t for tid, t in self._store.items() if tid in self._heartbeats]
@@ -126,11 +157,38 @@ class DummyTaskState:
         assert task.heartbeat_at is not None
         self._heartbeats[task.id] = task.heartbeat_at.timestamp()
 
+    async def refresh_task_heartbeat(self, task: Task) -> None:
+        assert task.heartbeat_at is not None
+        if task.id in self._heartbeats:
+            self._heartbeats[task.id] = task.heartbeat_at.timestamp()
+
     async def remove_task_heartbeat(self, task: Task) -> None:
         self._heartbeats.pop(task.id, None)
+        self._cancel_requests.discard(task.id)
+
+    async def request_task_cancel(self, task: Task) -> bool:
+        if task.id not in self._heartbeats:
+            return False
+        self._cancel_requests.add(task.id)
+        return True
+
+    async def get_cancel_requests(
+        self, task_ids: Sequence[ULID], dag_run_ids: Sequence[ULID]
+    ) -> tuple[set[ULID], set[ULID]]:
+        return set(task_ids) & self._cancel_requests, set(dag_run_ids) & self._cancelling
+
+    async def clear_saga_write(self, write: PendingSagaWrite) -> None:
+        if self._saga_writes.get((write.kind, write.task_id)) == write:
+            del self._saga_writes[(write.kind, write.task_id)]
+
+    async def get_saga_writes(
+        self, kind: SagaWrite, recorded_before: dt.datetime, limit: int = 500
+    ) -> list[PendingSagaWrite]:
+        old = [w for (k, _), w in self._saga_writes.items() if k == kind and w.recorded_at < recorded_before]
+        return sorted(old, key=lambda w: w.recorded_at)[:limit]
 
     async def init_fan_in(
-        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: object, ttl: int = 86400
+        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: object, ttl: int | None = None
     ) -> None:
         pass
 
@@ -139,6 +197,9 @@ class DummyTaskState:
 
     async def get_fan_in_members(self, dag_run_id: ULID, fan_in_key: str) -> list[ULID]:
         raise NotImplementedError("DummyTaskState.get_fan_in_members")
+
+    async def get_fan_in_remaining(self, dag_run_id: ULID, fan_in_key: str) -> int | None:
+        raise NotImplementedError("DummyTaskState.get_fan_in_remaining")
 
     async def get_dag_runs(self, pagination: object) -> object:
         raise NotImplementedError("DummyTaskState.get_dag_runs")
@@ -156,20 +217,26 @@ class DummyTaskState:
             task_ids=task_ids,
         )
 
-    async def clean_dag_runs(self, now: object, max_age: object) -> None:
+    async def clean_dag_runs(
+        self, now: object, max_age: object, *, include_in_progress: bool = False
+    ) -> None:
         raise NotImplementedError("DummyTaskState.clean_dag_runs")
 
     async def close_dag_run_task(self, dag_run_id: ULID, task_id: ULID) -> int:
         raise NotImplementedError("DummyTaskState.close_dag_run_task")
 
-    async def record_dag_run_task_terminal(self, dag_run_id: ULID, outcome: object) -> None:
+    async def register_dag_run_task(self, dag_run_id: ULID, task_id: ULID, *, closed: bool) -> None:
+        """Record direct run membership so _stage_terminal_record's bookkeeping is assertable."""
+        self.registered_dag_run_tasks.append((dag_run_id, task_id, closed))
+
+    async def record_dag_run_task_terminal(self, dag_run_id: ULID, task_id: ULID, outcome: object) -> None:
         """No-op: saga-mode tests exercising this only assert on the task-save sequence."""
 
-    async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
-        raise NotImplementedError("DummyTaskState.mark_dag_run_complete")
-
-    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
+    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
+        if await self.get_dag_run(dag_run_id) is None:
+            return False
         self._cancelling.add(dag_run_id)
+        return True
 
     async def is_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
         return dag_run_id in self._cancelling
@@ -177,14 +244,48 @@ class DummyTaskState:
     async def clear_dag_run_cancellation(self, dag_run_id: ULID) -> None:
         self._cancelling.discard(dag_run_id)
 
-    async def reconcile_dag_run_task_retry(self, dag_run_id: ULID, count: int = 1) -> None:
+    async def forget_dag_run_task_outcomes(self, dag_run_id: ULID, task_ids: list[ULID]) -> None:
         """No-op: saga-mode tests exercising this only assert on the task-save/enqueue sequence."""
 
     async def dag_run_fan_in_alive(self, dag_run_id: ULID) -> bool:
         raise NotImplementedError("DummyTaskState.dag_run_fan_in_alive")
 
-    async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int = 86400) -> None:
+    async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int | None = None) -> None:
         """No-op: saga-mode tests exercising this only assert on the task-save/enqueue sequence."""
+
+    async def discard_dag_run_fan_ins(self, dag_run_id: ULID) -> None:
+        """No-op: init_fan_in records nothing here."""
+
+    # Arm-instance scopes: recorded, not modelled. Scope semantics (counts, terminals,
+    # cascade) are covered against the real adapters in test_task_state_common.py; an
+    # orchestration test only needs to see that the calls were made.
+    async def init_fanout(self, dag_run_id: ULID, fanout: object, ttl: int | None = None) -> None:
+        self.scope_calls.append(("init_fanout", dag_run_id, fanout))
+
+    async def register_scope_tasks(
+        self,
+        dag_run_id: ULID,
+        scope_id: ULID,
+        task_ids: list[ULID],
+        *,
+        registrant: ULID | None,
+    ) -> None:
+        self.scope_calls.append(("register", scope_id, list(task_ids), registrant))
+
+    async def close_scope_task(
+        self, dag_run_id: ULID, scope_id: ULID, task_id: ULID, *, terminal_id: ULID | None
+    ) -> ScopeCloseResult:
+        self.scope_calls.append(("close", scope_id, task_id, terminal_id))
+        return ScopeCloseResult(remaining=1)
+
+    async def get_fanout_terminals(self, dag_run_id: ULID, fanout_id: ULID) -> list[ULID]:
+        return []
+
+    async def get_scope_fanout(self, dag_run_id: ULID, scope_id: ULID) -> tuple[ULID, int] | None:
+        return None
+
+    async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
+        self.scope_calls.append(("reopen", scope_id, task_id))
 
     async def ensure_index(self) -> None:
         raise NotImplementedError("DummyTaskState.ensure_index")
@@ -194,9 +295,6 @@ class DummyTaskState:
 
     async def clean_terminal_tasks(self, now: object, max_age: object) -> None:
         raise NotImplementedError("DummyTaskState.clean_terminal_tasks")
-
-    async def clean(self, queues: object, now: object, min_queue_age: object, max_queue_age: object) -> None:
-        raise NotImplementedError("DummyTaskState.clean")
 
     # ── TaskStateProtocol: write ──────────────────────────────────────────────
 
@@ -214,11 +312,12 @@ class DummyTaskState:
 
 class AtomicDummyTaskState(DummyTaskState):
     """
-    AtomicTaskStateProtocol stub — adds pipeline staging on top of DummyTaskState.
+    AtomicTaskStateProtocol + AtomicDagRunProtocol stub: pipeline staging on top of DummyTaskState.
 
-    StateManager detects this as atomic-capable and uses MULTI/EXEC pipelines.
     Pipeline-staged writes also update the in-memory _store so assertions against
-    _store still work even when operations went through a pipeline.
+    _store still work even when operations went through a pipeline. Its queue writes go
+    to the Redis pipeline; ``DummyTaskSubmit`` shares its key only when given it, so a
+    fixture chooses whether the queue joins the transaction.
     """
 
     def __init__(self, data_store: object) -> None:
@@ -252,43 +351,111 @@ class AtomicDummyTaskState(DummyTaskState):
         pipe.zadd(self.TASKS_BY_QUEUE(queue=task.queue), {bytes(task.id): task.submitted_at.timestamp()})  # type: ignore[union-attr]
         self._store[task.id] = task
 
+    def stage_register_dag_run(self, pipe: object, task: Task) -> None:
+        """Membership goes with the record; this stub does not track it on submit."""
+
     def stage_remove_from_queue(self, pipe: object, task: Task) -> None:
         pipe.zrem(self.TASKS_BY_QUEUE(queue=task.queue), bytes(task.id))  # type: ignore[union-attr]
         pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))  # type: ignore[union-attr]
 
+    def stage_set_heartbeat(self, pipe: object, task: Task) -> None:
+        assert task.heartbeat_at is not None
+        pipe.zadd(  # type: ignore[union-attr]
+            self.HEARTBEAT_SCORES(queue=task.queue), {bytes(task.id): task.heartbeat_at.timestamp()}
+        )
+        self._heartbeats[task.id] = task.heartbeat_at.timestamp()
+
     def stage_remove_heartbeat(self, pipe: object, task: Task) -> None:
         pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))  # type: ignore[union-attr]
+        self._heartbeats.pop(task.id, None)
+        self._cancel_requests.discard(task.id)
 
-    async def atomic_dispatch_scheduled(self, task: Task, stage_extra: object) -> bool:
-        watched_task = self._store.get(task.id)
-        if watched_task is None or watched_task.status == TaskStatus.CANCELLED:
-            return False
-        task.set_status(TaskStatus.SUBMITTED)
-        pipe = self._data_store.pipeline(transaction=True)  # type: ignore[union-attr]
-        self.stage_requeue(pipe, task)
-        stage_extra(pipe)  # type: ignore[operator]
-        await pipe.execute()
-        return True
+    def stage_record_saga_write(self, pipe: object, write: PendingSagaWrite) -> None:
+        self._saga_writes[(write.kind, write.task_id)] = write
 
-    async def atomic_save_if_status(self, task: Task, expected: object, stage_extra: object) -> bool:
+    def stage_reopen_scope_task(self, pipe: object, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
+        self.scope_calls.append(("reopen", scope_id, task_id))
+
+    def stage_forget_dag_run_task_outcomes(
+        self, pipe: object, dag_run_id: ULID, task_ids: list[ULID]
+    ) -> None:
+        """No-op, as ``forget_dag_run_task_outcomes``."""
+
+    def stage_record_dag_run_task_terminal(
+        self, pipe: object, dag_run_id: ULID, task_id: ULID, outcome: object
+    ) -> None:
+        """No-op, as ``record_dag_run_task_terminal``."""
+
+    def stage_close_dag_run_task(self, pipe: object, dag_run_id: ULID, task_id: ULID) -> None:
+        raise NotImplementedError("AtomicDummyTaskState.stage_close_dag_run_task")
+
+    async def atomic_save_if_status(
+        self,
+        task: Task,
+        expected: object,
+        stage_extra: object,
+        *,
+        require: object = None,
+        with_heartbeat: bool = False,
+        unless_cancelling: ULID | None = None,
+    ) -> bool:
+        return (
+            await self.atomic_save_if_status_results(
+                task, expected, stage_extra, require=require, unless_cancelling=unless_cancelling
+            )
+            is not None
+        )
+
+    async def atomic_save_if_status_results(
+        self,
+        task: Task,
+        expected: object,
+        stage_extra: object,
+        *,
+        require: object = None,
+        with_heartbeat: bool = False,
+        unless_cancelling: ULID | None = None,
+    ) -> list[object] | None:
         current = self._store.get(task.id)
-        if current is None or current.status != expected:
-            return False
+        if not stored_task_matches(current, expected, require):  # type: ignore[arg-type]
+            return None
+        if unless_cancelling is not None and await self.is_dag_run_cancelling(unless_cancelling):
+            return None
         pipe = self._data_store.pipeline(transaction=True)  # type: ignore[union-attr]
         self.stage_save(pipe, task)
         stage_extra(pipe)  # type: ignore[operator]
-        await pipe.execute()
-        return True
+        return await pipe.execute()
 
     def stage_init_fan_in(
-        self, pipe: object, dag_run_id: ULID, fan_in_key: str, predecessor_ids: object, ttl: int = 86400
+        self, pipe: object, dag_run_id: ULID, fan_in_key: str, predecessor_ids: object, ttl: int | None = None
     ) -> None:
         pass
 
-    async def delegate_fan_in(
-        self, dag_run_id: ULID, fan_in_key: str, old_id: object, new_id: object
+    async def stage_init_fanout(
+        self, pipe: object, dag_run_id: ULID, fanout: object, ttl: int | None = None
     ) -> None:
-        pass  # no in-memory fan-in tracking; tests that exercise this go through real adapters
+        self.scope_calls.append(("init_fanout", dag_run_id, fanout))
+
+    async def transact_on_records(self, task_ids: list[ULID], plan: object, *, runs: object = ()) -> bool:
+        cancelling = frozenset([r for r in runs if await self.is_dag_run_cancelling(r)])  # type: ignore[attr-defined]
+        stage = plan([self._store.get(t) for t in task_ids], cancelling)  # type: ignore[operator]
+        if stage is None:
+            return False
+        pipe = self._data_store.pipeline(transaction=True)  # type: ignore[union-attr]
+        await stage(pipe)
+        await pipe.execute()
+        return True
+
+    async def stage_register_scope_tasks(
+        self, pipe: object, dag_run_id: ULID, scope_id: ULID, task_ids: list[ULID], *, registrant: ULID | None
+    ) -> None:
+        await self.register_scope_tasks(dag_run_id, scope_id, task_ids, registrant=registrant)
+
+    def stage_register_dag_run_task(
+        self, pipe: object, dag_run_id: ULID, task_id: ULID, *, closed: bool
+    ) -> None:
+        """Record membership as the unstaged call does, so either mode is assertable the same way."""
+        self.registered_dag_run_tasks.append((dag_run_id, task_id, closed))
 
 
 class DummyTaskSubmit:
@@ -298,12 +465,18 @@ class DummyTaskSubmit:
     submit_task/enqueue write into the shared store so that get_task() on the paired
     DummyTaskState immediately reflects submitted tasks. Queue membership is tracked
     separately in ``queued`` so saga-mode tests can assert a task was actually
-    enqueued, not just that its blob was saved.
+    enqueued, not just that its blob was saved. Given the task state's *backend_key*, its
+    writes are staged into the task state's transaction; otherwise they run after it.
     """
 
-    def __init__(self, store: dict) -> None:
+    def __init__(self, store: dict, backend_key: str = "dummy-task-submit") -> None:
         self._store = store
+        self._backend_key = backend_key
         self.queued: set[ULID] = set()
+
+    @property
+    def backend_key(self) -> str:
+        return self._backend_key
 
     async def submit_task(self, task: Task) -> bool:
         self._store[task.id] = task
@@ -320,7 +493,7 @@ class DummyTaskSubmit:
     async def clean_rate_limiter(self, queues: object, now: object, rate_limit_age: object) -> None:
         pass
 
-    async def get_next_task(self, queues: object, pop_timeout: int = 0) -> Task | None:
+    async def get_next_task(self, queues: object, pop_timeout: float = 0) -> Task | None:
         raise NotImplementedError("DummyTaskSubmit.get_next_task")
 
     def __getattr__(self, name: str) -> object:
@@ -443,6 +616,9 @@ class DummyTaskScheduler:
         ]
         return results[:limit]
 
+    async def scheduled_queues(self) -> set[str]:
+        return {t.queue for t, _ in self._entries.values()}
+
 
 class DummyCronDAGScheduler:
     """
@@ -529,6 +705,7 @@ def _make_state_manager(
     dead_queue: object,
     task_scheduler: object,
     cron_dag_scheduler: object,
+    force_saga: bool = False,
 ) -> StateManager:
     sm = StateManager(
         routing,
@@ -539,9 +716,9 @@ def _make_state_manager(
         cron_dag_scheduler=cron_dag_scheduler,
         cancellation_bus=RedisCancellationBus(redis),
         routing_notifications=RedisRoutingNotifications(redis),
+        force_saga=force_saga,
     )
     sm.get_queue_config = sm.routing.get_queue_config
-    sm.get_routing_config = sm.routing.get_routing_config
     sm.get_queues = sm.routing.get_queues
     sm.get_all_queues = sm.routing.get_all_queues
     return sm
@@ -555,9 +732,9 @@ def dummy_task_adapter(redis: object) -> AtomicDummyTaskState:
 
 @pytest_asyncio.fixture
 async def state_manager(redis, dummy_routing_backend):
-    """StateManager backed by AtomicDummyTaskState + DummyTaskSubmit + DummyRoutingBackend."""
+    """StateManager backed by AtomicDummyTaskState + DummyTaskSubmit + DummyRoutingBackend, every store shared."""
     task_state = AtomicDummyTaskState(redis)
-    task_submit = DummyTaskSubmit(task_state._store)
+    task_submit = DummyTaskSubmit(task_state._store, task_state.backend_key)
     return _make_state_manager(
         redis,
         dummy_routing_backend,
@@ -585,7 +762,33 @@ async def state_manager_real_ta(redis, dummy_routing_backend):
         routing_notifications=RedisRoutingNotifications(redis),
     )
     sm.get_queue_config = sm.routing.get_queue_config
-    sm.get_routing_config = sm.routing.get_routing_config
+    sm.get_queues = sm.routing.get_queues
+    sm.get_all_queues = sm.routing.get_all_queues
+    return sm
+
+
+@pytest_asyncio.fixture
+async def state_manager_sql(redis, dummy_routing_backend, session_factory):
+    """
+    StateManager backed by the SQL adapters over file-backed SQLite.
+
+    The SQL counterpart of ``state_manager_real_ta``: real row locks, real transactions,
+    real scope tables. Every store is SQL, so it runs in atomic pipeline mode, as an
+    all-SQL deployment does. The cancellation bus and routing notifications stay on
+    the real Redis; there are no SQL implementations of those.
+    """
+    task_state = SQLTaskState(session_factory)
+    sm = StateManager(
+        dummy_routing_backend,
+        task_state=task_state,
+        task_submit=SQLTaskSubmit(session_factory),
+        dead_queue=SQLDeadQueue(session_factory),
+        task_scheduler=SQLTaskScheduler(session_factory, dummy_routing_backend.get_all_queues),
+        cron_dag_scheduler=SQLCronDAGScheduler(session_factory),
+        cancellation_bus=RedisCancellationBus(redis),
+        routing_notifications=RedisRoutingNotifications(redis),
+    )
+    sm.get_queue_config = sm.routing.get_queue_config
     sm.get_queues = sm.routing.get_queues
     sm.get_all_queues = sm.routing.get_all_queues
     return sm
@@ -594,15 +797,15 @@ async def state_manager_real_ta(redis, dummy_routing_backend):
 @pytest_asyncio.fixture
 async def saga_state_manager(redis, dummy_routing_backend):
     """
-    StateManager with DummyTaskState (non-atomic) — _atomic_state is None.
+    StateManager with ``force_saga=True``: every store but the task state written after its commit.
 
-    This causes all checks of the form ``if self._atomic_state is not None`` to
-    evaluate False, exercising every saga-mode save, schedule, cancel, and DLQ path.
-    The DLQ, scheduler, and cron adapters are still backed by real Redis so that
+    The task state's own writes are still one transaction; the queue (DummyTaskSubmit's
+    ``enqueue``), DLQ, scheduler and cron writes run after it, exercising every saga-mode
+    path. The DLQ, scheduler, and cron adapters are still backed by real Redis so that
     add/remove helpers in tests work as expected.
     """
-    task_state = DummyTaskState()
-    task_submit = DummyTaskSubmit(task_state._store)
+    task_state = AtomicDummyTaskState(redis)
+    task_submit = DummyTaskSubmit(task_state._store, task_state.backend_key)
     return _make_state_manager(
         redis,
         dummy_routing_backend,
@@ -611,6 +814,7 @@ async def saga_state_manager(redis, dummy_routing_backend):
         dead_queue=RedisDeadQueue(redis, task_state),
         task_scheduler=RedisTaskScheduler(redis, task_state, dummy_routing_backend.get_all_queues),
         cron_dag_scheduler=RedisCronDAGScheduler(redis),
+        force_saga=True,
     )
 
 
@@ -621,11 +825,11 @@ async def cron_saga_state_manager(redis, dummy_routing_backend):
 
     _atomic_cron is None (DummyCronDAGScheduler is non-atomic) while
     _atomic_state is not None.  This exercises the non-pipeline cron dispatch
-    and complete_cron_task paths (the ``elif self._atomic_state is not None``
-    branch in complete_cron_task and the ``else`` branch in dispatch_cron_dag).
+    and complete_task paths (a cron root task's active-run clear run after the commit
+    in complete_task and the ``else`` branch in dispatch_cron_dag).
     """
     task_state = AtomicDummyTaskState(redis)
-    task_submit = DummyTaskSubmit(task_state._store)
+    task_submit = DummyTaskSubmit(task_state._store, task_state.backend_key)
     cron = DummyCronDAGScheduler()
     return _make_state_manager(
         redis,
@@ -650,7 +854,6 @@ class DummyRoutingBackend:
     def __init__(self) -> None:
         self._queues: dict[str, QueueConfig] = {}
         self._roles: dict[str, set[str]] = {}
-        self._routing: dict[tuple[str, int], RoutingConfig] = {}
 
     async def drop_stale_indexes(self) -> list[str]:
         return []
@@ -706,36 +909,67 @@ class DummyRoutingBackend:
     async def get_roles_for_queue(self, queue_name: str) -> list[str]:
         return [role for role, queues in self._roles.items() if queue_name in queues]
 
-    # ── Task routing config ───────────────────────────────────────────────────
-
-    async def get_routing_config(self, task_name: str, task_version: int) -> RoutingConfig | None:
-        return self._routing.get((task_name, task_version))
-
-    async def save_routing_config(self, routing_config: RoutingConfig) -> None:
-        self._routing[(routing_config.task_name, routing_config.task_version)] = routing_config
-
-    async def delete_routing_config(self, task_name: str, task_version: int) -> bool:
-        return self._routing.pop((task_name, task_version), None) is not None
-
 
 @pytest.fixture
 def dummy_routing_backend() -> DummyRoutingBackend:
-    """Fixture providing a fresh DummyRoutingBackend for each test."""
-    return DummyRoutingBackend()
+    """
+    Fixture providing a fresh DummyRoutingBackend for each test.
+
+    It holds the ``default`` queue, as every deployment on a writable backend does once
+    a Manager or Worker has started (``StateManager.ensure_default_queue``).
+    """
+    backend = DummyRoutingBackend()
+    backend._queues[DEFAULT_QUEUE] = QueueConfig(name=DEFAULT_QUEUE)
+    return backend
+
+
+@pytest.fixture(scope="session")
+def _sqlite_schema_template(tmp_path_factory):
+    """
+    Build a SQLite file with the schema applied, once per session.
+
+    Applying the schema costs about 60 ms; copying this file about 4 ms, and the SQL
+    tests number in the hundreds.
+    """
+    path = tmp_path_factory.mktemp("sql-template") / "jobbers.db"
+
+    async def _build() -> None:
+        engine = create_sql_engine(f"sqlite+aiosqlite:///{path}")
+        await run_migrations(engine)
+        await engine.dispose()
+
+    asyncio.run(_build())
+    return path
 
 
 @pytest_asyncio.fixture
-async def session_factory():
-    """In-memory SQLite async_sessionmaker with schema applied."""
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+async def session_factory(tmp_path, _sqlite_schema_template):
+    """
+    SQLite async_sessionmaker with schema applied, on a file of its own.
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def set_sqlite_pragma(dbapi_conn: object, connection_record: object) -> None:
-        cursor = dbapi_conn.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
+    A file, not ``:memory:``: an in-memory database lives on one connection, which every
+    session shares, so two sessions open at once (the Cleaner's concurrent detectors, a
+    worker's concurrent tasks) would share one transaction, or, with the explicit ``BEGIN``
+    ``create_sql_engine`` sends, collide. A file gives each session its own connection, as
+    a deployment does.
 
-    await run_migrations(engine)
+    Set ``JOBBERS_TEST_SQL_URL`` to run every SQL test on another database instead, such as
+    Postgres, whose row locks (``FOR UPDATE``) SQLite does not have: e.g.
+    ``postgresql+asyncpg://jobbers:jobbers@localhost:5432/jobbers_test``. Every table in it
+    is dropped before each test.
+    """
+    if _TEST_SQL_URL:
+        # A database of its own (never a deployment's): rebuilt empty for each test.
+        engine = create_sql_engine(_TEST_SQL_URL)
+        async with engine.begin() as conn:
+            await conn.run_sync(sql_schema.metadata.drop_all)
+        await run_migrations(engine)
+    else:
+        # A copy of the session's template, so each test still has a file of its own.
+        db_file = tmp_path / "jobbers.db"
+        shutil.copyfile(_sqlite_schema_template, db_file)
+        engine = create_sql_engine(f"sqlite+aiosqlite:///{db_file}")
+
     factory = async_sessionmaker(engine, expire_on_commit=False)
     yield factory
     await engine.dispose()

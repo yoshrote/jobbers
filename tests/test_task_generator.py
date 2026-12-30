@@ -8,20 +8,22 @@ from ulid import ULID
 from jobbers import task_generator as tg_module
 from jobbers.models.task import Task, TaskStatus
 from jobbers.state_manager import StateManager
-from jobbers.task_generator import _CAPACITY_BACKOFF_SECS, TaskGenerator
+from jobbers.task_generator import TaskGenerator
 
 EXHAUSTED = object()
 
 
 @pytest.mark.asyncio
-async def test_find_queues_default_role():
-    """Test that TaskGenerator finds default queues for the 'default' role."""
+async def test_find_queues_default_role_reads_the_stored_role():
+    """The 'default' role is read from storage like any other, so editing it reaches its workers."""
     state_manager = Mock(spec=StateManager)
+    state_manager.get_queues = AsyncMock(return_value={"default", "extra"})
     task_generator = TaskGenerator(state_manager, role="default")
 
     queues = await task_generator.find_queues()
 
-    assert queues == {"default"}
+    assert queues == {"default", "extra"}
+    state_manager.get_queues.assert_called_once_with("default")
 
 
 @pytest.mark.asyncio
@@ -54,6 +56,7 @@ async def test_find_queues_custom_role_no_queues():
 async def test_task_generator_iteration():
     """Test that TaskGenerator iterates over tasks."""
     state_manager = Mock(spec=StateManager)
+    state_manager.get_queues = AsyncMock(return_value={"default"})
     task = Task(
         id=ULID(), name="test_task", version=1, status=TaskStatus.SUBMITTED, submitted_at=datetime.now(tz=UTC)
     )
@@ -65,12 +68,12 @@ async def test_task_generator_iteration():
 
     assert await anext(task_generator, EXHAUSTED) == task
 
-    state_manager.get_next_task.assert_called_once_with({"default"})
+    state_manager.get_next_task.assert_called_once_with({"default"}, task_generator.poll_interval)
 
 
 @pytest.mark.asyncio
-async def test_task_generator_sleeps_and_retries_on_capacity_filter():
-    """When get_next_task returns None (all queues filtered), the generator sleeps and retries."""
+async def test_task_generator_retries_when_nothing_arrives_within_its_poll_interval():
+    """A fetch that comes back empty (get_next_task waited out the interval) re-reads the queues and tries again."""
     state_manager = Mock(spec=StateManager)
     state_manager.active_tasks_per_queue = {}
     state_manager.get_queue_limits = AsyncMock(return_value={})
@@ -85,32 +88,19 @@ async def test_task_generator_sleeps_and_retries_on_capacity_filter():
     )
     state_manager.get_next_task = AsyncMock(side_effect=[None, task])
 
-    task_generator = TaskGenerator(state_manager, role="default")
-
-    with patch("jobbers.task_generator.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-        result = await task_generator.__anext__()
+    task_generator = TaskGenerator(state_manager, role="default", poll_interval=2.5)
+    result = await task_generator.__anext__()
 
     assert result is task
-    mock_sleep.assert_awaited_once_with(_CAPACITY_BACKOFF_SECS)
     assert state_manager.get_next_task.await_count == 2
+    # The wait is the pop's (get_next_task's), bounded by the worker's poll interval.
+    assert all(c.args[1] == 2.5 for c in state_manager.get_next_task.await_args_list)
+    assert state_manager.refresh_config_if_stale.await_count == 2
 
 
-@pytest.mark.asyncio
-async def test_task_generator_cancelled_during_backoff_sleep():
-    """CancelledError raised during backoff sleep propagates without requeueing."""
-    state_manager = Mock(spec=StateManager)
-    state_manager.active_tasks_per_queue = {}
-    state_manager.get_queue_limits = AsyncMock(return_value={})
-    state_manager.get_next_task = AsyncMock(return_value=None)
-    state_manager.poll_refresh_signal = AsyncMock(return_value=ULID())
-
-    task_generator = TaskGenerator(state_manager, role="default")
-
-    with patch(
-        "jobbers.task_generator.asyncio.sleep", new_callable=AsyncMock, side_effect=asyncio.CancelledError
-    ):
-        with pytest.raises(asyncio.CancelledError):
-            await task_generator.__anext__()
+def test_task_generator_rejects_a_non_positive_poll_interval():
+    with pytest.raises(ValueError, match="poll_interval must be positive"):
+        TaskGenerator(Mock(spec=StateManager), poll_interval=0)
 
 
 @pytest.mark.asyncio
@@ -371,60 +361,38 @@ async def test_missing_submitted_at_raises_runtime_error():
 
 
 @pytest.mark.asyncio
-async def test_queues_invalidates_routing_config_on_version_change():
-    """When routing_version changes between polls, invalidate_all_routing_config is called."""
+async def test_queues_polls_config_version_every_iteration():
+    """queues() forces an unthrottled config-version check (min_interval=0) each pass."""
     state_manager = Mock(spec=StateManager)
     state_manager.active_tasks_per_queue = {}
     state_manager.get_queue_limits = AsyncMock(return_value={})
     tag = ULID()
-    old_version = ULID()
-    new_version = ULID()
-    state_manager.get_routing_version = AsyncMock(return_value=new_version)
+    state_manager.refresh_config_if_stale = AsyncMock(return_value=True)
     state_manager.poll_refresh_signal = AsyncMock(return_value=tag)
 
     task_generator = TaskGenerator(state_manager, role="default")
-    task_generator.routing_version = old_version  # stale version
     task_generator.refresh_tag = tag  # same as poll_refresh_signal return → no queue reload
 
     await task_generator.queues()
-
-    state_manager.invalidate_all_routing_config.assert_called_once()
-    assert task_generator.routing_version == new_version
-
-
-@pytest.mark.asyncio
-async def test_queues_no_routing_invalidation_when_version_unchanged():
-    """When routing_version is the same, invalidate_all_routing_config is NOT called."""
-    state_manager = Mock(spec=StateManager)
-    state_manager.active_tasks_per_queue = {}
-    state_manager.get_queue_limits = AsyncMock(return_value={})
-    tag = ULID()
-    version = ULID()
-    state_manager.get_routing_version = AsyncMock(return_value=version)
-    state_manager.poll_refresh_signal = AsyncMock(return_value=tag)
-
-    task_generator = TaskGenerator(state_manager, role="default")
-    task_generator.routing_version = version  # already current
-    task_generator.refresh_tag = tag  # same as poll_refresh_signal return → no reload
-
     await task_generator.queues()
 
-    state_manager.invalidate_all_routing_config.assert_not_called()
+    assert state_manager.refresh_config_if_stale.await_count == 2
+    for call in state_manager.refresh_config_if_stale.await_args_list:
+        assert call.kwargs == {"min_interval": 0}
 
 
 @pytest.mark.asyncio
 async def test_queues_invalidates_queue_config_on_refresh_tag_change():
     """When refresh_tag changes, invalidate_queue_config is called for each queue in the role."""
     state_manager = Mock(spec=StateManager)
+    state_manager.get_queues = AsyncMock(return_value={"default"})
     state_manager.active_tasks_per_queue = {}
     state_manager.get_queue_limits = AsyncMock(return_value={})
-    version = ULID()
-    state_manager.get_routing_version = AsyncMock(return_value=version)
+    state_manager.refresh_config_if_stale = AsyncMock(return_value=False)
     new_tag = ULID()
     state_manager.poll_refresh_signal = AsyncMock(return_value=new_tag)
 
     task_generator = TaskGenerator(state_manager, role="default")
-    task_generator.routing_version = version  # pre-warm
     task_generator.refresh_tag = ULID()  # old tag, different from new_tag
 
     await task_generator.queues()
@@ -441,16 +409,15 @@ async def test_queues_invalidates_queue_config_on_refresh_tag_change():
 async def test_queues_pubsub_message_triggers_refresh_on_new_tag():
     """A pub/sub message carrying a new tag causes queues() to reload even without a poll cycle."""
     state_manager = Mock(spec=StateManager)
+    state_manager.get_queues = AsyncMock(return_value={"default"})
     state_manager.active_tasks_per_queue = {}
     state_manager.get_queue_limits = AsyncMock(return_value={})
-    version = ULID()
-    state_manager.get_routing_version = AsyncMock(return_value=version)
+    state_manager.refresh_config_if_stale = AsyncMock(return_value=False)
     old_tag = ULID()
     new_tag = ULID()
     state_manager.poll_refresh_signal = AsyncMock(return_value=new_tag)
 
     task_generator = TaskGenerator(state_manager, role="default")
-    task_generator.routing_version = version
     task_generator.refresh_tag = old_tag  # cached; different from new_tag delivered by pub/sub
 
     await task_generator.queues()
@@ -465,13 +432,11 @@ async def test_queues_records_refresh_metrics():
     state_manager = Mock(spec=StateManager)
     state_manager.active_tasks_per_queue = {}
     state_manager.get_queue_limits = AsyncMock(return_value={})
-    version = ULID()
-    state_manager.get_routing_version = AsyncMock(return_value=version)
+    state_manager.refresh_config_if_stale = AsyncMock(return_value=False)
     new_tag = ULID()
     state_manager.poll_refresh_signal = AsyncMock(return_value=new_tag)
 
     task_generator = TaskGenerator(state_manager, role="default")
-    task_generator.routing_version = version
     task_generator.refresh_tag = ULID()  # old tag — triggers refresh
 
     with (

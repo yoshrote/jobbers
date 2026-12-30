@@ -1,51 +1,24 @@
 import mermaid from 'mermaid'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { cancelDag, getDag, getDagResumeCheck, getTaskStatus, resumeDag } from '../api/client'
 import DagStatusBadge from '../components/DagStatusBadge'
 import StatusBadge from '../components/StatusBadge'
+import { VIEWS, buildPlan, mapTasks, renderView, runRootSpecs } from '../utils/dagViews'
 
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
 const DAG_CANCELLABLE = new Set(['running', 'partial_failure', 'failed'])
-// Statuses where a run might have stuck (FAILED/STALLED/CANCELLED/DROPPED) tasks to
+// Statuses where a run might have stuck (FAILED/STALLED/CANCELLED/DROPPED/CONTINUATION_FAILED) tasks to
 // retry -- worth spending a resume-check call on. 'running'/'cancelling'/'complete'
 // never do.
 const DAG_RESUME_CHECKABLE = new Set(['partial_failure', 'failed', 'cancelled'])
 
-const STATUS_CLASS = {
-  failed:    'status_error',
-  dropped:   'status_error',
-  stalled:   'status_error',
-  completed: 'status_done',
-  scheduled: 'status_scheduled',
-  submitted: 'status_scheduled',
-  cancelled: 'status_cancelled',
-}
-
-const CLASS_DEFS = [
-  '    classDef status_error     fill:#f8d7da,stroke:#dc3545,color:#000',
-  '    classDef status_done      fill:#d4edda,stroke:#28a745,color:#000',
-  '    classDef status_scheduled fill:#fff3cd,stroke:#ffc107,color:#000',
-  '    classDef status_cancelled fill:#e2e3e5,stroke:#6c757d,color:#000',
-  '    classDef status_active    fill:#cce5ff,stroke:#0d6efd,color:#000',
-].join('\n')
-
-function applyStatusColors(diagram, tasks) {
-  if (!diagram || !tasks.length) return diagram
-
-  // Remove backend-generated classDef lines and any existing :::class suffixes
-  let result = diagram
-    .replace(/:::[\w]+/g, '')
-    .replace(/^\s+classDef .+\n?/gm, '')
-
-  // Append our classDef block and per-node class assignments
-  const classLines = tasks
-    .filter((t) => t.id && t.status)
-    .map((t) => `    class ${t.id} ${STATUS_CLASS[t.status] ?? 'status_active'}`)
-
-  return result.trimEnd() + '\n' + CLASS_DEFS + '\n' + classLines.join('\n')
-}
+const VIEW_OPTIONS = [
+  { value: VIEWS.PLAN,      label: 'Plan',      title: 'The DAG as submitted: every branch' },
+  { value: VIEWS.SUMMARY,   label: 'Summary',   title: 'What ran, with each fan-out arm aggregated across its instances' },
+  { value: VIEWS.EXECUTION, label: 'Execution', title: 'What ran, with every fan-out arm instance drawn' },
+]
 
 function MermaidDiagram({ diagram }) {
   const [svg, setSvg] = useState('')
@@ -75,7 +48,7 @@ export default function DagDetail() {
   const { dagRunId } = useParams()
   const [run, setRun]         = useState(null)
   const [tasks, setTasks]     = useState([])
-  const [diagram, setDiagram] = useState(null)
+  const [view, setView]       = useState(VIEWS.SUMMARY)
   const [loading, setLoading] = useState(true)
   const [error, setError]     = useState(null)
   const [msg, setMsg]         = useState(null)
@@ -93,9 +66,6 @@ export default function DagDetail() {
       )
       setTasks(taskResults)
 
-      const root = taskResults.find((t) => t.dag_diagram)
-      if (root) setDiagram(applyStatusColors(root.dag_diagram, taskResults))
-
       if (DAG_RESUME_CHECKABLE.has(dagRun.status)) {
         getDagResumeCheck(dagRunId).then(setResumeCheck).catch(() => setResumeCheck(null))
       } else {
@@ -109,6 +79,20 @@ export default function DagDetail() {
   }
 
   useEffect(() => { load() }, [dagRunId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // The plan and the task placement depend only on the tasks; a view change re-renders
+  // from them locally, with nothing refetched or re-placed.
+  const placed = useMemo(() => {
+    const known = tasks.filter((t) => !t.error)
+    const roots = runRootSpecs(known)
+    if (!roots.length) return null
+    const plan = buildPlan(...roots)
+    return { plan, known, mapping: mapTasks(plan, known) }
+  }, [tasks])
+  const diagram = useMemo(
+    () => (placed ? renderView(placed.plan, placed.known, view, placed.mapping) : null),
+    [placed, view],
+  )
 
   async function handleCancel() {
     if (!window.confirm('Cancel this DAG run? Non-terminal tasks will be stopped.')) return
@@ -175,7 +159,22 @@ export default function DagDetail() {
 
       {diagram && (
         <div className="card">
-          <h2 style={{ marginTop: 0 }}>DAG Structure</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '0.5rem' }}>
+            <h2 style={{ margin: 0 }}>DAG Structure</h2>
+            <div role="group" aria-label="Diagram view" style={{ display: 'flex', gap: '0.25rem' }}>
+              {VIEW_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  className={`btn ${view === opt.value ? 'btn-primary' : 'btn-secondary'}`}
+                  aria-pressed={view === opt.value}
+                  title={opt.title}
+                  onClick={() => setView(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
           <MermaidDiagram diagram={diagram} />
         </div>
       )}

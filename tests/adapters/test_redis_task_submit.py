@@ -15,7 +15,7 @@ import pytest
 from ulid import ULID
 
 from jobbers.models.queue_config import QueueConfig, RatePeriod
-from jobbers.models.task import Task
+from jobbers.models.task import Task, TaskAlreadyExistsError
 from jobbers.models.task_status import TaskStatus
 
 FROZEN_TIME = dt.datetime(2024, 1, 1, tzinfo=dt.UTC)
@@ -58,7 +58,8 @@ async def test_submit_task_twice_does_not_duplicate_queue_entry(redis_task_adapt
     task.set_status(TaskStatus.SUBMITTED)
     await submit.submit_task(task)
     updated = Task(id=ULID1, name="Updated Task", status="completed", submitted_at=task.submitted_at)
-    await submit.submit_task(updated)
+    with pytest.raises(TaskAlreadyExistsError):
+        await submit.submit_task(updated)
     task_list = await state.data_store.zrange(state.TASKS_BY_QUEUE(queue=task.queue), 0, -1)
     assert task_list == [bytes(ULID1)]
 

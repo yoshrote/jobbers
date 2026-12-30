@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from opentelemetry import metrics
 
+from jobbers.constants import DEFAULT_POLL_INTERVAL
 from jobbers.models.task import Task
 from jobbers.state_manager import StateManager
 
@@ -18,8 +19,6 @@ time_in_queue = meter.create_histogram("time_in_queue", unit="ms")
 tasks_selected = meter.create_counter("tasks_selected", unit="1")
 queue_config_refreshes = meter.create_counter("queue_config_refreshes", unit="1")
 refresh_lag_ms = meter.create_histogram("refresh_lag_ms", unit="ms")
-
-_CAPACITY_BACKOFF_SECS: float = 1.0
 
 
 class MaxTaskCounter:
@@ -60,26 +59,32 @@ class MaxTaskCounter:
 class TaskGenerator:
     """Generates tasks from the Redis list 'task-list'."""
 
-    DEFAULT_QUEUES = {"default"}
-
     def __init__(
         self,
         state_manager: StateManager,
         role: str = "default",
         max_tasks: int = 100,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
     ) -> None:
+        if poll_interval <= 0:
+            raise ValueError(f"poll_interval must be positive, got {poll_interval}")
         self.role: str = role
+        # The longest one fetch waits for a task before the queues are re-read: a pause, a
+        # role edit or freed capacity reaches an idle worker within it (see DEFAULT_POLL_INTERVAL).
+        self.poll_interval: float = poll_interval
         self.state_manager: StateManager = state_manager
         self.max_task_check = MaxTaskCounter(max_tasks)
         self.task_queues: set[str] = set()
         self.refresh_tag: ULID | None = None
-        self.routing_version: ULID | None = None
         self._run: bool = True
 
     async def find_queues(self) -> set[str]:
-        """Find all queues we should listen to via Redis."""
-        if self.role == "default":
-            return self.DEFAULT_QUEUES
+        """
+        Find the queues this worker's role holds.
+
+        Every role, ``default`` included, is read from the routing backend, so editing a
+        role's queues reaches its workers. A role with no stored queues polls nothing.
+        """
         queues = await self.state_manager.get_queues(self.role)
         return queues or set()
 
@@ -103,11 +108,9 @@ class TaskGenerator:
         # queues that meet configured limits so that we evaluate that aspect
         # between configuration refresh
 
-        new_routing_version = await self.state_manager.get_routing_version()
-        if new_routing_version != self.routing_version:
-            self.routing_version = new_routing_version
-            self.state_manager.invalidate_all_routing_config()
-            logger.info("Routing config invalidated at version %s", new_routing_version)
+        # min_interval=0: a worker checks every iteration rather than on the shared
+        # throttle, so a config change reaches it as fast as its loop runs.
+        await self.state_manager.refresh_config_if_stale(min_interval=0)
 
         new_refresh_tag = await self.state_manager.poll_refresh_signal(self.role)
         if new_refresh_tag != self.refresh_tag:
@@ -136,21 +139,22 @@ class TaskGenerator:
                 logger.debug("Checking queues %s", task_queues)
                 task = None
                 try:
-                    task = await self.state_manager.get_next_task(task_queues)
+                    task = await self.state_manager.get_next_task(task_queues, self.poll_interval)
                 except asyncio.CancelledError:
                     if task:
                         await self.state_manager.requeue_task(task)
                     raise
                 if not task:
-                    logger.info(
-                        "All queues filtered out; sleeping before retry. "
-                        "role=%s configured_queues=%s capacity_available_queues=%s tasks_processed=%d",
+                    # Nothing within one poll interval (get_next_task waited it out, or found
+                    # no queue to take from): re-read the queues and try again.
+                    logger.debug(
+                        "No task within %ss. role=%s configured_queues=%s available_queues=%s tasks_processed=%d",
+                        self.poll_interval,
                         self.role,
                         self.task_queues,
                         task_queues,
                         self.max_task_check._task_count,
                     )
-                    await asyncio.sleep(_CAPACITY_BACKOFF_SECS)
                     continue
                 break
         metric_tags = {

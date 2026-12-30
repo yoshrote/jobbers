@@ -15,7 +15,7 @@ Jobbers splits task storage across four independent Protocol classes defined in 
 | `TaskQueueProtocol` | Yes | Active queue membership: enqueue, blocking pop, remove from queue, rate limiting |
 | `TaskSchedulerProtocol` | Yes | Delayed/scheduled task queue: add at a future time, pop due tasks |
 
-See [dag-run-completion-tracking.md](dag-run-completion-tracking.md) for how DAG-run completion and fan-in state are tracked efficiently for large, deeply nested dynamic fan-outs.
+See the design record [dag-execution-and-failure.md](../.claude/plans/dag-execution-and-failure.md) ("Tracking a run") for how DAG-run completion and fan-in state are tracked efficiently for large, deeply nested dynamic fan-outs.
 
 These are separate concerns. `TaskStateProtocol` is the durable source of truth for a task's lifecycle. `TaskQueueProtocol` is ephemeral membership data — a task's presence in a queue says "a worker should pick this up", not "this task exists". `TaskSubmitProtocol` groups the three operations (`submit_task`, `submit_rate_limited_task`, `get_next_task`) that atomically touch both state and queue via Lua scripts. `TaskSchedulerProtocol` is a timed trigger that eventually moves a task back into `TaskQueueProtocol`.
 
@@ -35,13 +35,17 @@ Three operations require the task blob store and the queue to be co-located beca
 
 ## Same-backend detection and consistency mode selection
 
-`StateManager.__init__` checks whether the task adapter, task scheduler, and dead letter queue all implement the corresponding **Atomic sub-protocols** (`AtomicTaskStateProtocol`, `AtomicTaskSchedulerProtocol`, `AtomicDeadQueueProtocol`). If all three qualify, `StateManager` operates in **atomic pipeline mode**. If any one does not, or if `force_saga=True` is passed, it falls back to **saga mode**.
+The task state must support transactions: `StateManager.__init__` raises `TypeError` unless it implements `AtomicTaskStateProtocol` and `AtomicDagRunProtocol`, because its own tables (task records, DAG-run membership and outcomes, arm scopes, fan-in) are always written in one transaction. Every real task-state adapter does.
+
+For every other store, `StateManager.__init__` decides whether its writes join that transaction: the queue (`TaskSubmitProtocol`, whose writes the task state stages with `stage_submit_task`, `stage_requeue` and `stage_remove_from_queue`), the task scheduler, the dead letter queue and the cron DAG scheduler. A store qualifies only if it shares the task state's datastore connection, its `backend_key` equals the task state's, and (for the scheduler, DLQ and cron scheduler) implements its **Atomic sub-protocol**. A Redis adapter's key is its client object, so two Redis stores match only on the same client (one server; a MULTI covers nothing else), and a SQL adapter's key is its database URL. A Redis pipeline and a SQL transaction never match, since they cannot hold each other's writes. A store that qualifies is written in the same transaction (**atomic pipeline mode** for it); one that doesn't is written after the commit (**saga mode** for it). `force_saga=True` makes every store but the task state a saga store, the queue included.
+
+The choice is applied in one place, `UnitOfWork` in `unit_of_work.py`: each write that goes with a change is either staged into the transaction or queued to run after the commit, and no write path branches on the mode. A mixed deployment, such as `TASK_BACKEND=sql` with the default Redis DLQ and scheduler, therefore runs task-state and queue writes in SQL transactions and the DLQ and scheduler writes as saga steps after them.
 
 The Atomic sub-protocols extend their base protocols with pipeline staging methods:
 
 | Base protocol | Atomic extension | Adds |
 | --- | --- | --- |
-| `TaskStateProtocol` | `AtomicTaskStateProtocol` | `pipeline()`, `stage_save()`, `stage_requeue()`, `stage_submit_task()`, `stage_remove_from_queue()`, `stage_remove_heartbeat()`, `stage_init_fan_in()`, `read_for_watch()`, `atomic_dispatch_scheduled()` |
+| `TaskStateProtocol` | `AtomicTaskStateProtocol` | `pipeline()`, `stage_save()`, `stage_requeue()`, `stage_submit_task()`, `stage_remove_from_queue()`, `stage_set_heartbeat()`, `stage_remove_heartbeat()`, `stage_reopen_scope_task()`, `stage_forget_dag_run_task_outcomes()`, `stage_init_fan_in()`, `stage_init_fanout()`, `stage_register_scope_tasks()`, `read_for_watch()`, `transact_on_records()`, `atomic_save_if_status()` |
 | `TaskSchedulerProtocol` | `AtomicTaskSchedulerProtocol` | `pipeline()`, `stage_add()`, `stage_remove()` |
 | `DeadQueueProtocol` | `AtomicDeadQueueProtocol` | `backend_key`, `pipeline()` |
 | `CronDAGSchedulerProtocol` | `AtomicCronDAGSchedulerProtocol` | `backend_key`, `pipeline()`, `stage_reschedule()`, `stage_set_active_run()`, `stage_clear_active_run()` |
@@ -52,7 +56,7 @@ The Atomic sub-protocols extend their base protocols with pipeline staging metho
 
 ## Atomic pipeline mode
 
-When all adapters share the same backend (same Redis instance), `StateManager` batches related mutations into a single `MULTI/EXEC` transaction. This gives strong atomicity guarantees: either all writes in a batch succeed or none do.
+When the stores share the task state's connection (the same Redis client, or the same SQL database), `StateManager` batches related mutations into a single transaction (`MULTI/EXEC`, or one SQL `BEGIN ... COMMIT`). Either all writes in a batch succeed or none do.
 
 Operations that use atomic pipelines:
 
@@ -61,36 +65,40 @@ Operations that use atomic pipelines:
 | Submit task | ZADD queue + save blob + register DAG run |
 | Fail task with DLQ | Save blob + add to DLQ |
 | Schedule task | Save blob + ZADD scheduler |
-| Cancel submitted task | ZREM from queue + save blob |
+| Cancel submitted task | ZREM from queue + save blob, compare-and-set from SUBMITTED |
 | Resubmit from DLQ | Save blob + ZADD queue + ZREM from DLQ |
 | Mark task stalled | Save blob + ZREM heartbeat |
-| Dispatch scheduled task | ZADD queue + save blob + HDEL scheduler entry |
+| Dispatch scheduled task | ZADD queue + save blob + HDEL scheduler entry, compare-and-set from SCHEDULED |
 | Complete cron task | Save blob + clear active-run marker |
 
-`atomic_dispatch_scheduled` (in `AtomicTaskStateProtocol`) encapsulates the atomic dispatch for a scheduled task: reads the current task state, verifies the task is not cancelled, sets status to SUBMITTED, stages a requeue, and calls a caller-supplied `stage_extra` function (used to stage the scheduler removal) before committing. Redis uses WATCH/MULTI and retries on `WatchError`; SQL uses `SELECT FOR UPDATE` and requires no retry loop.
+Every status change is a compare-and-set (`StateManager.transition`, over `atomic_save_if_status`): the task is read under WATCH (Redis, retrying on `WatchError`) or `SELECT FOR UPDATE` (SQL, no retry loop), and the write and everything staged with it commit only if the stored status is still the expected one. Dispatching a scheduled task is one of them, from `SCHEDULED`.
 
-`stage_remove_heartbeat` (new in `AtomicTaskStateProtocol`) stages the heartbeat sorted-set removal onto an existing pipeline, so stall detection can batch the blob save and the heartbeat removal in one transaction without `StateManager` touching Redis key names directly.
+`stage_remove_heartbeat` (on `AtomicTaskStateProtocol`) stages the heartbeat sorted-set removal onto an existing pipeline, so stall detection can batch the blob save and the heartbeat removal in one transaction without `StateManager` touching Redis key names directly.
+
+A cancel and a worker's pickup are compare-and-sets against each other. A worker claims a task it popped by saving it `STARTED` only if it is still stored `SUBMITTED` (`StateManager.claim_task`), and a cancel saves `CANCELLED` only if the task still has the status it was read with (`_cancel_if_unstarted`, through `atomic_save_if_status`). Every way into a queue stores `SUBMITTED`, so a failed claim means something else claimed the task, and the worker drops it unrun. A failed cancel re-reads and signals the task if a worker now has it.
 
 ---
 
 ## Saga mode
 
-When adapters operate on different backends, `StateManager` performs each write sequentially, with the task blob (in `TaskStateProtocol`) always written first as the authoritative source of truth. Queue and scheduler mutations follow as best-effort.
+A store that does not share the task state's connection (or every store but the task state, with `force_saga=True`) is written after the task state's transaction commits. The task state is always written first, as the authoritative source of truth, and its own writes stay one transaction. The writes to the other stores follow.
 
-If the process crashes between writes, the Cleaner reconciles:
+If the process crashes between the commit and those writes, the Cleaner reconciles:
 
-- **SUBMITTED tasks not in any queue**: the Cleaner's stale-task scan detects SUBMITTED tasks with no heartbeat and requeues or marks them stalled.
+- **SUBMITTED tasks not in any queue**: the Cleaner's `--unclaimed-task-age` check finds tasks stored SUBMITTED in no queue and puts them back.
 - **DLQ entries for tasks that were resubmitted**: the Cleaner cross-references DLQ entries against task status; tasks in SUBMITTED or STARTED state are removed from the DLQ.
 - **Scheduler entries for tasks that were cancelled**: the scheduler's `next_due_bulk` skips tasks whose status is CANCELLED when popped.
+- **Scheduler and DLQ adds that never ran**: a lost add would strand its task (`SCHEDULED` and never dispatched, or failed and out of the DLQ), and nothing else redoes it. So `UnitOfWork` records each one (`PendingSagaWrite`, `jobbers/models/saga.py`) in the task state's transaction, and clears the record once the add ran. The Cleaner's `--saga-write-age` redoes an add still recorded, from the stored task and only while the task is still `SCHEDULED` (a scheduler add) or stuck (a DLQ add). Records live in the task state: a hash per kind on Redis (`saga-writes:{kind}`), the `task_saga_writes` table on SQL. They hold only unfinished writes, so the check reads no history. Atomic mode records nothing.
 
 Saga mode makes the following consistency tradeoffs explicit:
 
 | Operation | Risk window | Cleaner compensation |
 | --- | --- | --- |
-| Fail task → add to DLQ | Blob saved FAILED, DLQ write not yet executed | Not cleaned — task stays FAILED but is invisible in DLQ until next retry |
-| Resubmit from DLQ | Blob saved SUBMITTED, ZADD not yet executed | Cleaner detects SUBMITTED task with no queue entry and requeues |
-| Cancel submitted task | Blob saved CANCELLED, ZREM not yet executed | Worker pops the task, checks status before executing, discards |
-| Dispatch scheduled task | CAS applied, scheduler remove not yet executed | Scheduler pops the task again; `compare_and_set_status` from SCHEDULED → SUBMITTED returns False (already SUBMITTED); task is silently skipped |
+| Fail task → add to DLQ | Blob saved FAILED, DLQ write not yet executed | `--saga-write-age` redoes the add recorded with the commit |
+| Schedule a task or a delayed retry | Blob saved SCHEDULED, scheduler entry not yet written | `--saga-write-age` redoes the add recorded with the commit |
+| Submit, requeue, resubmit from DLQ (separate queue) | Blob saved SUBMITTED, queue entry not yet written | `--unclaimed-task-age` finds the SUBMITTED task in no queue and requeues it |
+| Cancel submitted task | Blob saved CANCELLED, queue entry never removed | Worker pops the task, fails its claim (stored status is not SUBMITTED), discards |
+| Dispatch scheduled task | Compare-and-set applied, scheduler remove not yet executed | Scheduler pops the task again; the compare-and-set from SCHEDULED finds it SUBMITTED and skips it |
 
 ---
 
@@ -101,14 +109,18 @@ Saga mode makes the following consistency tradeoffs explicit:
 | Protocol method | SQL implementation |
 | --- | --- |
 | `save_task` / `get_task` | `INSERT OR REPLACE` / `SELECT` on a tasks table |
-| `compare_and_set_status` | `UPDATE tasks SET status = ? WHERE id = ? AND status = ?` |
-| `update_task_heartbeat` | `UPDATE tasks SET heartbeat_at = ?` |
+| `atomic_save_if_status` | `SELECT ... FOR UPDATE`, then (with `unless_cancelling`) `SELECT ... FOR UPDATE` on the run's `dag_runs` row to read its cancel flag, then the upsert and the staged writes, in one transaction |
+| `stage_set_heartbeat` (the claim's lease) / `update_task_heartbeat` | `UPDATE tasks SET heartbeat_at = ?` |
+| `refresh_task_heartbeat` (a worker's beat) | `UPDATE tasks SET heartbeat_at = ? WHERE heartbeat_at IS NOT NULL` |
+| `transact_on_records` | `SELECT ... FOR UPDATE` on the present task rows in id order, then on the run's `dag_runs` row (its cancel flag, and the anchor for records that do not exist yet), then a second read of each record that was absent, then the staged writes, in one transaction. A record read as absent is created with a plain `INSERT`, not the upsert: an absent row cannot be locked, so a creator acting on a stale read hits the duplicate key, rolls back and reruns its plan from a fresh read rather than overwriting a task another creator wrote and a worker may have claimed. Task rows always come before `dag_runs`, the order every status change takes them in: the opposite order deadlocks on Postgres. The records are read with one `IN (...)` per 500 ids, and consecutive staged submits run as one bulk insert (`ON CONFLICT DO NOTHING ... RETURNING` when creating, so an id missing from the result is the duplicate that reruns the plan), so the statement count does not grow with the number of records. |
 | `remove_task_heartbeat` / `stage_remove_heartbeat` | `UPDATE tasks SET heartbeat_at = NULL` |
 | `init_fan_in` / `fan_in_complete` | Fan-in table with savepoint-protected INSERT |
 | `get_stale_tasks` | `SELECT ... WHERE heartbeat_at < ?` |
 | `clean_terminal_tasks` | `DELETE WHERE status IN (...) AND completed_at < ?` |
 
-`pipeline()` returns a `SQLTransactionBatch` — a staged-transaction object that accumulates SQL callables and executes them in a single `BEGIN ... COMMIT`. `atomic_dispatch_scheduled` uses `SELECT FOR UPDATE` (non-SQLite) instead of Redis WATCH/MULTI. No retry loop is needed; SQL's pessimistic row lock provides the same concurrency guarantee.
+On SQLite every engine (`create_sql_engine`) sends `BEGIN IMMEDIATE` itself, with the driver's own transaction handling off. The driver sends none before a `SAVEPOINT`, so the savepoint-guarded inserts above would otherwise open the transaction themselves and commit it when they end, and a transaction that failed afterwards would keep their writes. `IMMEDIATE` takes SQLite's write lock at the start, so transactions take turns, waiting up to the driver's 5-second busy timeout: under a deferred `BEGIN`, two transactions that both read and then write (a guarded read, then the write it decides) find SQLite refusing the second at once with `database is locked`, to avoid a deadlock. SQLite allows one writer at a time anyway; a deployment that needs concurrent writers uses Postgres.
+
+`pipeline()` returns a `SQLTransactionBatch` — a staged-transaction object that accumulates SQL callables and executes them in a single `BEGIN ... COMMIT`. A compare-and-set uses `SELECT FOR UPDATE` (non-SQLite) instead of Redis WATCH/MULTI. No retry loop is needed; SQL's pessimistic row lock provides the same concurrency guarantee.
 
 ---
 

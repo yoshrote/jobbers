@@ -58,6 +58,10 @@ Content-Type: application/json
 
 Returns the task summary including the assigned `id` and `status: "submitted"`.
 
+Only the fields shown are read: `id`, `name`, `version`, `queue` and `parameters`. Any other field in the body (a `status`, `results`, `dag_run_id`, `continuation_pending`, and so on, as in a copy of a stored task's JSON) is ignored, because those belong to the framework. `jobbers__` system tasks cannot be submitted (`400`).
+
+**Resubmitting an id is a no-op.** Creating a task never overwrites one: if a task with the body's `id` already exists, whatever its status, nothing is written and the response carries the stored task as it is, with a message saying so. A client can therefore safely retry a submit whose response it never received. `POST /schedule-task` behaves the same way.
+
 ---
 
 ## 2. Submit a task to the scheduler
@@ -128,9 +132,11 @@ Cancellation is best-effort. The outcome depends on the task's current status wh
 | Status at cancel time | What happens |
 | --- | --- |
 | `submitted` | Removed from the queue; marked `cancelled` immediately. |
-| `started` | Cancellation signal sent via Redis pub/sub; worker interrupts the coroutine at the next `await`. |
+| `started` | The request is stored with the task's heartbeat and a cancellation signal is sent via Redis pub/sub; the worker interrupts the coroutine at the next `await`. A worker that missed the signal finds the stored request on its next cancel poll (`--cancel-poll-interval`, default 5 seconds). A cancel interrupts only the task's function: once the function has returned or raised, its outcome stands, so a task that completed stays `completed` and runs its follow-on work in full. A task whose follow-on work is being redone (a resumed continuation) cannot be cancelled. |
 | `scheduled` | Removed from the scheduler; marked `cancelled` immediately. |
 | anything else | Returns `409 Conflict`. |
+
+A cancel and a worker picking the same task up can race; exactly one wins. The cancel saves `cancelled` only if the task is still `submitted` (or `scheduled`), and the worker saves `started` only if it is still `submitted`. If the worker got there first, the cancel sends the signal it would for any `started` task and the response shows the task `started`; if the cancel got there first, the worker drops the task without running it. A cancelled DAG task is counted against its run, as `POST /dags/{dag_run_id}/cancel` counts it.
 
 ### Cancel a single task
 
@@ -168,7 +174,9 @@ Individual errors do not abort the rest of the batch.
 
 Tasks with `dead_letter_policy=DeadLetterPolicy.SAVE` are written to the dead letter queue (DLQ) when they permanently fail (all retries exhausted). You can inspect them, resubmit them back onto their original queue, or discard them.
 
-> **DAG tasks:** this endpoint resubmits a task in isolation — for a task that's part of a DAG run, that skips the run's fan-in tracking and aggregate counters, which can leave the run's status inconsistent with what actually happened. Prefer [resuming the run](interacting-with-dags.md#4-resuming-dag-runs) (`POST /dags/{dag_run_id}/resume`), which resubmits every stuck task in the run and keeps that bookkeeping intact. DLQ resubmit here is for standalone tasks that aren't part of a DAG.
+> **DAG tasks:** a task that is part of a DAG run is retried the way [resuming the run](interacting-with-dags.md#4-resuming-dag-runs) retries it: from its stored record (not the DLQ's copy), with its fan-out arm reopened and its failure taken off the run's status. Only the tasks you resubmit are retried; `POST /dags/{dag_run_id}/resume` retries every stuck task in the run. An entry whose task is no longer stuck is removed from the DLQ and not resubmitted. One whose task no longer exists (its run was aged out) is kept and not resubmitted. Neither appears in the response's `tasks`.
+
+> **Standalone tasks** are also decided by their stored record: stuck, resubmitted (compare-and-set, so two resubmits of one entry requeue it once); no longer stuck, the entry is stale and removed; no record left, resubmitted from the DLQ's copy, but only while the record is still absent, so two resubmits racing on one entry never reset a task a worker has started.
 
 ### Browse the DLQ
 

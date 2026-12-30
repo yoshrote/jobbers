@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 from croniter import croniter
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.params import Query
+from fastapi.params import Path, Query
 from fastapi.responses import JSONResponse
 from opentelemetry import metrics
 from pydantic import BaseModel, Field
@@ -15,20 +15,34 @@ from ulid import ULID
 
 from jobbers import db, registry
 from jobbers.models.cron_dag import ConcurrencyPolicy, CronDAGEntry
-from jobbers.models.dag import DAGResumeReason, DAGRunPagination, DAGTaskSpec, FanInCardinalityError
-from jobbers.models.queue_config import QueueConfig
+from jobbers.models.dag import (
+    DAGResumeReason,
+    DAGRunPagination,
+    DAGTaskSpec,
+    DynamicFanOutCallback,
+    FanInCardinalityError,
+    RouterCallback,
+    RouterSpec,
+)
+from jobbers.models.queue_config import QUEUE_NAME_PATTERN, QueueConfig
 from jobbers.models.task import Task, TaskPagination
-from jobbers.models.task_routing import RoutingConfig
 from jobbers.models.task_status import TaskStatus
 from jobbers.protocols import RoutingBackendReadOnlyError
-from jobbers.state_manager import StateManager, TaskException, TaskRateLimitedError
+from jobbers.state_manager import (
+    RateLimitedMultiRootDAGError,
+    StateManager,
+    TaskException,
+    TaskRateLimitedError,
+    UnknownQueueError,
+)
 from jobbers.utils.mermaid_dag import MermaidParseError, dag_spec_to_mermaid, parse_mermaid_dag
 from jobbers.validation import ValidationError, validate_task
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    await db.init_state_manager()
+    sm = await db.init_state_manager()
+    await sm.ensure_default_queue()
     yield
     await db.close_client()
     await db.close_sqlite_conn()
@@ -64,31 +78,65 @@ async def read_root() -> RootResponse:
     return RootResponse(message="Welcome to Task Manager!", tasks=list(registry.get_tasks()))
 
 
+class TaskSubmission(BaseModel):
+    """
+    A task as a client submits it: only the fields a client may set.
+
+    Every other field of a stored task (its status, results, run and scope membership,
+    continuation state) is the framework's, so a body carrying one -- a copy of a stored
+    task's JSON, say -- has it ignored rather than trusted.
+    """
+
+    id: ULID = Field(description="The task's id. Resubmitting an existing id leaves that task alone.")
+    name: str = Field(description="Registered task name.")
+    version: int = Field(default=0, description="Registered task version.")
+    queue: str = Field(default="default", description="The queue the task runs on; it must exist.")
+    parameters: dict[str, Any] = Field(default_factory=dict, description="Arguments for the task function.")
+
+    def to_task(self) -> Task:
+        return Task(
+            id=self.id, name=self.name, version=self.version, queue=self.queue, parameters=self.parameters
+        )
+
+
+def _submitted(requested: Task, stored: Task, done: str) -> str:
+    """Return *done*, or that a task with the id already existed and was left alone."""
+    if stored is requested:
+        return done
+    return f"Task {stored.id} already exists with status '{stored.status}'; it was left as it is"
+
+
 @app.post("/submit-task")
-async def submit_task(task: Task) -> dict[str, Any]:
-    """Handle task submission."""
+async def submit_task(submission: TaskSubmission) -> dict[str, Any]:
+    """
+    Handle task submission.
+
+    Resubmitting an existing task id (a retried request) is a no-op: the response carries
+    the stored task, unchanged.
+    """
     logger.info("Submitting a task")
+    task = submission.to_task()
     state_manager = db.get_state_manager()
     try:
         await validate_task(task, state_manager)
     except ValidationError as ex:
         raise HTTPException(status_code=400, detail=str(ex)) from ex
     try:
-        await state_manager.submit_task(task)
+        stored = await state_manager.submit_task(task)
     except TaskRateLimitedError as ex:
         raise HTTPException(status_code=429, detail=str(ex)) from ex
     except TaskException as ex:
         raise HTTPException(status_code=400, detail=f"Invalid task parameters: {ex}") from ex
     return {
-        "message": "Task submitted successfully",
-        "task": task.summarized(),
+        "message": _submitted(task, stored, "Task submitted successfully"),
+        "task": stored.summarized(),
     }
 
 
 class ScheduleTaskRequest(BaseModel):
     """Request body for scheduling a task at a specific time."""
 
-    task: Task
+    task: TaskSubmission
     run_at: dt.datetime = Field(description="UTC datetime when the task should be executed.")
 
 
@@ -96,15 +144,16 @@ class ScheduleTaskRequest(BaseModel):
 async def schedule_task(request: ScheduleTaskRequest) -> dict[str, Any]:
     """Schedule a task to run at a specific UTC datetime."""
     logger.info("Scheduling task %s to run at %s", request.task.name, request.run_at)
+    task = request.task.to_task()
     sm = db.get_state_manager()
     try:
-        await validate_task(request.task, sm)
+        await validate_task(task, sm)
     except ValidationError as ex:
         raise HTTPException(status_code=400, detail=str(ex)) from ex
-    await sm.schedule_new_task(request.task, request.run_at)
+    stored = await sm.schedule_new_task(task, request.run_at)
     return {
-        "message": "Task scheduled successfully",
-        "task": request.task.summarized(),
+        "message": _submitted(task, stored, "Task scheduled successfully"),
+        "task": stored.summarized(),
         "run_at": request.run_at.isoformat(),
     }
 
@@ -117,6 +166,12 @@ async def get_task_status(task_id: str) -> dict[str, Any]:
     If the task is the root of a DAG (has ``dag_callbacks``), the response
     includes a ``dag_diagram`` field containing a mermaid flowchart of the
     full DAG structure rooted at this task.
+
+    ``version``, ``parent_ids``, ``scope_id`` and ``dag_callbacks`` place the task within
+    its DAG run. The frontend's run views build the plan from the roots' ``dag_callbacks``
+    (the DAG as submitted, as data), and map each fan-out arm instance -- a copy of its arm
+    template with ids minted at runtime -- back to the template by walking the instance
+    root's own ``dag_callbacks`` beside it.
     """
     logger.info("Getting task status for task ID %s", task_id)
     task_uid: ULID = _parse_ulid(task_id, "task_id")
@@ -124,6 +179,10 @@ async def get_task_status(task_id: str) -> dict[str, Any]:
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
     summary = task.summarized()
+    summary["version"] = task.version
+    summary["parent_ids"] = [str(p) for p in task.parent_ids]
+    summary["scope_id"] = str(task.scope_id) if task.scope_id is not None else None
+    summary["dag_callbacks"] = [cb.model_dump(mode="json") for cb in task.dag_callbacks]
     if task.status == TaskStatus.SCHEDULED:
         sm = db.get_state_manager()
         run_at = await sm.task_scheduler.get_run_at(task_uid)
@@ -224,38 +283,88 @@ async def get_all_queues() -> dict[str, Any]:
 
 @app.post("/queues", status_code=201)
 async def create_queue(queue_config: QueueConfig) -> dict[str, Any]:
-    """Create a new queue with its configuration. Returns 409 if the queue already exists."""
+    """
+    Create a new queue with its configuration. Returns 409 if the queue already exists.
+
+    The response carries a ``warning`` when no role holds the queue yet: until one does,
+    nothing polls it.
+    """
     sm = db.get_state_manager()
     created = await sm.create_queue_config(queue_config)
     if not created:
         raise HTTPException(status_code=409, detail=f"Queue '{queue_config.name}' already exists.")
-    return {"message": "Queue created successfully", "queue": queue_config.model_dump(mode="json")}
+    return _with_unpolled_warning(
+        {"message": "Queue created successfully", "queue": queue_config.model_dump(mode="json")},
+        await sm.unpolled_queue_warning(queue_config.name),
+    )
+
+
+def _with_unpolled_warning(body: dict[str, Any], warning: str | None) -> dict[str, Any]:
+    if warning is not None:
+        body["warning"] = warning
+    return body
 
 
 @app.get("/queues/{queue_name}/config")
 async def get_queue_config(queue_name: str) -> dict[str, Any]:
     """Retrieve the configuration for a specific queue."""
-    config = await db.get_state_manager().get_queue_config(queue_name)
+    sm = db.get_state_manager()
+    # Served from this process's cache, so poll (throttled) before answering: another
+    # Manager replica may have edited this queue since we last read it.
+    await sm.refresh_config_if_stale()
+    config = await sm.get_queue_config(queue_name)
     if config is None:
         raise HTTPException(status_code=404, detail=f"Queue '{queue_name}' not found.")
     return {"queue": config.model_dump(mode="json")}
 
 
 @app.put("/queues/{queue_name}")
-async def update_queue(queue_name: str, queue_config: QueueConfig) -> dict[str, Any]:
-    """Create or update the configuration for a queue. The name in the body is ignored; the path name is used."""
+async def update_queue(
+    queue_name: Annotated[str, Path(pattern=QUEUE_NAME_PATTERN)],
+    queue_config: QueueConfig,
+) -> dict[str, Any]:
+    """
+    Create or update the configuration for a queue.
+
+    The path name is the one that is saved, but the body's ``name`` is still validated
+    against QUEUE_NAME_PATTERN by ``QueueConfig`` -- an unparseable name in the body is a
+    422 even though the value is then discarded. The response carries a ``warning`` when
+    no role holds the queue.
+    """
+    # Assigning to .name bypasses QueueConfig's field validator (pydantic does not
+    # validate on assignment), so the path parameter carries the pattern itself.
     queue_config.name = queue_name
-    await db.get_state_manager().save_queue_config(queue_config)
-    return {"message": "Queue updated successfully", "queue": queue_config.model_dump(mode="json")}
+    sm = db.get_state_manager()
+    await sm.save_queue_config(queue_config)
+    return _with_unpolled_warning(
+        {"message": "Queue updated successfully", "queue": queue_config.model_dump(mode="json")},
+        await sm.unpolled_queue_warning(queue_name),
+    )
 
 
 @app.delete("/queues/{queue_name}", status_code=200)
-async def delete_queue(queue_name: str) -> dict[str, Any]:
-    """Delete a queue and remove it from all roles. Returns 404 if the queue does not exist."""
+async def delete_queue(queue_name: str, force: bool = False) -> dict[str, Any]:
+    """
+    Delete a queue and remove it from all roles. Returns 404 if the queue does not exist.
+
+    Returns 409 while the queue still has queued, running or scheduled tasks, which the
+    delete would strand; ``?force=true`` deletes anyway. Dead-lettered tasks are not
+    checked. The check and the delete are separate steps, so work arriving in between
+    is not caught: stop submitting to the queue first.
+    """
     sm = db.get_state_manager()
     all_queues = await sm.get_all_queues()
     if queue_name not in all_queues:
         raise HTTPException(status_code=404, detail=f"Queue '{queue_name}' not found.")
+    if not force and (remaining := await sm.queue_work_remaining(queue_name)):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Queue '{queue_name}' still has {', '.join(remaining)} tasks, which deleting it "
+                "would strand. Drain it first (pause it, let workers finish, wait out its retries), "
+                "or pass ?force=true."
+            ),
+        )
     await sm.delete_queue(queue_name)
     return {"message": f"Queue '{queue_name}' deleted successfully."}
 
@@ -395,6 +504,50 @@ def _parse_ulid(raw: str, field_name: str = "id") -> ULID:
         raise HTTPException(status_code=400, detail=f"Invalid {field_name}: {raw!r}") from ex
 
 
+def _require_registered_task(name: str, version: int) -> None:
+    if not registry.get_task_config(name, version):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown task '{name}@{version}'. Register it with @register_task before submitting.",
+        )
+
+
+def _validate_spec_against_registry(spec: DAGTaskSpec) -> None:
+    """Validate a serialised spec subtree -- used for router candidates and fan-out arms."""
+    seen: set[str] = set()
+    worklist: list[DAGTaskSpec] = [spec]
+    while worklist:
+        current = worklist.pop()
+        if str(current.id) in seen:
+            continue
+        seen.add(str(current.id))
+        _require_registered_task(current.name, current.version)
+        for cb in current.dag_callbacks:
+            if isinstance(cb, RouterCallback):
+                _validate_router_against_registry(cb.router)
+            elif isinstance(cb, DynamicFanOutCallback):
+                if cb.arm_router is not None:
+                    _validate_router_against_registry(cb.arm_router)
+                elif cb.arm_root is not None:
+                    worklist.append(cb.arm_root)
+                worklist.append(cb.collector)
+            else:
+                worklist.append(cb.task)
+
+
+def _validate_router_against_registry(router: RouterSpec) -> None:
+    if not registry.get_router_config(router.router, router.version):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unknown router '{router.router}@{router.version}'. "
+                "Register it with @register_router before submitting."
+            ),
+        )
+    for candidate in router.candidates:
+        _validate_spec_against_registry(candidate)
+
+
 def _validate_dag_against_registry(roots: list[Any]) -> None:
     """Walk all reachable nodes (not just roots) and validate each against the registry."""
     visited: set[int] = set()
@@ -404,15 +557,19 @@ def _validate_dag_against_registry(roots: list[Any]) -> None:
         if id(node) in visited:
             continue
         visited.add(id(node))
-        if not registry.get_task_config(node._name, node._version):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unknown task '{node._name}@{node._version}'. Register it with @register_task before submitting.",
-            )
-        for successor, _, error_node in node._successors:
+        _require_registered_task(node._name, node._version)
+        for successor, _ in node._successors:
             worklist.append(successor)
-            if error_node is not None:
-                worklist.append(error_node)
+        # Declarative fan-outs and routers hang off the builder as serialised
+        # specs rather than DAGNode successors, so walk them separately.
+        for fanout_cb in node._fanout_callbacks:
+            if fanout_cb.arm_router is not None:
+                _validate_router_against_registry(fanout_cb.arm_router)
+            elif fanout_cb.arm_root is not None:
+                _validate_spec_against_registry(fanout_cb.arm_root)
+            _validate_spec_against_registry(fanout_cb.collector)
+        for router_cb in node._router_callbacks:
+            _validate_router_against_registry(router_cb.router)
 
 
 async def _require_role(role_name: str, sm: StateManager) -> None:
@@ -491,38 +648,6 @@ async def refresh_role(role_name: str) -> dict[str, Any]:
     return {"role": role_name, "refresh_tag": new_tag}
 
 
-# ── Task routing ───────────────────────────────────────────────────────────────
-
-
-@app.get("/task-routing/{task_name}/{task_version}")
-async def get_task_routing(task_name: str, task_version: int) -> dict[str, Any]:
-    """Retrieve the routing configuration for a specific task type."""
-    config = await db.get_state_manager().get_routing_config(task_name, task_version)
-    if config is None:
-        raise HTTPException(status_code=404, detail=f"No routing config for '{task_name}' v{task_version}.")
-    return {"routing": config.model_dump(mode="json")}
-
-
-@app.put("/task-routing/{task_name}/{task_version}")
-async def update_task_routing(
-    task_name: str, task_version: int, routing_config: RoutingConfig
-) -> dict[str, Any]:
-    """Create or update the routing configuration for a task type. Path parameters override body values."""
-    routing_config.task_name = task_name
-    routing_config.task_version = task_version
-    await db.get_state_manager().save_routing_config(routing_config)
-    return {"message": "Task routing updated successfully", "routing": routing_config.model_dump(mode="json")}
-
-
-@app.delete("/task-routing/{task_name}/{task_version}", status_code=200)
-async def delete_task_routing(task_name: str, task_version: int) -> dict[str, Any]:
-    """Remove the routing configuration for a task type. Returns 404 if it does not exist."""
-    deleted = await db.get_state_manager().delete_routing_config(task_name, task_version)
-    if not deleted:
-        raise HTTPException(status_code=404, detail=f"No routing config for '{task_name}' v{task_version}.")
-    return {"message": f"Routing config for '{task_name}' v{task_version} deleted successfully."}
-
-
 # ── DAG submission ─────────────────────────────────────────────────────────────
 
 
@@ -544,6 +669,11 @@ async def submit_dag(request: SubmitDAGRequest) -> dict[str, Any]:
     Parses the diagram, assigns ULIDs to each node, initialises fan-in Redis
     sets, and enqueues all root tasks.  Returns the IDs of the submitted root
     tasks.
+
+    Returns 400 for a DAG naming a queue that does not exist, and for a DAG with
+    several roots when any root's queue is rate-limited
+    (the limit could admit some roots and reject the rest), and 429 when a single
+    root is rejected by its queue's rate limit; nothing is submitted in either case.
     """
     try:
         roots = parse_mermaid_dag(request.diagram)
@@ -560,6 +690,8 @@ async def submit_dag(request: SubmitDAGRequest) -> dict[str, Any]:
     sm = db.get_state_manager()
     try:
         dag_run_id, submitted = await sm.submit_dag(*roots, name=name, dag_run_id=dag_run_id)
+    except (RateLimitedMultiRootDAGError, UnknownQueueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except TaskRateLimitedError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     return {"dag_run_id": str(dag_run_id), "root_task_ids": [str(t.id) for t in submitted]}
@@ -596,7 +728,7 @@ def _cron_dag_to_dict(entry: CronDAGEntry, next_run_at: dt.datetime | None) -> d
 
 @app.post("/cron-dags", status_code=201)
 async def create_cron_dag(request: CronDAGRequest) -> dict[str, Any]:
-    """Create a new cron-scheduled DAG entry."""
+    """Create a new cron-scheduled DAG entry. Returns 400 if the diagram names a queue that does not exist."""
     if not croniter.is_valid(request.cron_expr):
         raise HTTPException(status_code=400, detail=f"Invalid cron expression: {request.cron_expr!r}")
     try:
@@ -608,6 +740,11 @@ async def create_cron_dag(request: CronDAGRequest) -> dict[str, Any]:
     _validate_dag_against_registry(roots)
 
     dag_spec = roots[0].to_spec()
+    sm = db.get_state_manager()
+    try:
+        await sm.check_dag_queues([dag_spec])
+    except UnknownQueueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     entry = CronDAGEntry(
         name=request.name,
         cron_expr=request.cron_expr,
@@ -615,7 +752,6 @@ async def create_cron_dag(request: CronDAGRequest) -> dict[str, Any]:
         enabled=request.enabled,
         concurrency_policy=request.concurrency_policy,
     )
-    sm = db.get_state_manager()
     await sm.add_cron_dag(entry)
     next_run_at = await sm.cron_dag_scheduler.get_next_run_at(entry.id)
     return _cron_dag_to_dict(entry, next_run_at)
@@ -668,6 +804,10 @@ async def update_cron_dag(cron_id: str, request: CronDAGRequest) -> dict[str, An
     _validate_dag_against_registry(roots)
 
     dag_spec = roots[0].to_spec()
+    try:
+        await sm.check_dag_queues([dag_spec])
+    except UnknownQueueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     updated = CronDAGEntry(
         id=existing.id,
         name=request.name,
@@ -781,7 +921,11 @@ async def check_dag_resumable(dag_run_id: str) -> dict[str, Any]:
 @app.post("/dags/{dag_run_id}/resume")
 async def resume_dag(dag_run_id: str) -> dict[str, Any]:
     """
-    Retry every FAILED/STALLED/CANCELLED/DROPPED task in a DAG run from its stored parameters.
+    Retry every stuck task in a DAG run from its stored parameters.
+
+    Stuck means FAILED, STALLED, CANCELLED, DROPPED or CONTINUATION_FAILED. A
+    CONTINUATION_FAILED task's function is not run again: the worker redoes only its
+    post-processing, from its stored results.
 
     Requires the run's task history, DAG run index, and (if the run uses fan-in)
     fan-in tracking to not have been expunged by Cleaner age-based cleanup or fan-in

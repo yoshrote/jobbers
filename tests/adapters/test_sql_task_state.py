@@ -98,7 +98,7 @@ async def test_stage_remove_from_queue_removes_from_queue(session_factory):
     state.stage_remove_from_queue(pipe, task)
     await pipe.execute()
     assert await state.task_exists(ULID1)
-    assert await submit.get_next_task(queues={"default"}, pop_timeout=1) is None
+    assert await submit.get_next_task(queues={"default"}) is None
 
 
 # ── stage_save ────────────────────────────────────────────────────────────────
@@ -135,45 +135,6 @@ async def test_stage_init_fan_in_creates_members(session_factory):
     state.stage_init_fan_in(pipe, dag_run_id, fan_in_key, predecessor_ids)
     await pipe.execute()
     assert set(await state.get_fan_in_members(dag_run_id, fan_in_key)) == predecessor_ids
-
-
-# ── clean ─────────────────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_clean_max_queue_age_removes_old_tasks(session_factory):
-    """clean(max_queue_age) removes tasks submitted at or before the cutoff."""
-    state = SQLTaskState(session_factory)
-    submit = SQLTaskSubmit(session_factory)
-    await submit.submit_task(make_task(ULID1, submitted_at=FROZEN_TIME - dt.timedelta(days=2)))
-    await submit.submit_task(make_task(ULID2, submitted_at=FROZEN_TIME))
-    await state.clean(queues={"default"}, now=FROZEN_TIME, max_queue_age=FROZEN_TIME - dt.timedelta(days=1))
-    ids = {t.id for t in await state.get_all_tasks(TaskPagination(queue="default"))}
-    assert ULID1 not in ids
-    assert ULID2 in ids
-
-
-@pytest.mark.asyncio
-async def test_clean_min_queue_age_removes_recent_tasks(session_factory):
-    """clean(min_queue_age) removes tasks submitted at or after the floor."""
-    state = SQLTaskState(session_factory)
-    submit = SQLTaskSubmit(session_factory)
-    await submit.submit_task(make_task(ULID1, submitted_at=FROZEN_TIME - dt.timedelta(days=10)))
-    await submit.submit_task(make_task(ULID2, submitted_at=FROZEN_TIME))
-    await state.clean(queues={"default"}, now=FROZEN_TIME, min_queue_age=FROZEN_TIME - dt.timedelta(days=1))
-    ids = {t.id for t in await state.get_all_tasks(TaskPagination(queue="default"))}
-    assert ULID1 in ids
-    assert ULID2 not in ids
-
-
-@pytest.mark.asyncio
-async def test_clean_noop_when_no_age_params(session_factory):
-    """clean() with no age params is a no-op; all tasks remain."""
-    state = SQLTaskState(session_factory)
-    submit = SQLTaskSubmit(session_factory)
-    await submit.submit_task(make_task())
-    await state.clean(queues={"default"}, now=dt.datetime.now(dt.UTC))
-    assert await state.task_exists(ULID1)
 
 
 # ── close_dag_run_task ────────────────────────────────────────────────────────
@@ -302,21 +263,34 @@ async def test_submit_task_rolls_back_task_queue_write_if_dag_run_registration_f
         assert result.first() is None
 
 
-@pytest.mark.asyncio
-async def test_read_for_watch_closes_session_on_failure(session_factory):
-    """
-    read_for_watch() closes and discards its batch's session if its own SELECT raises.
+class _Killed(BaseException):
+    """Stands in for a cancelled worker task: not an Exception, so no except-Exception runs."""
 
-    Regression test: read_for_watch() calls pipe._get_session() directly, opening a session
-    and beginning a transaction *outside* SQLTransactionBatch.execute()'s own try/finally. If
-    the SELECT itself raised (lock timeout, transient DB error), the exception propagated
-    without ever reaching execute() or its cleanup, leaking a pooled connection.
+
+def _capture_pipes(state, monkeypatch) -> list:
+    pipes: list = []
+    real = state.pipeline
+
+    def _pipeline(*args, **kwargs):
+        pipes.append(real(*args, **kwargs))
+        return pipes[-1]
+
+    monkeypatch.setattr(state, "pipeline", _pipeline)
+    return pipes
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_closes_the_batch_its_caller_opened(session_factory, monkeypatch):
+    """
+    atomic_save_if_status closes the batch its read opened when that read raises.
+
+    The read runs outside SQLTransactionBatch.execute()'s own try/finally, so the caller that
+    opened the batch closes it on every exit, or a pooled connection leaks.
     """
     state = SQLTaskState(session_factory)
     task = make_task(ULID1, submitted_at=FROZEN_TIME)
     await state.save_task(task)
-
-    pipe = state.pipeline(transaction=True)
+    pipes = _capture_pipes(state, monkeypatch)
     original_execute = AsyncSession.execute
 
     async def _failing_execute(self, statement, *args, **kwargs):
@@ -325,6 +299,29 @@ async def test_read_for_watch_closes_session_on_failure(session_factory):
         return await original_execute(self, statement, *args, **kwargs)
 
     with patch.object(AsyncSession, "execute", _failing_execute), pytest.raises(RuntimeError, match="boom"):
-        await state.read_for_watch(pipe, ULID1)
+        await state.atomic_save_if_status(task, task.status, lambda pipe: None)
 
-    assert pipe._session is None
+    assert pipes[0]._session is None
+
+
+@pytest.mark.asyncio
+async def test_a_kill_between_the_reads_and_the_commit_closes_the_batch(session_factory, monkeypatch):
+    """
+    transact_on_records closes the batch when a BaseException lands after its reads.
+
+    A cancelled worker task raises CancelledError, which no ``except Exception`` catches;
+    left open, the session would hold its connection, and on SQLite a read transaction,
+    until garbage collection. The crash-point sweep found it as a later session's BEGIN
+    colliding with the leaked one.
+    """
+    state = SQLTaskState(session_factory)
+    await state.save_task(make_task(ULID1, submitted_at=FROZEN_TIME))
+    pipes = _capture_pipes(state, monkeypatch)
+
+    def _plan(stored, cancelling):
+        raise _Killed
+
+    with pytest.raises(_Killed):
+        await state.transact_on_records([ULID1], _plan)
+
+    assert pipes[0]._session is None

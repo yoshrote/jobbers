@@ -13,7 +13,7 @@ import pytest
 from ulid import ULID
 
 from jobbers.models.queue_config import QueueConfig, RatePeriod
-from jobbers.models.task import Task, TaskPagination
+from jobbers.models.task import Task, TaskAlreadyExistsError, TaskPagination
 from jobbers.models.task_status import TaskStatus
 
 FROZEN_TIME = dt.datetime(2024, 1, 1, tzinfo=dt.UTC)
@@ -54,22 +54,43 @@ async def test_submit_task(task_adapter):
 
 
 @pytest.mark.asyncio
-async def test_submit_task_twice_updates_only(task_adapter):
-    """Submitting the same task ID twice updates the data without duplicating the queue entry."""
+async def test_submitting_an_existing_id_writes_nothing(task_adapter):
+    """A submit is a create: an existing task is left exactly as it is, and the submit raises."""
     state, submit = task_adapter
     task = Task(id=ULID1, name="Initial Task", status="unsubmitted")
     task.set_status(TaskStatus.SUBMITTED)
     await submit.submit_task(task)
 
     updated = Task(id=ULID1, name="Updated Task", status="completed", submitted_at=task.submitted_at)
-    await submit.submit_task(updated)
+    with pytest.raises(TaskAlreadyExistsError):
+        await submit.submit_task(updated)
 
     saved = await state.get_task(ULID1)
     assert saved is not None
-    assert saved.name == "Updated Task"
-    assert saved.status == TaskStatus.COMPLETED
-    assert saved.submitted_at == task.submitted_at
+    assert saved.name == "Initial Task"
+    assert saved.status == TaskStatus.SUBMITTED
     assert len(await state.get_all_tasks(TaskPagination(queue=task.queue))) == 1
+
+
+@pytest.mark.asyncio
+async def test_submitting_an_existing_id_rate_limited_writes_nothing(task_adapter):
+    """The rate-limited submit is a create too, and refuses an existing id before the limit check."""
+    state, submit = task_adapter
+    queue_config = QueueConfig(
+        name="default", rate_numerator=5, rate_denominator=1, rate_period=RatePeriod.MINUTE
+    )
+    now = dt.datetime.now(dt.UTC)
+    assert await submit.submit_rate_limited_task(make_task(task_id=ULID1, submitted_at=now), queue_config)
+    done = make_task(task_id=ULID1, submitted_at=now)
+    done.status = TaskStatus.COMPLETED
+    await state.save_task(done)
+
+    with pytest.raises(TaskAlreadyExistsError):
+        await submit.submit_rate_limited_task(make_task(task_id=ULID1, submitted_at=now), queue_config)
+
+    saved = await state.get_task(ULID1)
+    assert saved is not None
+    assert saved.status == TaskStatus.COMPLETED
 
 
 # ── enqueue ───────────────────────────────────────────────────────────────────
@@ -93,7 +114,7 @@ async def test_enqueue_adds_task_to_queue_after_blob_already_saved(task_adapter)
 
     await submit.enqueue(task)
 
-    popped = await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    popped = await submit.get_next_task(queues={"default"})
     assert popped is not None
     assert popped.id == ULID1
 
@@ -116,8 +137,14 @@ async def test_enqueue_does_not_duplicate_task_blob_write(task_adapter):
 
 
 @pytest.mark.asyncio
-async def test_enqueue_registers_dag_run(task_adapter):
-    """enqueue() registers the task's DAG run, matching submit_task()'s behavior."""
+async def test_enqueue_writes_only_the_queue_entry(task_adapter):
+    """
+    enqueue() adds the queue entry and nothing else: run membership is task-state data.
+
+    It goes with the record, in the task state's transaction (stage_register_dag_run), so a
+    separate queue's after-commit enqueue cannot leave a committed task outside its run, where
+    a DAG cancel's listing would miss it.
+    """
     state, submit = task_adapter
     dag_run_id = ULID.from_str("01JQC31AJP7TSA9X8AEP64XG09")
     task = make_task()
@@ -126,9 +153,8 @@ async def test_enqueue_registers_dag_run(task_adapter):
 
     await submit.enqueue(task)
 
-    run = await state.get_dag_run(dag_run_id)
-    assert run is not None
-    assert ULID1 in run.task_ids
+    assert await state.get_dag_run(dag_run_id) is None
+    assert (await submit.get_next_task(queues={"default"}, pop_timeout=0)).id == ULID1
 
 
 @pytest.mark.asyncio
@@ -151,12 +177,12 @@ async def test_submit_task_dag_run_shared_by_multiple_tasks(task_adapter):
 
 
 @pytest.mark.asyncio
-async def test_enqueue_dag_run_reregistration_is_idempotent(task_adapter):
+async def test_stage_register_dag_run_registers_and_is_idempotent(task_adapter):
     """
-    Re-enqueuing the same task into the same dag_run_id (e.g. a retry re-dispatch) does not error.
+    Staged membership registers the task in its run, and registering it again does not error.
 
-    Exercises the IntegrityError-guarded nested-transaction insert in _register_dag_run's
-    dag_run_pending upsert -- the same (dag_run_id, task_id) pair is registered twice.
+    A retry re-registers the same (dag_run_id, task_id) pair; on SQL that exercises the
+    IntegrityError-guarded insert in _register_dag_run.
     """
     state, submit = task_adapter
     dag_run_id = ULID.from_str("01JQC31AJP7TSA9X8AEP64XG09")
@@ -165,7 +191,9 @@ async def test_enqueue_dag_run_reregistration_is_idempotent(task_adapter):
     await state.save_task(task)
 
     for _ in range(2):
-        await submit.enqueue(task)
+        pipe = state.pipeline(transaction=True)
+        state.stage_register_dag_run(pipe, task)
+        await pipe.execute()
 
     run = await state.get_dag_run(dag_run_id)
     assert run is not None
@@ -181,11 +209,11 @@ async def test_get_next_task_returns_submitted_task(task_adapter):
     state, submit = task_adapter
     await submit.submit_task(make_task())
 
-    result = await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    result = await submit.get_next_task(queues={"default"})
     assert result is not None
     assert result.id == ULID1
 
-    result2 = await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    result2 = await submit.get_next_task(queues={"default"})
     assert result2 is None
 
 
@@ -232,7 +260,12 @@ async def test_submit_rate_limited_task_rejects_when_limit_reached(task_adapter)
 
 @pytest.mark.asyncio
 async def test_submit_rate_limited_task_resubmit_same_id_is_idempotent(task_adapter):
-    """Resubmitting the same task ID inside the window doesn't consume a second capacity slot."""
+    """
+    An id still in the window whose record is gone (cleanup_on) doesn't take a second slot.
+
+    Resubmitting an id whose record exists is refused outright
+    (``test_submitting_an_existing_id_rate_limited_writes_nothing``).
+    """
     state, submit = task_adapter
     queue_config = QueueConfig(
         name="default", rate_numerator=1, rate_denominator=1, rate_period=RatePeriod.MINUTE
@@ -243,6 +276,7 @@ async def test_submit_rate_limited_task_resubmit_same_id_is_idempotent(task_adap
     now = dt.datetime.now(dt.UTC)
     task = make_task(task_id=ULID1, submitted_at=now)
     assert await submit.submit_rate_limited_task(task, queue_config) is True
+    await state.delete_task(task)  # its cleanup_on deleted the record; the window entry stays
 
     resubmit = make_task(task_id=ULID1, submitted_at=now)
     assert await submit.submit_rate_limited_task(resubmit, queue_config) is True
@@ -261,8 +295,8 @@ async def test_submit_rate_limited_task_reused_id_after_window_expiry_respects_c
 
     A task ID whose rate-limit window entry has expired must go through the full
     capacity check again, even though its blob still exists in storage from a much
-    earlier submission (e.g. it ran to completion long ago and is now being
-    resubmitted with the same ID).
+    earlier submission (e.g. it ran to completion long ago, its record was deleted, and
+    it is now being resubmitted with the same ID).
 
     Before the fix, the Redis Lua script used blob existence -- which persists
     indefinitely -- as its "already tracked, skip the check" signal instead of the
@@ -282,6 +316,9 @@ async def test_submit_rate_limited_task_reused_id_after_window_expiry_respects_c
     # unconditionally resets submitted_at to real "now" for the SUBMITTED case.
     old_task = make_task(task_id=ULID1, submitted_at=FROZEN_TIME)
     assert await submit.submit_rate_limited_task(old_task, queue_config) is True
+    # Long finished and deleted (cleanup_on): an id whose record still exists is refused
+    # outright, as test_submitting_an_existing_id_rate_limited_writes_nothing shows.
+    await state.delete_task(old_task)
 
     # A different task now consumes the queue's only current capacity slot.
     now = dt.datetime.now(dt.UTC)
@@ -313,3 +350,78 @@ async def test_clean_rate_limiter_removes_expired_entries(task_adapter):
 
     tasks_in_queue = await state.get_all_tasks(TaskPagination(queue="default"))
     assert len(tasks_in_queue) == 1
+
+
+# ── get_unqueued_submitted_tasks (a task popped by a worker that never claimed it) ──
+
+
+def _unclaimed_task(task_id: ULID) -> Task:
+    task = Task(id=task_id, name="my_task", version=1, queue="default", status=TaskStatus.SUBMITTED)
+    task.submitted_at = FROZEN_TIME
+    return task
+
+
+async def _unclaimed_ids(state) -> list[ULID]:
+    cutoff = FROZEN_TIME + dt.timedelta(seconds=1)
+    return sorted(t.id for t in await state.get_unqueued_submitted_tasks({"default"}, cutoff))
+
+
+@pytest.mark.asyncio
+async def test_a_popped_unclaimed_task_is_found_and_a_queued_one_is_not(task_adapter):
+    state, submit = task_adapter
+    await submit.submit_task(_unclaimed_task(ULID1))
+    assert await _unclaimed_ids(state) == []  # queued
+
+    assert (await submit.get_next_task(queues={"default"})).id == ULID1
+    assert await _unclaimed_ids(state) == [ULID1]
+
+
+@pytest.mark.asyncio
+async def test_a_popped_rate_limited_submission_is_found(task_adapter):
+    """The rate-limited submit path keeps the same record of SUBMITTED tasks as the plain one."""
+    state, submit = task_adapter
+    assert await submit.submit_rate_limited_task(_unclaimed_task(ULID1), _rate_limited_queue())
+    await submit.get_next_task(queues={"default"})
+    assert await _unclaimed_ids(state) == [ULID1]
+
+
+@pytest.mark.asyncio
+async def test_a_claimed_or_cancelled_task_is_not_found(task_adapter):
+    state, submit = task_adapter
+    for task_id in (ULID1, ULID2):
+        await submit.submit_task(_unclaimed_task(task_id))
+        await submit.get_next_task(queues={"default"})
+    started = await state.get_task(ULID1)
+    started.set_status(TaskStatus.STARTED)
+    await state.save_task(started)
+    cancelled = await state.get_task(ULID2)
+    cancelled.set_status(TaskStatus.CANCELLED)
+    await state.save_task(cancelled)
+
+    assert await _unclaimed_ids(state) == []
+
+
+@pytest.mark.asyncio
+async def test_an_unclaimed_task_submitted_after_the_cutoff_is_not_found(task_adapter):
+    state, submit = task_adapter
+    await submit.submit_task(_unclaimed_task(ULID1))
+    await submit.get_next_task(queues={"default"})
+    assert await state.get_unqueued_submitted_tasks({"default"}, FROZEN_TIME) == []
+
+
+@pytest.mark.asyncio
+async def test_an_unclaimed_task_requeued_is_no_longer_found(task_adapter):
+    state, submit = task_adapter
+    await submit.submit_task(_unclaimed_task(ULID1))
+    await submit.get_next_task(queues={"default"})
+    await submit.enqueue(await state.get_task(ULID1))
+    assert await _unclaimed_ids(state) == []
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_unclaimed_task_is_not_found(task_adapter):
+    state, submit = task_adapter
+    await submit.submit_task(_unclaimed_task(ULID1))
+    await submit.get_next_task(queues={"default"})
+    await state.delete_task(await state.get_task(ULID1))
+    assert await _unclaimed_ids(state) == []

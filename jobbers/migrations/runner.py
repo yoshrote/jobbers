@@ -7,12 +7,19 @@ import os
 from typing import TYPE_CHECKING
 
 import redis.asyncio as redis
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy import inspect
+from sqlalchemy.schema import CreateColumn
 
 from jobbers.migrations.schema import TABLE_GROUPS, metadata
+from jobbers.utils.sql_engine import create_sql_engine
 
 if TYPE_CHECKING:
-    from sqlalchemy import Table
+    from sqlalchemy import Connection, Table
+    from sqlalchemy.ext.asyncio import AsyncEngine
+
+
+class SchemaMismatchError(RuntimeError):
+    """The database has a table this release cannot bring up to date by adding to it."""
 
 
 async def run_migrations(
@@ -20,7 +27,13 @@ async def run_migrations(
     features: set[str] | None = None,
 ) -> None:
     """
-    Create tables and indexes (idempotent — safe to call on an existing database).
+    Create tables and indexes, and bring existing tables up to date (idempotent).
+
+    ``create_all`` creates a missing table but never changes an existing one, so after it
+    runs, ``_upgrade_existing_tables`` adds whatever an existing table lacks: columns this
+    release added (each is nullable or has a server default, so existing rows get a value)
+    and indexes. Anything it cannot fix by adding raises ``SchemaMismatchError`` before
+    changing anything; see that function for what counts.
 
     ``features`` controls which table groups are created:
 
@@ -36,7 +49,64 @@ async def run_migrations(
     else:
         tables = [t for f in features for t in TABLE_GROUPS.get(f, [])]
     async with engine.begin() as conn:
+        await conn.run_sync(lambda c: _upgrade_existing_tables(c, tables))
         await conn.run_sync(lambda c: metadata.create_all(c, tables=tables))
+
+
+def _upgrade_existing_tables(conn: Connection, tables: list[Table] | None) -> None:
+    """
+    Add the columns and indexes an existing table lacks, or refuse with what is wrong.
+
+    Refused, before anything is changed:
+
+    - a missing column that is NOT NULL with no server default: existing rows would have
+      no value for it;
+    - a column the schema no longer has that is NOT NULL with no default: every insert,
+      which does not name it, would fail.
+
+    Column types are not compared (reflected types differ from declared ones by dialect),
+    and a column the schema no longer has that is nullable or has a default is left
+    alone: inserts don't need it, and dropping data is not this function's call.
+    """
+    inspector = inspect(conn)
+    problems: list[str] = []
+    to_add: list[tuple[Table, list[str]]] = []
+    for table in tables if tables is not None else list(metadata.sorted_tables):
+        if not inspector.has_table(table.name):
+            continue  # create_all creates it whole
+        existing = {c["name"]: c for c in inspector.get_columns(table.name)}
+        adds: list[str] = []
+        for column in table.columns:
+            if column.name in existing:
+                continue
+            if not column.nullable and column.server_default is None:
+                problems.append(
+                    f"{table.name}.{column.name} is missing and is NOT NULL with no server default"
+                )
+            else:
+                adds.append(column.name)
+        for name, info in existing.items():
+            if name not in table.c and not info["nullable"] and info.get("default") is None:
+                problems.append(
+                    f"{table.name}.{name} is no longer in the schema but is NOT NULL with no default"
+                )
+        if adds:
+            to_add.append((table, adds))
+    if problems:
+        raise SchemaMismatchError(
+            "The database schema cannot be upgraded in place; recreate the database or fix these by hand: "
+            + "; ".join(problems)
+        )
+    for table, adds in to_add:
+        for name in adds:
+            ddl = CreateColumn(table.c[name]).compile(dialect=conn.dialect)
+            conn.exec_driver_sql(
+                f"ALTER TABLE {conn.dialect.identifier_preparer.format_table(table)} ADD COLUMN {ddl}"
+            )
+    for table in tables if tables is not None else list(metadata.sorted_tables):
+        if inspector.has_table(table.name):
+            for index in table.indexes:
+                index.create(conn, checkfirst=True)
 
 
 async def ensure_redis_json_routing_indexes(redis_url: str) -> None:
@@ -59,7 +129,7 @@ async def run_cli() -> None:
     from jobbers.db import needed_sql_features
 
     db_path = os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
-    engine = create_async_engine(db_path)
+    engine = create_sql_engine(db_path)
     try:
         await run_migrations(engine, features=needed_sql_features())
     finally:

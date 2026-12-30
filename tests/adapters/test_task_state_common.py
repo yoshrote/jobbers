@@ -11,15 +11,18 @@ targets a ``TaskStateProtocol`` method on ``state``.
 """
 
 import datetime as dt
+from types import SimpleNamespace
 
 import pytest
 from ulid import ULID
 
 from jobbers.adapters.redis import RedisTaskState
-from jobbers.adapters.redis_json import RedisJSONTaskState
-from jobbers.models.dag import DAGRunPagination, DagRunStatus
+from jobbers.models.dag import DAGRunPagination, DagRunStatus, FanoutInit, FanoutInstance, ScopeCloseResult
 from jobbers.models.task import PaginationOrder, Task, TaskPagination
+from jobbers.models.task_config import DeadLetterPolicy
 from jobbers.models.task_status import TaskStatus
+from jobbers.protocols import AtomicDagRunProtocol
+from jobbers.state_manager import StateManager
 
 FROZEN_TIME = dt.datetime(2024, 1, 1, tzinfo=dt.UTC)
 ULID1 = ULID.from_str("01JQC31AJP7TSA9X8AEP64XG01")
@@ -40,6 +43,114 @@ def make_task(
     task = Task(id=task_id, name=name, version=version, queue=queue, status=status)
     task.submitted_at = submitted_at
     return task
+
+
+# ── fields copied from TaskConfig ─────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("interval", "policy"),
+    [(dt.timedelta(minutes=5, seconds=30), DeadLetterPolicy.SAVE), (None, DeadLetterPolicy.NONE)],
+)
+async def test_cleaner_fields_round_trip(task_adapter, interval, policy):
+    """max_heartbeat_interval and dead_letter_policy survive storage: the Cleaner reads them back."""
+    state, _ = task_adapter
+    task = make_task(ULID1, status=TaskStatus.STARTED)
+    task.max_heartbeat_interval = interval
+    task.dead_letter_policy = policy
+    await state.save_task(task)
+    loaded = await state.get_task(ULID1)
+    assert loaded is not None
+    assert loaded.max_heartbeat_interval == interval
+    assert loaded.dead_letter_policy == policy
+
+
+@pytest.mark.asyncio
+async def test_continuation_fields_round_trip(task_adapter):
+    """continuation_pending and pending_fanout survive storage: a redo reads them back."""
+    from jobbers.models.dag import DAGNode, DynamicFanOut, StoredFanOut
+
+    state, _ = task_adapter
+    arm = DAGNode("leaf", parameters={"i": 0})
+    arm.then(DAGNode("after"))
+    collector = DAGNode("collect")
+    stored = StoredFanOut.from_fanout(DynamicFanOut(arms=[arm], collector=collector, fan_in_ttl=60))
+    task = make_task(ULID1, status=TaskStatus.CONTINUATION_FAILED)
+    task.continuation_pending = True
+    task.pending_fanout = stored
+    await state.save_task(task)
+
+    loaded = await state.get_task(ULID1)
+    assert loaded is not None
+    assert loaded.status == TaskStatus.CONTINUATION_FAILED
+    assert loaded.continuation_pending is True
+    assert loaded.pending_fanout == stored
+
+    loaded.continuation_pending = False
+    loaded.pending_fanout = None
+    await state.save_task(loaded)
+    cleared = await state.get_task(ULID1)
+    assert cleared is not None
+    assert cleared.continuation_pending is False
+    assert cleared.pending_fanout is None
+
+
+# ── transact_on_records ───────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_transact_on_records_gives_plan_the_stored_records_and_commits_what_it_stages(task_adapter):
+    """``plan`` sees each record (None if absent), in order; what it stages commits together."""
+    state, _ = task_adapter
+    await state.save_task(make_task(ULID2, status=TaskStatus.COMPLETED))
+    seen: list[list[Task | None]] = []
+
+    def plan(stored: list[Task | None], cancelling: frozenset[ULID]):
+        seen.append(stored)
+
+        async def stage(pipe) -> None:
+            state.stage_save(pipe, make_task(ULID1, status=TaskStatus.UNSUBMITTED))
+            state.stage_save(pipe, make_task(ULID3, status=TaskStatus.UNSUBMITTED))
+
+        return stage
+
+    assert await state.transact_on_records([ULID1, ULID2], plan) is True
+
+    assert [None if t is None else t.status for t in seen[-1]] == [None, TaskStatus.COMPLETED]
+    assert (await state.get_task(ULID1)) is not None
+    assert (await state.get_task(ULID3)) is not None
+
+
+@pytest.mark.asyncio
+async def test_transact_on_records_writes_nothing_when_plan_declines(task_adapter):
+    """A plan that returns None commits nothing and the call reports it."""
+    state, _ = task_adapter
+
+    assert await state.transact_on_records([ULID1], lambda stored, cancelling: None) is False
+    assert await state.get_task(ULID1) is None
+
+
+@pytest.mark.asyncio
+async def test_staged_scope_registration_commits_with_the_records(task_adapter):
+    """``stage_register_scope_tasks`` registers members pending in the same transaction."""
+    state, _ = task_adapter
+    dag_run_id, scope_id = ULID(), ULID()
+    member = make_task(ULID1, status=TaskStatus.UNSUBMITTED)
+
+    def plan(stored: list[Task | None], cancelling: frozenset[ULID]):
+        async def stage(pipe) -> None:
+            await state.stage_register_scope_tasks(pipe, dag_run_id, scope_id, [ULID1], registrant=ULID2)
+            state.stage_save(pipe, member)
+
+        return stage
+
+    assert await state.transact_on_records([ULID1], plan, runs=[dag_run_id]) is True
+
+    # Registered pending: its close finds it a member, and the registrant's mark means
+    # the registrant is not reported as a terminal when it closes.
+    closed = await state.close_scope_task(dag_run_id, scope_id, ULID1, terminal_id=ULID1)
+    assert closed.remaining == 0
 
 
 # ── get_all_tasks ─────────────────────────────────────────────────────────────
@@ -316,6 +427,89 @@ async def test_task_exists(task_adapter):
     )
     assert await state.task_exists(ULID1) is True
     assert await state.task_exists(ULID2) is False
+
+
+@pytest.mark.asyncio
+async def test_transact_on_records_gives_plan_the_runs_being_cancelled(task_adapter):
+    """``plan`` sees which of *runs* are marked cancelling, read under the same guard."""
+    state, submit = task_adapter
+    cancelling_run, other_run = ULID(), ULID()
+    for task_id, run in ((ULID2, cancelling_run), (ULID3, other_run)):
+        task = make_task(task_id)
+        task.dag_run_id = run
+        await submit.submit_task(task)
+    await state.mark_dag_run_cancelling(cancelling_run)
+    seen: list[frozenset[ULID]] = []
+
+    def plan(stored: list[Task | None], cancelling: frozenset[ULID]):
+        seen.append(cancelling)
+        return None
+
+    await state.transact_on_records([ULID1], plan, runs=[cancelling_run, other_run])
+
+    assert seen[-1] == frozenset([cancelling_run])
+
+
+# ── a record write never carries the heartbeat ────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True], ids=["insert", "update"])
+async def test_a_record_write_never_creates_a_heartbeat(task_adapter, existing):
+    """
+    The heartbeat is the lease, written only by the claim and the beats.
+
+    A record written with ``heartbeat_at`` set (a DLQ copy, an older read of the task, a
+    retry carrying its last attempt's beat) must not create or move it, whether the
+    write creates the record or updates it, and no read, the listing included, may
+    report the record's copy.
+    """
+    state, submit = task_adapter
+    task = make_task(ULID1, status=TaskStatus.SUBMITTED)
+    if existing:
+        await submit.submit_task(task)
+        task.heartbeat_at = FROZEN_TIME
+        await state.save_task(task)
+    else:
+        task.heartbeat_at = FROZEN_TIME
+        await submit.submit_task(task)
+
+    loaded = await state.get_task(ULID1)
+    assert loaded is not None
+    assert loaded.heartbeat_at is None
+    assert await state.get_active_tasks({"default"}) == []
+    (listed,) = await state.get_all_tasks(TaskPagination(queue="default"))
+    assert listed.heartbeat_at is None
+    (bulk,) = await state.get_tasks_bulk([ULID1])
+    assert bulk is not None
+    assert bulk.heartbeat_at is None
+
+
+@pytest.mark.asyncio
+async def test_a_saved_record_never_creates_a_heartbeat(task_adapter):
+    """The plain record write: a record created with ``heartbeat_at`` set holds no lease."""
+    state, _ = task_adapter
+    task = make_task(ULID1, status=TaskStatus.STARTED)
+    task.heartbeat_at = FROZEN_TIME
+    await state.save_task(task)
+
+    loaded = await state.get_task(ULID1)
+    assert loaded is not None
+    assert loaded.heartbeat_at is None
+    assert await state.get_active_tasks({"default"}) == []
+
+
+@pytest.mark.asyncio
+async def test_the_listing_reports_the_live_heartbeat(task_adapter):
+    """``get_all_tasks`` shows the lease, like ``get_task``."""
+    state, submit = task_adapter
+    task = make_task(ULID1, status=TaskStatus.SUBMITTED)
+    await submit.submit_task(task)
+    task.heartbeat_at = FROZEN_TIME
+    await state.update_task_heartbeat(task)
+
+    (listed,) = await state.get_all_tasks(TaskPagination(queue="default"))
+    assert listed.heartbeat_at == FROZEN_TIME
 
 
 # ── update_task_heartbeat ─────────────────────────────────────────────────────
@@ -740,44 +934,8 @@ async def test_stage_remove_heartbeat_removes_from_stale_detection(task_adapter)
     assert not any(t.id == ULID1 for t in stale)
 
 
-@pytest.mark.asyncio
-async def test_atomic_dispatch_scheduled_transitions_to_submitted(task_adapter):
-    """atomic_dispatch_scheduled returns True and sets the task to SUBMITTED."""
-    state, submit = task_adapter
-    task = make_task(status=TaskStatus.SCHEDULED)
-    await state.save_task(task)
-    dispatched = await state.atomic_dispatch_scheduled(task, lambda _pipe: None)
-    assert dispatched is True
-    saved = await state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.SUBMITTED
-
-
-@pytest.mark.asyncio
-async def test_atomic_dispatch_scheduled_returns_false_for_cancelled(task_adapter):
-    """atomic_dispatch_scheduled returns False without modifying a CANCELLED task."""
-    state, submit = task_adapter
-    task = make_task(status=TaskStatus.CANCELLED)
-    await state.save_task(task)
-    dispatched = await state.atomic_dispatch_scheduled(task, lambda _pipe: None)
-    assert dispatched is False
-    saved = await state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.CANCELLED
-
-
-@pytest.mark.asyncio
-async def test_atomic_dispatch_scheduled_returns_false_when_missing(task_adapter):
-    """atomic_dispatch_scheduled returns False when the task does not exist."""
-    state, _ = task_adapter
-    task = make_task(status=TaskStatus.SCHEDULED)
-    # do not save — task is absent
-    dispatched = await state.atomic_dispatch_scheduled(task, lambda _pipe: None)
-    assert dispatched is False
-
-
 # ── atomic_save_if_status ────────────────────────────────────────────────────
-# This is what the Cleaner's stale-task sweep (StateManager._mark_task_stale)
+# This is what the Cleaner's stale-task sweep (Cleaner._mark_task_stale)
 # calls to CAS-guard a STALLED write -- plus an optional DLQ add -- against a
 # live worker's own CAS-guarded write landing first. No common contract test
 # exercised it before, on any backend.
@@ -1009,19 +1167,260 @@ async def test_get_dag_run_task_ids_are_chronologically_ordered(task_adapter):
 
 
 # ── clean_dag_runs ────────────────────────────────────────────────────────────
+#
+# A run is kept, however old, while any task still pending in it is active
+# (SUBMITTED / STARTED / SCHEDULED). The run's stored status is not consulted: a
+# partial_failure or cancelling run can still have branches in flight.
+
+RUN = ULID5
+
+
+async def _submit_old(submit, task_id: ULID, dag_run_id: ULID = RUN) -> Task:
+    """Submit a DAG task 10 days before FROZEN_TIME: SUBMITTED and pending in its run."""
+    task = make_task(task_id, submitted_at=FROZEN_TIME - dt.timedelta(days=10))
+    task.dag_run_id = dag_run_id
+    await submit.submit_task(task)
+    return task
+
+
+async def _settle(
+    state, task: Task, status: TaskStatus, completed_at: dt.datetime = FROZEN_TIME - dt.timedelta(days=9)
+) -> None:
+    """Move *task* to *status* the way finalize_dag_run_task would: stuck tasks stay pending."""
+    task.set_status(status)
+    task.completed_at = completed_at
+    await state.save_task(task)
+    if status in TaskStatus.stuck_statuses():
+        await state.record_dag_run_task_terminal(task.dag_run_id, task.id, "failed")
+    else:
+        await state.record_dag_run_task_terminal(task.dag_run_id, task.id, "completed")
+        await state.close_dag_run_task(task.dag_run_id, task.id)
+
+
+async def _run_count(state) -> int:
+    _, total = await state.get_dag_runs(DAGRunPagination())
+    return total
 
 
 @pytest.mark.asyncio
-async def test_clean_dag_runs_removes_old_entries(task_adapter):
-    """clean_dag_runs removes DAG run entries older than max_age."""
+async def test_clean_dag_runs_removes_old_finished_run(task_adapter):
+    """A run whose every task completed and closed is removed once older than max_age."""
     state, submit = task_adapter
-    old_task = make_task(submitted_at=FROZEN_TIME - dt.timedelta(days=10))
-    old_task.dag_run_id = ULID1
-    await submit.submit_task(old_task)
+    task = await _submit_old(submit, ULID1)
+    await _settle(state, task, TaskStatus.COMPLETED)
     await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
     runs, total = await state.get_dag_runs(DAGRunPagination())
     assert total == 0
     assert runs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [TaskStatus.SUBMITTED, TaskStatus.STARTED, TaskStatus.SCHEDULED])
+async def test_clean_dag_runs_keeps_old_run_with_active_task(task_adapter, status):
+    """A run with an active pending task is kept however old: its tracking has no other expiry."""
+    state, submit = task_adapter
+    task = await _submit_old(submit, ULID1)
+    if status is not TaskStatus.SUBMITTED:
+        task.set_status(status)
+        await state.save_task(task)
+    await state.init_fan_in(RUN, "fan-in:in-progress", {ULID2})
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 1
+    assert await state.get_fan_in_members(RUN, "fan-in:in-progress") == [ULID2]
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_keeps_failed_run_with_branch_still_running(task_adapter):
+    """
+    A recorded failure doesn't release a run whose other branches are still in flight.
+
+    Regression: the sweep used to keep only runs whose stored status was ``running``, so
+    a ``partial_failure`` run lost its tracking mid-flight once it aged past max_age.
+    """
+    state, submit = task_adapter
+    failed = await _submit_old(submit, ULID1)
+    await _submit_old(submit, ULID2)  # the sibling branch, still SUBMITTED
+    await _settle(state, failed, TaskStatus.FAILED)
+    await state.init_fan_in(RUN, "fan-in:sibling", {ULID2, ULID3})
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 1
+    assert sorted(await state.get_fan_in_members(RUN, "fan-in:sibling")) == [ULID2, ULID3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", sorted(TaskStatus.stuck_statuses()))
+async def test_clean_dag_runs_removes_old_run_with_only_stuck_tasks(task_adapter, status):
+    """A run whose pending tasks are all stuck is waiting on an operator, so it ages out."""
+    state, submit = task_adapter
+    stuck = await _submit_old(submit, ULID1)
+    done = await _submit_old(submit, ULID2)
+    await _settle(state, done, TaskStatus.COMPLETED)
+    await _settle(state, stuck, status)
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 0
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_ignores_unsubmitted_collector(task_adapter):
+    """
+    A pre-saved, still-UNSUBMITTED collector doesn't hold a run whose arms are all stuck.
+
+    It is pending in the run from the moment its fan-out dispatches; counting it as in
+    flight would keep a failed fan-out forever.
+    """
+    state, submit = task_adapter
+    arm = await _submit_old(submit, ULID1)
+    await _settle(state, arm, TaskStatus.FAILED)
+    collector = make_task(ULID2, status=TaskStatus.UNSUBMITTED)
+    collector.dag_run_id = RUN
+    await state.save_task(collector)
+    await state.register_dag_run_task(RUN, ULID2, closed=False)
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 0
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_ignores_pending_id_without_task(task_adapter):
+    """A pending id whose task record is gone can't be in flight, so it doesn't hold the run."""
+    state, submit = task_adapter
+    stuck = await _submit_old(submit, ULID1)
+    await _settle(state, stuck, TaskStatus.STALLED)
+    await state.register_dag_run_task(RUN, ULID3, closed=False)  # never saved
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 0
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_keeps_cancelling_run_until_tasks_settle(task_adapter):
+    """A cancellation request alone doesn't release a run: its tasks may still be running."""
+    state, submit = task_adapter
+    task = await _submit_old(submit, ULID1)
+    await state.mark_dag_run_cancelling(RUN)
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 1
+
+    await _settle(state, task, TaskStatus.CANCELLED)
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 0
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_include_in_progress_removes_active_run(task_adapter):
+    """include_in_progress (developer environments) sweeps on age alone."""
+    state, submit = task_adapter
+    await _submit_old(submit, ULID1)
+    await state.init_fan_in(RUN, "fan-in:dev", {ULID2})
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7), include_in_progress=True)
+    assert await _run_count(state) == 0
+    assert await state.get_fan_in_members(RUN, "fan-in:dev") == []
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_include_in_progress_still_respects_age(task_adapter):
+    """include_in_progress drops the in-flight guard, not the age cutoff."""
+    state, submit = task_adapter
+    recent = make_task(ULID1, submitted_at=FROZEN_TIME - dt.timedelta(hours=1))
+    recent.dag_run_id = RUN
+    await submit.submit_task(recent)
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7), include_in_progress=True)
+    assert await _run_count(state) == 1
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_removes_fan_in_tracking(task_adapter):
+    """Fan-in sets go with their run: the Cleaner, not a TTL, is what removes them."""
+    state, submit = task_adapter
+    task = await _submit_old(submit, ULID1)
+    await state.init_fan_in(RUN, "fan-in:swept", {ULID2})
+    await _settle(state, task, TaskStatus.COMPLETED)
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await state.get_fan_in_members(RUN, "fan-in:swept") == []
+    assert await state.fan_in_complete(RUN, "fan-in:swept", ULID2) == -1
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_waits_max_age_after_the_last_task_finished(task_adapter):
+    """
+    An old run is kept until max_age has passed since its last task finished.
+
+    The run's age comes from submission, so without this a long run would lose its
+    records the moment it went idle, and a failed run's resume window would start at
+    submission instead of at the failure.
+    """
+    state, submit = task_adapter
+    early = await _submit_old(submit, ULID1)
+    late = await _submit_old(submit, ULID2)
+    await _settle(state, early, TaskStatus.COMPLETED)
+    await _settle(state, late, TaskStatus.FAILED, completed_at=FROZEN_TIME - dt.timedelta(days=1))
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+    assert await _run_count(state) == 1
+
+    await state.clean_dag_runs(FROZEN_TIME + dt.timedelta(days=7), dt.timedelta(days=7))
+    assert await _run_count(state) == 0
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_deletes_the_runs_task_records(task_adapter):
+    """A swept run takes its tasks' records with it; a standalone task is left to clean_terminal_tasks."""
+    state, submit = task_adapter
+    done = await _submit_old(submit, ULID1)
+    stuck = await _submit_old(submit, ULID2)
+    await _settle(state, done, TaskStatus.COMPLETED)
+    await _settle(state, stuck, TaskStatus.FAILED)
+    standalone = make_task(ULID3, status=TaskStatus.COMPLETED)
+    standalone.completed_at = FROZEN_TIME - dt.timedelta(days=9)
+    await state.save_task(standalone)
+
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+
+    assert await state.get_task(ULID1) is None
+    assert await state.get_task(ULID2) is None
+    assert await state.get_task(ULID3) is not None
+
+
+@pytest.mark.asyncio
+async def test_clean_dag_runs_deletes_an_unreleased_collectors_record(task_adapter):
+    """
+    A collector saved when its fan-out dispatched, but never submitted, goes with its run.
+
+    It is in neither of the run's task sets until it is submitted; the sweep finds it
+    through the run's fan-outs, whose ids are their collectors' ids.
+    """
+    state, submit = task_adapter
+    arm = await _submit_old(submit, ULID1)
+    await state.init_fanout(RUN, _fanout(ULID2, (ULID(), 0, ULID1)))
+    collector = make_task(ULID2, status=TaskStatus.UNSUBMITTED)
+    collector.dag_run_id = RUN
+    await state.save_task(collector)
+    await _settle(state, arm, TaskStatus.FAILED)  # the arm never closes; the collector never runs
+
+    await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
+
+    assert await _run_count(state) == 0
+    assert await state.get_task(ULID1) is None
+    assert await state.get_task(ULID2) is None
+
+
+@pytest.mark.asyncio
+async def test_clean_terminal_tasks_skips_dag_tasks(task_adapter):
+    """
+    clean_terminal_tasks leaves DAG tasks to clean_dag_runs.
+
+    Deleting them by their own age could take a parent's results before a join read
+    them, or a stuck task before its run was resumed.
+    """
+    state, submit = task_adapter
+    parent = await _submit_old(submit, ULID1)
+    await _settle(state, parent, TaskStatus.COMPLETED)
+    await _submit_old(submit, ULID2)  # the join, still waiting
+    standalone = make_task(ULID3, status=TaskStatus.COMPLETED)
+    standalone.completed_at = FROZEN_TIME - dt.timedelta(days=9)
+    await state.save_task(standalone)
+
+    await state.clean_terminal_tasks(FROZEN_TIME, dt.timedelta(days=7))
+
+    assert await state.get_task(ULID1) is not None
+    assert await state.get_task(ULID3) is None
 
 
 @pytest.mark.asyncio
@@ -1111,7 +1510,7 @@ async def test_record_dag_run_task_terminal_failed_only_yields_failed(task_adapt
     task.dag_run_id = ULID1
     await submit.submit_task(task)
 
-    await state.record_dag_run_task_terminal(ULID1, "failed")
+    await state.record_dag_run_task_terminal(ULID1, task.id, "failed")
 
     detail = await state.get_dag_run(ULID1)
     assert detail is not None
@@ -1126,47 +1525,12 @@ async def test_record_dag_run_task_terminal_failed_then_completed_yields_partial
     task.dag_run_id = ULID1
     await submit.submit_task(task)
 
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.record_dag_run_task_terminal(ULID1, "completed")
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+    await state.record_dag_run_task_terminal(ULID1, ULID3, "completed")
 
     detail = await state.get_dag_run(ULID1)
     assert detail is not None
     assert detail.status == DagRunStatus.PARTIAL_FAILURE
-
-
-@pytest.mark.asyncio
-async def test_mark_dag_run_complete_sets_complete_when_failed_count_zero(task_adapter):
-    """mark_dag_run_complete sets status='complete' when the run has never recorded a failure."""
-    state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
-
-    await state.record_dag_run_task_terminal(ULID1, "completed")
-    await state.mark_dag_run_complete(ULID1)
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.COMPLETE
-
-
-@pytest.mark.asyncio
-async def test_mark_dag_run_complete_noop_when_failed_count_nonzero(task_adapter):
-    """mark_dag_run_complete does not overwrite a failed/partial_failure status."""
-    state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
-
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.mark_dag_run_complete(ULID1)
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.FAILED
-
-
-# ── mark_dag_run_cancelling / is_dag_run_cancelling ────────────────────────────
 
 
 @pytest.mark.asyncio
@@ -1219,7 +1583,7 @@ async def test_get_dag_run_status_cancelling_while_tasks_still_pending(task_adap
     await submit.submit_task(task_b)
 
     await state.mark_dag_run_cancelling(ULID1)
-    await state.record_dag_run_task_terminal(ULID1, "completed")  # only 1 of 2 tasks settled
+    await state.record_dag_run_task_terminal(ULID1, task_a.id, "completed")  # only 1 of 2 tasks settled
 
     detail = await state.get_dag_run(ULID1)
     assert detail is not None
@@ -1238,8 +1602,8 @@ async def test_get_dag_run_status_cancelled_once_all_tasks_settled(task_adapter)
     await submit.submit_task(task_b)
 
     await state.mark_dag_run_cancelling(ULID1)
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.record_dag_run_task_terminal(ULID1, "failed")
+    await state.record_dag_run_task_terminal(ULID1, task_a.id, "failed")
+    await state.record_dag_run_task_terminal(ULID1, task_b.id, "failed")
 
     detail = await state.get_dag_run(ULID1)
     assert detail is not None
@@ -1257,7 +1621,7 @@ async def test_get_dag_runs_list_shows_cancelling_once_requested(task_adapter):
     await state.mark_dag_run_cancelling(ULID1)
     # Even a fully-settled run shows CANCELLING in the cheap list view -- only
     # get_dag_run distinguishes CANCELLED (see module docstring / design doc).
-    await state.record_dag_run_task_terminal(ULID1, "completed")
+    await state.record_dag_run_task_terminal(ULID1, task.id, "completed")
 
     runs, _ = await state.get_dag_runs(DAGRunPagination())
     assert runs[0].status == DagRunStatus.CANCELLING
@@ -1293,116 +1657,119 @@ async def test_clear_dag_run_cancellation_noop_when_not_cancelling(task_adapter)
     assert await state.is_dag_run_cancelling(ULID1) is False
 
 
-# ── reconcile_dag_run_task_retry ────────────────────────────────────────────────
+# ── per-task outcomes: idempotent records, forget ───────────────────────────────
 
 
-@pytest.mark.asyncio
-async def test_reconcile_dag_run_task_retry_decrements_failed_count(task_adapter):
-    """reconcile_dag_run_task_retry undoes exactly one prior 'failed' record."""
-    state, submit = task_adapter
+async def _run_status(state) -> DagRunStatus:
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    return detail.status
+
+
+async def _outcome_run(submit) -> None:
     task = make_task(submitted_at=FROZEN_TIME)
     task.dag_run_id = ULID1
     await submit.submit_task(task)
 
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.reconcile_dag_run_task_retry(ULID1)
 
-    # One of the two failures was undone: status stays 'failed' (still one left),
-    # but a further reconcile + a completion should now be able to reach 'complete'.
-    await state.reconcile_dag_run_task_retry(ULID1)
-    await state.mark_dag_run_complete(ULID1)
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.COMPLETE
+async def _close_pending(state) -> None:
+    """Close the run's one pending task (``_outcome_run``'s): the run completes iff no failure counts."""
+    await state.close_dag_run_task(ULID1, ULID1)
 
 
 @pytest.mark.asyncio
-async def test_reconcile_dag_run_task_retry_floors_at_zero(task_adapter):
-    """reconcile_dag_run_task_retry never takes the failed counter below zero."""
+async def test_recording_a_tasks_outcome_twice_counts_it_once(task_adapter):
+    """A task's failure recorded twice (its worker and the Cleaner) is still one failure."""
     state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
+    await _outcome_run(submit)
+
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+    await state.forget_dag_run_task_outcomes(ULID1, [ULID2])
+    await _close_pending(state)
+
+    assert await _run_status(state) == DagRunStatus.COMPLETE
+
+
+@pytest.mark.asyncio
+async def test_a_tasks_later_outcome_replaces_its_earlier_one(task_adapter):
+    """A task that failed and then completed (a retry) counts only as completed."""
+    state, submit = task_adapter
+    await _outcome_run(submit)
+
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "completed")
+    assert await _run_status(state) == DagRunStatus.RUNNING
+
+    await _close_pending(state)
+    assert await _run_status(state) == DagRunStatus.COMPLETE
+
+
+@pytest.mark.asyncio
+async def test_forget_drops_only_the_named_tasks_outcomes(task_adapter):
+    """Forgetting one task's failure leaves another's standing."""
+    state, submit = task_adapter
+    await _outcome_run(submit)
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+    await state.record_dag_run_task_terminal(ULID1, ULID3, "failed")
+
+    await state.forget_dag_run_task_outcomes(ULID1, [ULID2])
+    await _close_pending(state)  # ULID3's failure still counts: the close does not complete it
+    assert await _run_status(state) == DagRunStatus.FAILED
+
+    await state.forget_dag_run_task_outcomes(ULID1, [ULID3])
+    assert await _run_status(state) == DagRunStatus.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_forget_without_an_outcome_is_a_noop(task_adapter):
+    """Forgetting a task that never had an outcome changes nothing."""
+    state, submit = task_adapter
+    await _outcome_run(submit)
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+
+    await state.forget_dag_run_task_outcomes(ULID1, [ULID3])
+    assert await _run_status(state) == DagRunStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_forget_noop_when_run_missing(task_adapter):
+    """forget_dag_run_task_outcomes on an unknown dag_run_id does not raise."""
+    state, _ = task_adapter
+    await state.forget_dag_run_task_outcomes(ULID(), [ULID2])
+
+
+@pytest.mark.asyncio
+async def test_forget_recomputes_partial_failure_back_to_running(task_adapter):
+    """After forgetting the only failure, a run with a completion recorded reads as running."""
+    state, submit = task_adapter
+    await _outcome_run(submit)
+    await state.record_dag_run_task_terminal(ULID1, ULID2, "failed")
+    await state.record_dag_run_task_terminal(ULID1, ULID3, "completed")
+    assert await _run_status(state) == DagRunStatus.PARTIAL_FAILURE
+
+    await state.forget_dag_run_task_outcomes(ULID1, [ULID2])
+    assert await _run_status(state) == DagRunStatus.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_requeueing_a_dag_task_forgets_its_outcome(task_adapter):
+    """stage_requeue drops the task's recorded failure in the same transaction."""
+    state, submit = task_adapter
+    task = make_task(ULID2, submitted_at=FROZEN_TIME)
     task.dag_run_id = ULID1
     await submit.submit_task(task)
+    task.set_status(TaskStatus.FAILED)
+    await state.save_task(task)
+    await state.record_dag_run_task_terminal(ULID1, task.id, "failed")
+    assert await _run_status(state) == DagRunStatus.FAILED
 
-    # No prior failures recorded -- must be a no-op, not go negative.
-    await state.reconcile_dag_run_task_retry(ULID1)
-    await state.mark_dag_run_complete(ULID1)
+    task.set_status(TaskStatus.SUBMITTED)
+    pipe = state.pipeline(transaction=True)
+    state.stage_requeue(pipe, task)
+    await pipe.execute()
 
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.COMPLETE
-
-
-@pytest.mark.asyncio
-async def test_reconcile_dag_run_task_retry_count_decrements_in_one_call(task_adapter):
-    """A single call with count=N undoes N prior 'failed' records, same as N calls with count=1."""
-    state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
-
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-
-    await state.reconcile_dag_run_task_retry(ULID1, count=2)
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.FAILED  # one failure still outstanding
-
-    await state.reconcile_dag_run_task_retry(ULID1, count=1)
-    await state.mark_dag_run_complete(ULID1)
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.COMPLETE
-
-
-@pytest.mark.asyncio
-async def test_reconcile_dag_run_task_retry_count_floors_at_zero(task_adapter):
-    """A count larger than the outstanding failures floors at zero rather than going negative."""
-    state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
-
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-
-    await state.reconcile_dag_run_task_retry(ULID1, count=5)
-    await state.mark_dag_run_complete(ULID1)
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.COMPLETE
-
-
-@pytest.mark.asyncio
-async def test_reconcile_dag_run_task_retry_noop_when_run_missing(task_adapter):
-    """reconcile_dag_run_task_retry on an unknown dag_run_id does not raise."""
-    state, submit = task_adapter
-    await state.reconcile_dag_run_task_retry(ULID())
-
-
-@pytest.mark.asyncio
-async def test_reconcile_dag_run_task_retry_recomputes_partial_failure_back_to_running(task_adapter):
-    """After undoing the only failure, a run with a completion recorded reads as running, not partial_failure."""
-    state, submit = task_adapter
-    task = make_task(submitted_at=FROZEN_TIME)
-    task.dag_run_id = ULID1
-    await submit.submit_task(task)
-
-    await state.record_dag_run_task_terminal(ULID1, "failed")
-    await state.record_dag_run_task_terminal(ULID1, "completed")
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.PARTIAL_FAILURE
-
-    await state.reconcile_dag_run_task_retry(ULID1)
-
-    detail = await state.get_dag_run(ULID1)
-    assert detail is not None
-    assert detail.status == DagRunStatus.RUNNING
+    assert await _run_status(state) == DagRunStatus.RUNNING
 
 
 # ── fan-in ────────────────────────────────────────────────────────────────────
@@ -1440,6 +1807,22 @@ async def test_fan_in_complete_returns_minus_one_for_unknown_id(task_adapter):
 
 
 @pytest.mark.asyncio
+async def test_get_fan_in_remaining_reads_the_countdown_without_changing_it(task_adapter):
+    """A redo whose own report already got -1 asks this whether the join is due."""
+    state, _ = task_adapter
+    dag_run_id = ULID()
+    fan_in_key = "fan-in:remaining"
+    assert await state.get_fan_in_remaining(dag_run_id, fan_in_key) is None
+    await state.init_fan_in(dag_run_id, fan_in_key, {ULID1, ULID2})
+    assert await state.get_fan_in_remaining(dag_run_id, fan_in_key) == 2
+    await state.fan_in_complete(dag_run_id, fan_in_key, ULID1)
+    assert await state.get_fan_in_remaining(dag_run_id, fan_in_key) == 1
+    assert await state.get_fan_in_remaining(dag_run_id, fan_in_key) == 1
+    await state.fan_in_complete(dag_run_id, fan_in_key, ULID2)
+    assert await state.get_fan_in_remaining(dag_run_id, fan_in_key) == 0
+
+
+@pytest.mark.asyncio
 async def test_get_fan_in_members_returns_predecessor_ids(task_adapter):
     """get_fan_in_members returns the permanent predecessor set for a fan-in key."""
     state, submit = task_adapter
@@ -1450,32 +1833,6 @@ async def test_get_fan_in_members_returns_predecessor_ids(task_adapter):
     for uid in predecessor_ids:
         await state.fan_in_complete(dag_run_id, fan_in_key, uid)
     assert set(await state.get_fan_in_members(dag_run_id, fan_in_key)) == predecessor_ids
-
-
-@pytest.mark.asyncio
-async def test_delegate_fan_in_swaps_id_in_tracking_and_members_sets(task_adapter):
-    """delegate_fan_in atomically replaces old_id with new_id in both tracking and members."""
-    state, _ = task_adapter
-    dag_run_id = ULID()
-    fan_in_key = "fan-in:delegate-test"
-    new_id = ULID4
-
-    # Initialise with ULID1 and ULID2 so there are two predecessors.
-    await state.init_fan_in(dag_run_id, fan_in_key, {ULID1, ULID2})
-
-    # Delegate ULID1 → new_id (simulating a nested fanout where new_id's
-    # grandcollector will report completion instead of ULID1).
-    await state.delegate_fan_in(dag_run_id, fan_in_key, ULID1, new_id)
-
-    # The tracking set should now contain ULID2 and new_id (not ULID1).
-    # Completing ULID2 leaves 1 remaining; new_id completes the set.
-    assert await state.fan_in_complete(dag_run_id, fan_in_key, ULID2) == 1
-    assert await state.fan_in_complete(dag_run_id, fan_in_key, new_id) == 0
-
-    # The members set must also contain new_id so the collector gets the right parent_ids.
-    members = set(await state.get_fan_in_members(dag_run_id, fan_in_key))
-    assert new_id in members
-    assert ULID1 not in members
 
 
 @pytest.mark.asyncio
@@ -1497,123 +1854,634 @@ async def test_refresh_dag_run_fan_in_ttl_does_not_raise(task_adapter):
     await state.refresh_dag_run_fan_in_ttl(ULID())  # never initialised -- must not raise
 
 
-# ── compare_and_set_status ────────────────────────────────────────────────────
+# ── queue round-trip ──────────────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_compare_and_set_status_succeeds_when_expected_matches(task_adapter):
-    """compare_and_set_status transitions status and returns True when expected matches."""
+async def test_queue_round_trips(task_adapter):
+    """A task's queue survives persistence."""
     state, submit = task_adapter
-    await submit.submit_task(make_task(status=TaskStatus.SUBMITTED))
-    result = await state.compare_and_set_status(ULID1, TaskStatus.SUBMITTED, TaskStatus.STARTED)
-    assert result is True
-    saved = await state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.STARTED
+    task = make_task(queue="priority_shard_a")
+    await submit.submit_task(task)
+
+    fetched = await state.get_task(task.id)
+    assert fetched is not None
+    assert fetched.queue == "priority_shard_a"
 
 
 @pytest.mark.asyncio
-async def test_compare_and_set_status_fails_when_status_differs(task_adapter):
-    """compare_and_set_status returns False and leaves status unchanged when expected does not match."""
+async def test_queue_defaults_when_never_set(task_adapter):
+    """A task submitted without an explicit queue round-trips the default."""
     state, submit = task_adapter
-    await submit.submit_task(make_task(status=TaskStatus.SUBMITTED))
-    result = await state.compare_and_set_status(ULID1, TaskStatus.STARTED, TaskStatus.COMPLETED)
-    assert result is False
-    saved = await state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.SUBMITTED
+    task = make_task()
+    await submit.submit_task(task)
+
+    fetched = await state.get_task(task.id)
+    assert fetched is not None
+    assert fetched.queue == "default"
 
 
 @pytest.mark.asyncio
-async def test_compare_and_set_status_returns_false_for_missing_task(task_adapter):
-    """compare_and_set_status returns False when the task does not exist."""
+async def test_register_dag_run_task_adds_a_never_submitted_task_to_the_run(task_adapter):
+    """
+    A task created directly in a terminal status joins the run through save + register.
+
+    Run membership is otherwise a side effect of enqueueing, which such a task never does,
+    and a task missing from the run index is invisible to can_resume_dag_run. Mirrors what
+    ``StateManager._stage_terminal_record`` does, hence the ``save_task`` first -- the SQL
+    backend derives ``task_ids`` from the tasks table while the Redis backends derive it
+    from the pending/closed sets, so only the pair satisfies both.
+    """
     state, submit = task_adapter
-    result = await state.compare_and_set_status(ULID(), TaskStatus.SUBMITTED, TaskStatus.STARTED)
-    assert result is False
+    task = make_task(submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    await submit.submit_task(task)
 
+    placeholder = make_task(task_id=ULID2, submitted_at=FROZEN_TIME)
+    placeholder.dag_run_id = ULID1
+    placeholder.status = TaskStatus.FAILED
+    await state.save_task(placeholder)
+    await state.register_dag_run_task(ULID1, placeholder.id, closed=False)
 
-# ── save_task_if_status ─────────────────────────────────────────────────────────
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert placeholder.id in detail.task_ids
+    # Idempotent, like the SADD it stands in for.
+    await state.register_dag_run_task(ULID1, placeholder.id, closed=False)
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.task_ids.count(placeholder.id) == 1
 
 
 @pytest.mark.asyncio
-async def test_save_task_if_status_succeeds_and_persists_full_task(task_adapter):
-    """save_task_if_status persists the caller's full task -- not just status -- when expected matches."""
+async def test_register_dag_run_task_closed_does_not_hold_the_run_open(task_adapter):
+    """A non-stuck placeholder is registered already closed, so it never blocks completion."""
     state, submit = task_adapter
-    await submit.submit_task(make_task(status=TaskStatus.STARTED))
-    updated = await state.get_task(ULID1)
-    assert updated is not None
-    updated.set_status(TaskStatus.COMPLETED)
-    updated.results = {"answer": 42}
+    task = make_task(submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    await submit.submit_task(task)
 
-    result = await state.save_task_if_status(updated, TaskStatus.STARTED)
+    closed_one = ULID()
+    await state.register_dag_run_task(ULID1, closed_one, closed=True)
 
-    assert result is True
-    saved = await state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.COMPLETED
-    assert saved.results == {"answer": 42}
+    remaining = await state.close_dag_run_task(ULID1, task.id)
+    assert remaining == 0, "the closed placeholder must not count as pending"
+
+
+# ── staged DAG-run membership and terminal counters ───────────────────────────
+#
+# These back StateManager._stage_terminal_record, which has to get a never-submitted
+# terminal task's blob, run membership and terminal outcome into one transaction.
 
 
 @pytest.mark.asyncio
-async def test_save_task_if_status_fails_when_status_differs(task_adapter):
-    """save_task_if_status returns False and leaves every field unchanged when expected does not match."""
+async def test_stage_register_dag_run_task_pending_matches_the_unstaged_call(task_adapter):
+    """Staged registration puts the task in the run exactly as register_dag_run_task does."""
     state, submit = task_adapter
-    await submit.submit_task(make_task(status=TaskStatus.SUBMITTED))
-    updated = await state.get_task(ULID1)
-    assert updated is not None
-    updated.set_status(TaskStatus.COMPLETED)
-    updated.results = {"answer": 42}
+    anchor = make_task(submitted_at=FROZEN_TIME)
+    anchor.dag_run_id = ULID1
+    await submit.submit_task(anchor)
 
-    result = await state.save_task_if_status(updated, TaskStatus.STARTED)
+    placeholder = make_task(task_id=ULID2)
+    placeholder.dag_run_id = ULID1
+    pipe = state.pipeline(transaction=True)
+    # The blob is staged alongside because membership is only observable with it: Redis
+    # tracks the run in sets, SQL derives task_ids from the task rows themselves.
+    state.stage_save(pipe, placeholder)
+    state.stage_register_dag_run_task(pipe, ULID1, placeholder.id, closed=False)
+    await pipe.execute()
 
-    assert result is False
-    saved = await state.get_task(ULID1)
-    assert saved is not None
-    assert saved.status == TaskStatus.SUBMITTED
-    assert saved.results == {}
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert placeholder.id in detail.task_ids
 
 
 @pytest.mark.asyncio
-async def test_save_task_if_status_returns_false_for_missing_task(task_adapter):
-    """save_task_if_status returns False when the task does not exist."""
+async def test_stage_register_dag_run_task_closed_lands_closed(task_adapter):
+    """closed=True registers membership already resolved, so it does not hold the run open."""
     state, submit = task_adapter
-    missing = make_task(task_id=ULID(), status=TaskStatus.COMPLETED)
-    result = await state.save_task_if_status(missing, TaskStatus.STARTED)
-    assert result is False
+    anchor = make_task(submitted_at=FROZEN_TIME)
+    anchor.dag_run_id = ULID1
+    await submit.submit_task(anchor)
 
+    placeholder = make_task(task_id=ULID2)
+    placeholder.dag_run_id = ULID1
+    pipe = state.pipeline(transaction=True)
+    state.stage_save(pipe, placeholder)
+    state.stage_register_dag_run_task(pipe, ULID1, placeholder.id, closed=True)
+    await pipe.execute()
 
-# ── clean ─────────────────────────────────────────────────────────────────────
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert placeholder.id in detail.task_ids
+    # Already closed, so closing it again finds nothing pending to move.
+    assert await state.close_dag_run_task(ULID1, placeholder.id) == -1
 
 
 @pytest.mark.asyncio
-async def test_clean_removes_tasks_within_age_window(task_adapter):
-    """clean() removes queue entries whose submitted_at falls within the given range."""
+async def test_stage_register_dag_run_task_is_idempotent(task_adapter):
+    """Staging the same membership twice is one member, matching the unstaged SADD/upsert."""
     state, submit = task_adapter
-    if isinstance(state, RedisJSONTaskState):
-        pytest.xfail(
-            "RedisJSONTaskState.get_all_tasks uses RediSearch (JSON index), not the sorted set "
-            "that clean() modifies; removed entries still appear in search results."
-        )
-    old_task = make_task(ULID1, submitted_at=FROZEN_TIME - dt.timedelta(hours=2))
-    new_task = make_task(ULID2, submitted_at=FROZEN_TIME)
-    await submit.submit_task(old_task)
-    await submit.submit_task(new_task)
+    anchor = make_task(submitted_at=FROZEN_TIME)
+    anchor.dag_run_id = ULID1
+    await submit.submit_task(anchor)
 
-    min_age = FROZEN_TIME - dt.timedelta(hours=3)
-    max_age = FROZEN_TIME - dt.timedelta(hours=1)
-    await state.clean({"default"}, FROZEN_TIME, min_queue_age=min_age, max_queue_age=max_age)
+    placeholder = make_task(task_id=ULID2)
+    placeholder.dag_run_id = ULID1
+    for _ in range(2):
+        pipe = state.pipeline(transaction=True)
+        state.stage_save(pipe, placeholder)
+        state.stage_register_dag_run_task(pipe, ULID1, placeholder.id, closed=False)
+        await pipe.execute()
 
-    remaining = await state.get_all_tasks(TaskPagination(queue="default"))
-    remaining_ids = {t.id for t in remaining}
-    assert ULID1 not in remaining_ids
-    assert ULID2 in remaining_ids
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.task_ids.count(placeholder.id) == 1
 
 
 @pytest.mark.asyncio
-async def test_clean_with_no_age_params_is_noop(task_adapter):
-    """clean() with no min/max age does nothing."""
+async def test_stage_record_dag_run_task_terminal_matches_the_unstaged_call(task_adapter):
+    """The staged counter write recomputes run status the same way the direct call does."""
     state, submit = task_adapter
-    await submit.submit_task(make_task(ULID1))
-    await state.clean({"default"}, FROZEN_TIME)
-    remaining = await state.get_all_tasks(TaskPagination(queue="default"))
-    assert len(remaining) == 1
+    task = make_task(submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    await submit.submit_task(task)
+
+    pipe = state.pipeline(transaction=True)
+    state.stage_record_dag_run_task_terminal(pipe, ULID1, task.id, "failed")
+    await pipe.execute()
+
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.status == DagRunStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_membership_and_terminal_counters_commit_together(task_adapter):
+    """
+    Both staged writes land from one transaction — the shape _stage_terminal_record needs.
+
+    Registered-but-no-outcome leaves a run reporting `running` with a stuck task in it;
+    outcome-but-no-membership leaves the task invisible to can_resume_dag_run.
+    """
+    state, submit = task_adapter
+    anchor = make_task(submitted_at=FROZEN_TIME)
+    anchor.dag_run_id = ULID1
+    await submit.submit_task(anchor)
+
+    placeholder = make_task(task_id=ULID2)
+    placeholder.dag_run_id = ULID1
+    pipe = state.pipeline(transaction=True)
+    state.stage_save(pipe, placeholder)
+    state.stage_register_dag_run_task(pipe, ULID1, placeholder.id, closed=False)
+    state.stage_record_dag_run_task_terminal(pipe, ULID1, placeholder.id, "failed")
+    await pipe.execute()
+
+    assert await state.get_task(placeholder.id) is not None
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert placeholder.id in detail.task_ids
+    assert detail.status == DagRunStatus.FAILED
+
+
+# ── staged close (AtomicDagRunProtocol) ───────────────────────────────────────
+
+
+def test_every_task_state_adapter_stages_the_run_close(task_adapter):
+    """finalize_dag_run_task's one-transaction path is available on every backend."""
+    state, _ = task_adapter
+    assert isinstance(state, AtomicDagRunProtocol)
+
+
+async def _record_and_close(state, task: Task) -> int | None:
+    """
+    Run StateManager's own pipelined record+close against *state* and return remaining.
+
+    The close is a compare-and-set on the task being stored COMPLETED, as a worker's is.
+    """
+    if task.status != TaskStatus.COMPLETED:
+        task.set_status(TaskStatus.COMPLETED)
+        await state.save_task(task)
+    holder = SimpleNamespace(_atomic_dag_run=state, _atomic_state=state)
+    return await StateManager._record_terminal_and_close_atomic(holder, task)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_staged_close_returns_the_remaining_count_like_the_direct_call(task_adapter):
+    state, submit = task_adapter
+    task_a = make_task(ULID2, submitted_at=FROZEN_TIME)
+    task_b = make_task(ULID3, submitted_at=FROZEN_TIME)
+    for t in (task_a, task_b):
+        t.dag_run_id = ULID1
+        await submit.submit_task(t)
+
+    assert await _record_and_close(state, task_a) == 1
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.status == DagRunStatus.RUNNING
+    assert await _record_and_close(state, task_b) == 0
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.status == DagRunStatus.COMPLETE  # the emptying close marks it, in its own write
+
+
+@pytest.mark.asyncio
+async def test_the_close_that_empties_a_run_marks_it_complete(task_adapter):
+    """
+    The run's last close sets 'complete' itself, not a separate write after it.
+
+    A worker that dies right after its run's last close must not leave a run with nothing
+    pending still reporting 'running'.
+    """
+    state, submit = task_adapter
+    task = make_task(ULID2, submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    await submit.submit_task(task)
+    await state.record_dag_run_task_terminal(ULID1, task.id, "completed")
+
+    assert await state.close_dag_run_task(ULID1, task.id) == 0
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.status == DagRunStatus.COMPLETE
+
+
+@pytest.mark.asyncio
+async def test_the_close_that_empties_a_run_with_a_failure_leaves_its_status(task_adapter):
+    """A run that recorded a failure is never marked complete, even once nothing is pending."""
+    state, submit = task_adapter
+    failed, done = make_task(ULID2, submitted_at=FROZEN_TIME), make_task(ULID3, submitted_at=FROZEN_TIME)
+    for t in (failed, done):
+        t.dag_run_id = ULID1
+        await submit.submit_task(t)
+    await state.record_dag_run_task_terminal(ULID1, failed.id, "failed")
+    await state.record_dag_run_task_terminal(ULID1, done.id, "completed")
+    await state.close_dag_run_task(ULID1, failed.id)  # a stuck task never closes; force the edge
+
+    assert await state.close_dag_run_task(ULID1, done.id) == 0
+    detail = await state.get_dag_run(ULID1)
+    assert detail is not None
+    assert detail.status == DagRunStatus.PARTIAL_FAILURE
+
+
+@pytest.mark.asyncio
+async def test_staged_close_reports_minus_one_for_a_task_that_is_not_pending(task_adapter):
+    """The sentinel that stops a duplicate close from re-triggering the sweep."""
+    state, submit = task_adapter
+    task = make_task(ULID2, submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    await submit.submit_task(task)
+
+    assert await _record_and_close(state, task) == 0
+    assert await _record_and_close(state, task) == -1
+
+
+@pytest.mark.asyncio
+async def test_staged_close_is_refused_for_a_task_no_longer_stored_completed(task_adapter):
+    """A task the Cleaner marked CONTINUATION_FAILED is not closed: nothing is written."""
+    state, submit = task_adapter
+    task = make_task(ULID2, submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    await submit.submit_task(task)
+    stored = task.model_copy()
+    stored.set_status(TaskStatus.CONTINUATION_FAILED)
+    await state.save_task(stored)
+
+    task.set_status(TaskStatus.COMPLETED)
+    holder = SimpleNamespace(_atomic_dag_run=state, _atomic_state=state)
+    assert await StateManager._record_terminal_and_close_atomic(holder, task) is None  # type: ignore[arg-type]
+    assert (await state.get_task(ULID2)).status == TaskStatus.CONTINUATION_FAILED
+    # Still pending: once it is stored COMPLETED again (a resumed redo), it closes as the last task.
+    await state.save_task(task)
+    assert await _record_and_close(state, task) == 0
+
+
+@pytest.mark.asyncio
+async def test_atomic_save_if_status_require_checks_the_stored_task(task_adapter):
+    state, _ = task_adapter
+    stored = make_task(ULID2, status=TaskStatus.COMPLETED)
+    stored.continuation_pending = False
+    await state.save_task(stored)
+    update = stored.model_copy()
+    update.set_status(TaskStatus.CONTINUATION_FAILED)
+
+    def _stage(_pipe):
+        return None
+
+    assert not await state.atomic_save_if_status(
+        update, TaskStatus.COMPLETED, _stage, require=lambda current: current.continuation_pending
+    )
+    assert (await state.get_task(ULID2)).status == TaskStatus.COMPLETED
+
+    stored.continuation_pending = True
+    await state.save_task(stored)
+    results = await state.atomic_save_if_status_results(
+        update, TaskStatus.COMPLETED, _stage, require=lambda current: current.continuation_pending
+    )
+    assert results is not None
+    assert (await state.get_task(ULID2)).status == TaskStatus.CONTINUATION_FAILED
+
+
+# ── get_frozen_continuations ──────────────────────────────────────────────────
+
+
+async def _completed_dag_task(
+    submit, state, task_id: ULID, *, flagged: bool, completed_at: dt.datetime
+) -> Task:
+    task = make_task(task_id, submitted_at=completed_at - dt.timedelta(minutes=1))
+    task.dag_run_id = ULID5
+    await submit.submit_task(task)
+    task.set_status(TaskStatus.COMPLETED)
+    task.completed_at = completed_at
+    task.continuation_pending = flagged
+    await state.save_task(task)
+    return task
+
+
+@pytest.mark.asyncio
+async def test_get_frozen_continuations_finds_flagged_completed_tasks_older_than_the_cutoff(task_adapter):
+    state, submit = task_adapter
+    old = FROZEN_TIME - dt.timedelta(hours=1)
+    await _completed_dag_task(submit, state, ULID1, flagged=True, completed_at=old)
+    await _completed_dag_task(submit, state, ULID2, flagged=True, completed_at=FROZEN_TIME)  # too recent
+    await _completed_dag_task(submit, state, ULID3, flagged=False, completed_at=old)  # finished
+    standalone = make_task(ULID4, status=TaskStatus.COMPLETED)
+    standalone.completed_at = old
+    standalone.continuation_pending = True
+    await state.save_task(standalone)  # not in a run
+
+    frozen = await state.get_frozen_continuations(FROZEN_TIME - dt.timedelta(minutes=10))
+
+    assert [t.id for t in frozen] == [ULID1]
+
+
+# ── parent lookups keep parent_ids order ──────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_parent_lookups_follow_parent_ids_order(task_adapter):
+    """
+    FromParent(many=True) lists values in the order parent_results() returns them.
+
+    That order comes from get_tasks_bulk, which must answer in request order on every
+    backend. Parents are saved in one order and listed in another.
+    """
+    state, _ = task_adapter
+    parents = [make_task(task_id=tid) for tid in (ULID1, ULID2, ULID3)]
+    for i, parent in enumerate(parents):
+        parent.results = {"i": i}
+        parent.errors = [f"e{i}"]
+        await state.save_task(parent)
+
+    child = make_task()
+    child.parent_ids = [ULID3, ULID1, ULID2]
+    child._adapter = state
+
+    assert list(await child.parent_results()) == [ULID3, ULID1, ULID2]
+    assert list(await child.parent_errors()) == [ULID3, ULID1, ULID2]
+
+
+# ── arm-instance scopes ───────────────────────────────────────────────────────
+
+
+def _fanout(
+    fanout_id: ULID, *instances: tuple[ULID, int, ULID], parent_scope: ULID | None = None
+) -> FanoutInit:
+    return FanoutInit(
+        fanout_id=fanout_id,
+        parent_scope_id=parent_scope,
+        registrant=ULID5,
+        instances=tuple(FanoutInstance(scope_id=s, item_index=i, root_task_id=r) for s, i, r in instances),
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_scope_fanout_counts_open_instances(task_adapter):
+    """A scope's fan-out and its open instances: a redo asks once its own close already reported -1."""
+    state, _ = task_adapter
+    run, fanout, s1, s2 = ULID(), ULID(), ULID(), ULID()
+    assert await state.get_scope_fanout(run, s1) is None
+    await state.init_fanout(run, _fanout(fanout, (s1, 0, ULID1), (s2, 1, ULID2)))
+    assert await state.get_scope_fanout(run, s1) == (fanout, 2)
+    await state.close_scope_task(run, s1, ULID1, terminal_id=ULID1)
+    assert await state.get_scope_fanout(run, s1) == (fanout, 1)
+    assert await state.close_scope_task(run, s1, ULID1, terminal_id=ULID1) == ScopeCloseResult(remaining=-1)
+    await state.close_scope_task(run, s2, ULID2, terminal_id=ULID2)
+    assert await state.get_scope_fanout(run, s1) == (fanout, 0)
+    assert await state.get_scope_fanout(run, s2) == (fanout, 0)
+
+
+@pytest.mark.asyncio
+async def test_stage_init_fanout_commits_with_its_transaction(task_adapter):
+    """Staged, the fan-out is recorded only when the transaction it was staged on executes."""
+    state, _ = task_adapter
+    run, fanout, s1 = ULID(), ULID(), ULID()
+    pipe = state.pipeline(transaction=True)
+    await state.stage_init_fanout(pipe, run, _fanout(fanout, (s1, 0, ULID1)))
+    assert await state.get_scope_fanout(run, s1) is None
+    await pipe.execute()
+    assert await state.get_scope_fanout(run, s1) == (fanout, 1)
+    done = await state.close_scope_task(run, s1, ULID1, terminal_id=ULID1)
+    assert done.completed_fanout == fanout
+
+
+@pytest.mark.asyncio
+async def test_a_fanout_completes_on_the_close_of_its_last_instance(task_adapter):
+    state, _ = task_adapter
+    run, fanout, s1, s2 = ULID(), ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (s1, 0, ULID1), (s2, 1, ULID2)))
+
+    first = await state.close_scope_task(run, s1, ULID1, terminal_id=ULID1)
+    assert first == ScopeCloseResult(remaining=0)
+    last = await state.close_scope_task(run, s2, ULID2, terminal_id=ULID2)
+    assert last == ScopeCloseResult(remaining=0, completed_fanout=fanout)
+    assert await state.get_fanout_terminals(run, fanout) == [ULID1, ULID2]
+
+
+@pytest.mark.asyncio
+async def test_terminals_come_back_in_item_order_whatever_the_close_order(task_adapter):
+    state, _ = task_adapter
+    run, fanout = ULID(), ULID()
+    scopes = [ULID() for _ in range(3)]
+    # Root ids deliberately out of item order, so id order alone would be wrong.
+    roots = [ULID3, ULID1, ULID2]
+    await state.init_fanout(run, _fanout(fanout, *((s, i, r) for i, (s, r) in enumerate(zip(scopes, roots)))))
+    for s, r in reversed(list(zip(scopes, roots))):
+        await state.close_scope_task(run, s, r, terminal_id=r)
+    assert await state.get_fanout_terminals(run, fanout) == roots
+
+
+@pytest.mark.asyncio
+async def test_a_registrant_is_not_a_terminal_but_its_successor_is(task_adapter):
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=ULID1)
+
+    assert await state.close_scope_task(run, scope, ULID1, terminal_id=ULID1) == ScopeCloseResult(remaining=1)
+    closed = await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2)
+    assert closed.completed_fanout == fanout
+    assert await state.get_fanout_terminals(run, fanout) == [ULID2]
+
+
+@pytest.mark.asyncio
+async def test_a_task_closed_with_no_terminal_id_is_never_a_terminal(task_adapter):
+    """A task feeding an explicit join: its path continues through the join's collector."""
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=ULID1)
+    await state.close_scope_task(run, scope, ULID1, terminal_id=None)
+    await state.close_scope_task(run, scope, ULID2, terminal_id=None)
+    assert await state.get_fanout_terminals(run, fanout) == []
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_can_be_recorded_under_another_id(task_adapter):
+    """A rerun-router task whose router declined reports the router's parent instead."""
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    await state.close_scope_task(run, scope, ULID1, terminal_id=ULID4)
+    assert await state.get_fanout_terminals(run, fanout) == [ULID4]
+
+
+@pytest.mark.asyncio
+async def test_closing_a_task_that_is_not_pending_changes_nothing(task_adapter):
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=ULID1)
+    await state.close_scope_task(run, scope, ULID1, terminal_id=ULID1)
+
+    assert await state.close_scope_task(run, scope, ULID1, terminal_id=ULID1) == ScopeCloseResult(
+        remaining=-1
+    )
+    assert await state.close_scope_task(run, scope, ULID3, terminal_id=ULID3) == ScopeCloseResult(
+        remaining=-1
+    )
+    assert await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2) == ScopeCloseResult(
+        remaining=0, completed_fanout=fanout
+    )
+
+
+@pytest.mark.asyncio
+async def test_registering_a_pending_task_twice_counts_it_once(task_adapter):
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=ULID1)
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=ULID1)
+    await state.close_scope_task(run, scope, ULID1, terminal_id=ULID1)
+    closed = await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2)
+    assert closed.completed_fanout == fanout
+
+
+@pytest.mark.asyncio
+async def test_a_nested_fanouts_collector_holds_the_enclosing_scope_open(task_adapter):
+    """init_fanout with a parent scope registers the collector pending there."""
+    state, _ = task_adapter
+    run, outer, outer_scope, inner, inner_scope = ULID(), ULID(), ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(outer, (outer_scope, 0, ULID1)))
+    # ULID1 (in the outer scope) dispatches the inner fan-out; it is the registrant.
+    await state.init_fanout(
+        run,
+        FanoutInit(
+            fanout_id=inner,
+            parent_scope_id=outer_scope,
+            registrant=ULID1,
+            instances=(FanoutInstance(scope_id=inner_scope, item_index=0, root_task_id=ULID2),),
+        ),
+    )
+
+    assert await state.close_scope_task(run, outer_scope, ULID1, terminal_id=ULID1) == ScopeCloseResult(
+        remaining=1
+    )
+    inner_done = await state.close_scope_task(run, inner_scope, ULID2, terminal_id=ULID2)
+    assert inner_done.completed_fanout == inner
+    # The inner collector (id = inner) runs in the outer scope and ends it.
+    outer_done = await state.close_scope_task(run, outer_scope, inner, terminal_id=inner)
+    assert outer_done.completed_fanout == outer
+    assert await state.get_fanout_terminals(run, outer) == [inner]
+
+
+@pytest.mark.asyncio
+async def test_reopening_a_task_clears_its_registrant_mark(task_adapter):
+    """A mark left by a failed attempt is cleared, so the retried task can end the arm itself."""
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    # ULID1 = X (stuck, stays pending), marked as a registrant by its failed attempt.
+    await state.register_scope_tasks(run, scope, [], registrant=ULID1)
+
+    await state.reopen_scope_task(run, scope, ULID1)
+    closed = await state.close_scope_task(run, scope, ULID1, terminal_id=ULID1)
+    assert closed.completed_fanout == fanout
+    assert await state.get_fanout_terminals(run, fanout) == [ULID1]
+
+
+@pytest.mark.asyncio
+async def test_a_closed_task_registered_again_is_pending_again(task_adapter):
+    """Registering a task that already closed counts it pending again."""
+    state, _ = task_adapter
+    run, fanout, scope = ULID(), ULID(), ULID()
+    await state.init_fanout(run, _fanout(fanout, (scope, 0, ULID1)))
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=None)
+    await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2)
+
+    await state.register_scope_tasks(run, scope, [ULID2], registrant=None)
+    assert await state.close_scope_task(run, scope, ULID2, terminal_id=ULID2) == ScopeCloseResult(remaining=1)
+
+
+@pytest.mark.asyncio
+async def test_scope_tracking_counts_as_alive(task_adapter):
+    """A run whose fan-outs have no explicit join has scope tracking only, and is resumable."""
+    state, _ = task_adapter
+    run = ULID()
+    await state.init_fanout(run, _fanout(ULID(), (ULID(), 0, ULID1)))
+    assert await state.dag_run_fan_in_alive(run) is True
+
+
+@pytest.mark.asyncio
+async def test_resubmitting_a_closed_task_makes_it_pending_in_its_run_again(task_adapter):
+    """Redis re-adds it to the pending set; SQL must reopen its row rather than ignore the conflict."""
+    state, submit = task_adapter
+    task = make_task(ULID2, submitted_at=FROZEN_TIME)
+    task.dag_run_id = ULID1
+    await submit.submit_task(task)
+    assert await state.close_dag_run_task(ULID1, ULID2) == 0
+
+    pipe = state.pipeline(transaction=True)
+    state.stage_submit_task(pipe, task)
+    await pipe.execute()
+    assert await state.close_dag_run_task(ULID1, ULID2) == 0
+
+
+@pytest.mark.asyncio
+async def test_reinitialising_a_fan_in_starts_it_over(task_adapter):
+    """An error path fired a second time re-initialises its joins; they must fire again."""
+    state, _ = task_adapter
+    run, key = ULID(), "dag:fan-in:reinit"
+    await state.init_fan_in(run, key, {ULID1, ULID2})
+    assert await state.fan_in_complete(run, key, ULID1) == 1
+    assert await state.fan_in_complete(run, key, ULID2) == 0
+
+    await state.init_fan_in(run, key, {ULID1, ULID2})
+    assert await state.fan_in_complete(run, key, ULID1) == 1
+    assert await state.fan_in_complete(run, key, ULID2) == 0
+
+
+@pytest.mark.asyncio
+async def test_discard_dag_run_fan_ins_deletes_only_that_runs_sets(task_adapter):
+    """A run whose root was refused drops its joins; another run's are untouched."""
+    state, _ = task_adapter
+    refused, other = ULID(), ULID()
+    await state.init_fan_in(refused, "fan-in:a", {ULID1, ULID2})
+    await state.init_fan_in(refused, "fan-in:b", {ULID1})
+    await state.init_fan_in(other, "fan-in:c", {ULID1})
+
+    await state.discard_dag_run_fan_ins(refused)
+
+    assert await state.get_fan_in_remaining(refused, "fan-in:a") is None
+    assert await state.get_fan_in_remaining(refused, "fan-in:b") is None
+    assert await state.get_fan_in_remaining(other, "fan-in:c") == 1
+    await state.discard_dag_run_fan_ins(ULID())  # a run with nothing tracked is a no-op

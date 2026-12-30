@@ -1,14 +1,13 @@
 import asyncio
-import contextlib
 import datetime as dt
-import logging
 from typing import Annotated
-from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from ulid import ULID
 
 from jobbers.adapters.redis import RedisTaskScheduler
+from jobbers.cancellation import CancelReason, StaleTaskCancelledError, UserCancellationError
 from jobbers.models.dag import (
     DAGNode,
     DAGTaskSpec,
@@ -20,16 +19,10 @@ from jobbers.models.dag import (
     TaskResult,
 )
 from jobbers.models.task import Task, TaskStatus
-from jobbers.models.task_config import BackoffStrategy
+from jobbers.models.task_config import BackoffStrategy, DeadLetterPolicy
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
-from jobbers.registry import TaskConfig, clear_registry, register_task
-from jobbers.state_manager import (
-    CancelReason,
-    StaleTaskCancelledError,
-    StateManager,
-    TaskRateLimitedError,
-    UserCancellationError,
-)
+from jobbers.registry import TaskConfig, register_task, reset_registry
+from jobbers.state_manager import StateManager
 from jobbers.task_processor import TaskProcessor, _spec_to_dag_node
 from jobbers.utils.mermaid_dag import parse_mermaid_dag
 
@@ -42,7 +35,7 @@ def register_test_task():
 
     yield
 
-    clear_registry()
+    reset_registry()
 
 
 @pytest.mark.asyncio
@@ -74,9 +67,9 @@ async def test_task_processor_success():
 
     assert result_task.status == TaskStatus.COMPLETED
     assert result_task.results == {"result": "success"}
-    # save_task called once when starting; the CAS-guarded save_task_if_status when done
-    state_manager.save_task.assert_called_once_with(task)
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    # claimed (CAS from SUBMITTED) when starting; the CAS-guarded atomic_save_if_status when done
+    state_manager.claim_task.assert_awaited_once_with(task)
+    state_manager.complete_task.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -147,7 +140,7 @@ async def test_task_processor_dropped_task():
 
     assert result_task.status == TaskStatus.DROPPED
     assert result_task.completed_at is not None
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -180,7 +173,7 @@ async def test_task_processor_expected_exception_with_retry():
     assert result_task.retry_attempt == 1
     assert any("Expected error" in e for e in result_task.errors)
     # save_task called when starting; queue_retry_task called for immediate retry (no retry_delay)
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.queue_retry_task.assert_called_once_with(task)
 
 
@@ -214,7 +207,7 @@ async def test_task_processor_expected_exception_without_retry():
     assert result_task.retry_attempt == 0
     assert any("Expected error" in e for e in result_task.errors)
     # save_task called when starting; fail_task called when failing
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.fail_task.assert_called_once_with(task)
 
 
@@ -246,7 +239,7 @@ async def test_task_processor_unexpected_exception():
     assert result_task.status == TaskStatus.FAILED
     assert any("Unexpected error" in e for e in result_task.errors)
     # save_task called when starting; fail_task called when failing
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.fail_task.assert_called_once_with(task)
 
 
@@ -277,7 +270,7 @@ async def test_task_processor_timeout_with_retry():
     assert result_task.status == TaskStatus.SUBMITTED
     assert any("timed out" in e for e in result_task.errors)
     # save_task called when starting; queue_retry_task called for immediate retry (no retry_delay)
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.queue_retry_task.assert_called_once_with(task)
 
 
@@ -309,7 +302,7 @@ async def test_task_processor_timeout_without_retry():
     assert result_task.completed_at is not None, "Failed tasks should have a completed_at timestamp"
     assert any("timed out" in e for e in result_task.errors)
     # save_task called when starting; fail_task called when failing
-    state_manager.save_task.assert_called_once_with(task)
+    state_manager.claim_task.assert_awaited_once_with(task)
     state_manager.fail_task.assert_called_once_with(task)
 
 
@@ -341,8 +334,9 @@ async def test_task_processor_stalled():
     # the task should have been updated via side effects
     assert task.status == TaskStatus.STALLED
     assert task.completed_at is not None, "Cancelled tasks should have a completed_at timestamp"
-    # save_task called when starting and when handling cancellation
-    state_manager.save_task.assert_has_calls([call(task), call(task)])
+    # claimed when starting; saved again, compare-and-set on STARTED, when handling cancellation
+    state_manager.claim_task.assert_awaited_once_with(task)
+    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -375,8 +369,9 @@ async def test_task_processor_stalled_with_stop_policy():
     # Task should be marked as stalled due to STOP policy
     assert task.status == TaskStatus.STALLED
     assert task.completed_at is not None
-    # save_task called when starting and when handling cancellation
-    state_manager.save_task.assert_has_calls([call(task), call(task)])
+    # claimed when starting; saved again, compare-and-set on STARTED, when handling cancellation
+    state_manager.claim_task.assert_awaited_once_with(task)
+    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -410,9 +405,9 @@ async def test_task_processor_cancelled_with_resubmit_policy():
     assert task.status == TaskStatus.SUBMITTED
     assert task.completed_at is None  # Should not be completed when resubmitted
     assert task.retry_attempt == 0  # resubmit-on-shutdown is not a retry
-    # save_task called once when starting; requeue_task called when handling cancellation
-    state_manager.save_task.assert_called_once_with(task)
-    state_manager.requeue_task.assert_called_once_with(task)
+    # claimed when starting; requeued, compare-and-set on STARTED, when handling cancellation
+    state_manager.claim_task.assert_awaited_once_with(task)
+    state_manager.requeue_if_started.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -445,8 +440,9 @@ async def test_task_processor_cancelled_with_continue_policy():
     # With CONTINUE policy, shutdown() is a NOOP so task remains in STARTED state
     assert task.status == TaskStatus.STARTED  # Should remain as started (set before cancellation happened)
     assert task.completed_at is None  # Should not be completed for CONTINUE policy
-    # save_task called when starting and when handling cancellation
-    state_manager.save_task.assert_has_calls([call(task), call(task)])
+    # claimed when starting; saved again, compare-and-set on STARTED, when handling cancellation
+    state_manager.claim_task.assert_awaited_once_with(task)
+    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -486,9 +482,9 @@ async def test_task_processor_cancelled_with_continue_policy_uses_shield():
     # Task should complete successfully
     assert result_task.status == TaskStatus.COMPLETED
 
-    # save_task called when starting; the CAS-guarded save_task_if_status when done
-    state_manager.save_task.assert_called_once_with(task)
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    # save_task called when starting; the CAS-guarded atomic_save_if_status when done
+    state_manager.claim_task.assert_awaited_once_with(task)
+    state_manager.complete_task.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -528,9 +524,9 @@ async def test_task_processor_cancelled_with_stop_policy_no_shield():
     # Task should complete successfully
     assert result_task.status == TaskStatus.COMPLETED
 
-    # save_task called when starting; the CAS-guarded save_task_if_status when done
-    state_manager.save_task.assert_called_once_with(task)
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    # save_task called when starting; the CAS-guarded atomic_save_if_status when done
+    state_manager.claim_task.assert_awaited_once_with(task)
+    state_manager.complete_task.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -570,9 +566,9 @@ async def test_task_processor_cancelled_with_resubmit_policy_no_shield():
     # Task should complete successfully
     assert result_task.status == TaskStatus.COMPLETED
 
-    # save_task called when starting; the CAS-guarded save_task_if_status when done
-    state_manager.save_task.assert_called_once_with(task)
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    # save_task called when starting; the CAS-guarded atomic_save_if_status when done
+    state_manager.claim_task.assert_awaited_once_with(task)
+    state_manager.complete_task.assert_awaited_once_with(task)
 
 
 # ── scheduled-retry tests (TaskScheduler present + retry_delay configured) ───
@@ -587,13 +583,13 @@ def _make_state_manager():
     # gates don't short-circuit tests that aren't exercising that feature.
     state_manager.is_dag_run_cancelling = AsyncMock(return_value=False)
 
-    async def _schedule_retry_task(task: Task, run_at: dt.datetime) -> Task:
-        return task
+    async def _schedule_retry_task(task: Task, run_at: dt.datetime) -> bool:
+        return True
 
-    async def _queue_retry_task(task: Task) -> Task:
+    async def _queue_retry_task(task: Task) -> bool:
         """Mimic StateManager.queue_retry_task: set SUBMITTED and requeue."""
         task.set_status(TaskStatus.SUBMITTED)
-        return task
+        return True
 
     state_manager.schedule_retry_task.side_effect = _schedule_retry_task
     state_manager.queue_retry_task.side_effect = _queue_retry_task
@@ -869,7 +865,7 @@ async def test_run_cancels_monitor_when_process_succeeds():
             monitor_cancelled.set()
             raise
 
-    state_manager.monitor_task_cancellation.side_effect = slow_monitor
+    state_manager.cancels.monitor_task_cancellation.side_effect = slow_monitor
 
     task_function = AsyncMock(return_value=None)
     task_config = TaskConfig(name="test_task", version=1, function=task_function, timeout=10)
@@ -902,7 +898,7 @@ async def test_run_cancels_monitor_when_process_fails():
             monitor_cancelled.set()
             raise
 
-    state_manager.monitor_task_cancellation.side_effect = slow_monitor
+    state_manager.cancels.monitor_task_cancellation.side_effect = slow_monitor
 
     task_function = AsyncMock(side_effect=RuntimeError("boom"))
     task_config = TaskConfig(name="test_task", version=1, function=task_function, timeout=10, max_retries=0)
@@ -953,7 +949,7 @@ async def test_task_processor_run_exits_early_on_cancel_signal():
         await task_started.wait()
         raise UserCancellationError(str(_task_id))
 
-    state_manager.monitor_task_cancellation.side_effect = event_monitor
+    state_manager.cancels.monitor_task_cancellation.side_effect = event_monitor
 
     with patch("jobbers.task_processor.get_task_config", return_value=task_config):
         processor = TaskProcessor(state_manager)
@@ -962,10 +958,10 @@ async def test_task_processor_run_exits_early_on_cancel_signal():
         await processor.run(task)
 
     assert task.status == TaskStatus.CANCELLED
-    # State was saved once when started (save_task), and once via the CAS-guarded
-    # save_task_if_status when the user cancellation was handled.
-    assert state_manager.save_task.call_count >= 1
-    assert state_manager.task_state.save_task_if_status.await_count >= 1
+    # Claimed once when started (claim_task), and saved compare-and-set on STARTED
+    # when the user cancellation was handled.
+    state_manager.claim_task.assert_awaited_once_with(task)
+    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -1019,7 +1015,7 @@ async def test_process_skips_system_cancel_when_cancel_reason_is_stale():
         queue="test_queue",
     )
     state_manager = _make_state_manager()
-    state_manager.cancel_reason = MagicMock(return_value=CancelReason.STALE)
+    state_manager.cancels.cancel_reason = MagicMock(return_value=CancelReason.STALE)
 
     async def cancel_immediately() -> dict[str, object]:
         raise asyncio.CancelledError()
@@ -1041,7 +1037,7 @@ async def test_process_skips_system_cancel_when_cancel_reason_is_stale():
 
 @pytest.mark.asyncio
 async def test_handle_dynamic_fanout_submits_children_and_presaves_collector():
-    """Normal fan-out: children are submitted atomically via pipeline and collector is pre-saved."""
+    """Normal fan-out: each arm gets its own scope, the collector is pre-saved and recorded."""
     dag_run_id = ULID()
     parent = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
@@ -1058,40 +1054,45 @@ async def test_handle_dynamic_fanout_submits_children_and_presaves_collector():
 
     state_manager = _make_state_manager()
     state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
     state_manager.submit_task = AsyncMock()
-
-    # Set up get_queue_config to report non-rate-limited queues
     state_manager.get_queue_config = AsyncMock(return_value=None)
 
     processor = TaskProcessor(state_manager)
-    await processor._handle_dynamic_fanout(parent, fanout, [])
+    await processor._handle_dynamic_fanout(parent, fanout)
 
-    # init_fan_in called once with the run's dag_run_id, correct key, and both child IDs
-    fan_in_key = f"dag:fan-in:{collector.id}"
-    state_manager.init_fan_in.assert_awaited_once_with(
-        dag_run_id, fan_in_key, {c1.id, c2.id}, ttl=fanout.fan_in_ttl
-    )
-    # collector pre-saved once with parent_ids == all child IDs
-    state_manager.save_task.assert_awaited_once()
-    saved_task = state_manager.save_task.call_args[0][0]
+    # Everything goes in one dispatch_fanout call (one transaction on an atomic backend).
+    state_manager.dispatch_fanout.assert_awaited_once()
+    (run_id,) = state_manager.dispatch_fanout.call_args.args
+    dispatch = state_manager.dispatch_fanout.call_args.kwargs
+    assert run_id == dag_run_id
+    # No fan-in set for the collector: it waits on the arm instances, not on task ids.
+    assert dispatch["fan_ins"] == {}
+    saved_task = dispatch["collector"]
     assert saved_task.id == collector.id
-    assert set(saved_task.parent_ids) == {c1.id, c2.id}
+    assert saved_task.dag_run_id == dag_run_id
+    assert saved_task.scope_id == parent.scope_id
 
-    # children submitted via submit_tasks_batch, not submit_task
+    # One scope per arm, in item order, recorded against the fan-out (= the collector's id).
+    fanout_init = dispatch["fanout"]
+    assert fanout_init.fanout_id == collector.id
+    assert fanout_init.registrant == parent.id
+    assert [i.root_task_id for i in fanout_init.instances] == [c1.id, c2.id]
+    assert [i.item_index for i in fanout_init.instances] == [0, 1]
+
+    # Arms submitted in the same call, each in its own scope.
     state_manager.submit_task.assert_not_awaited()
-    state_manager.submit_tasks_batch.assert_awaited_once()
-    child_tasks = state_manager.submit_tasks_batch.call_args[0][0]
-    assert {ct.id for ct in child_tasks} == {c1.id, c2.id}
+    child_tasks = dispatch["arms"]
+    assert [ct.id for ct in child_tasks] == [c1.id, c2.id]
+    assert [ct.scope_id for ct in child_tasks] == [i.scope_id for i in fanout_init.instances]
+    assert len({ct.scope_id for ct in child_tasks}) == 2
     for ct in child_tasks:
         assert ct.parent_ids == [parent.id]
         assert ct.dag_run_id == dag_run_id
-    assert saved_task.dag_run_id == dag_run_id
 
 
 @pytest.mark.asyncio
 async def test_handle_dynamic_fanout_no_children_submits_collector_immediately():
-    """Degenerate fan-out with no children submits the collector directly."""
+    """Degenerate fan-out with no arms submits the collector as the dispatcher's successor."""
     dag_run_id = ULID()
     parent = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
@@ -1106,93 +1107,27 @@ async def test_handle_dynamic_fanout_no_children_submits_collector_immediately()
 
     state_manager = _make_state_manager()
     state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
-    state_manager.submit_task = AsyncMock()
 
     processor = TaskProcessor(state_manager)
-    await processor._handle_dynamic_fanout(parent, fanout, [])
+    await processor._handle_dynamic_fanout(parent, fanout)
 
     state_manager.init_fan_in.assert_not_called()
-    state_manager.submit_task.assert_awaited_once()
-    submitted = state_manager.submit_task.call_args[0][0]
+    state_manager.spawn.assert_awaited_once()
+    (submitted,) = state_manager.spawn.call_args.args[0]
     assert submitted.id == collector.id
     assert submitted.dag_run_id == dag_run_id
+    assert state_manager.spawn.call_args.kwargs == {"registrant": parent.id, "markers": ()}
 
 
 @pytest.mark.asyncio
-async def test_handle_dynamic_fanout_no_children_logs_and_does_not_raise_on_rate_limit(caplog):
-    """A rate-limited degenerate-collector submission is logged, not propagated."""
-    dag_run_id = ULID()
-    parent = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="dispatcher",
-        version=1,
-        status=TaskStatus.COMPLETED,
-        queue="default",
-        dag_run_id=dag_run_id,
-    )
-    collector = DAGNode("aggregator")
-    fanout = DynamicFanOut(arms=[], collector=collector)
-
-    state_manager = _make_state_manager()
-    state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
-    state_manager.submit_task = AsyncMock(side_effect=TaskRateLimitedError("queue is full"))
-
-    processor = TaskProcessor(state_manager)
-    with caplog.at_level(logging.ERROR):
-        await processor._handle_dynamic_fanout(parent, fanout, [])  # must not raise
-
-    assert any("rejected by rate" in record.message for record in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_handle_dynamic_fanout_no_children_with_outer_fan_in_still_delegates():
+async def test_handle_dynamic_fanout_multi_step_arms_are_not_wired_to_the_collector():
     """
-    Degenerate (zero-arm) fan-out must still delegate outer fan-in callbacks to the solo collector.
+    A multi-step arm needs no wiring to the collector: its scope tracks it.
 
-    Regression test: the zero-arm early return used to submit the collector without
-    ever calling delegate_fan_in, so an outer fan-in waiting on the parent would
-    never be closed and would hang forever.
+    The arm's last step carries no FanInCallback; whatever the arm runs, the collector
+    is submitted when its scope has no pending work left.
     """
     dag_run_id = ULID()
-    outer_fan_in_key = "dag:fan-in:outer-collector"
-    outer_fan_in_cb = FanInCallback(
-        task=DAGTaskSpec(name="outer_collect", queue="default"),
-        fan_in_key=outer_fan_in_key,
-    )
-    parent = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="dispatcher",
-        version=1,
-        status=TaskStatus.COMPLETED,
-        queue="default",
-        dag_run_id=dag_run_id,
-        dag_callbacks=[outer_fan_in_cb],
-    )
-    collector = DAGNode("aggregator")
-    fanout = DynamicFanOut(arms=[], collector=collector, propagate_fan_in=True)
-
-    state_manager = _make_state_manager()
-    state_manager.submit_task = AsyncMock()
-    state_manager.task_state.delegate_fan_in = AsyncMock()
-
-    processor = TaskProcessor(state_manager)
-    await processor._handle_dynamic_fanout(parent, fanout, [outer_fan_in_cb])
-
-    state_manager.task_state.delegate_fan_in.assert_awaited_once_with(
-        dag_run_id, outer_fan_in_key, parent.id, collector.id
-    )
-    state_manager.submit_task.assert_awaited_once()
-    submitted = state_manager.submit_task.call_args[0][0]
-    assert submitted.id == collector.id
-    assert outer_fan_in_cb in submitted.dag_callbacks
-
-
-@pytest.mark.asyncio
-async def test_handle_dynamic_fanout_multi_step_arms_wires_fan_in_to_terminals():
-    """Fan-in is attached to terminal (leaf) nodes, not arm roots, for multi-step arms."""
-    dag_run_id = ULID()
     parent = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
         name="dispatcher",
@@ -1201,7 +1136,6 @@ async def test_handle_dynamic_fanout_multi_step_arms_wires_fan_in_to_terminals()
         queue="default",
         dag_run_id=dag_run_id,
     )
-    # arm: root_a → step_a (terminal); root_b is single-step (its own terminal)
     root_a = DAGNode("root_a")
     step_a = DAGNode("step_a")
     root_a.then(step_a)
@@ -1211,40 +1145,25 @@ async def test_handle_dynamic_fanout_multi_step_arms_wires_fan_in_to_terminals()
 
     state_manager = _make_state_manager()
     state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
-    state_manager.submit_task = AsyncMock()
     state_manager.get_queue_config = AsyncMock(return_value=None)
 
     processor = TaskProcessor(state_manager)
-    await processor._handle_dynamic_fanout(parent, fanout, [])
+    await processor._handle_dynamic_fanout(parent, fanout)
 
-    # Collector fan-in must wait for {step_a, root_b} — the *terminals* — not {root_a, root_b}.
-    collector_fan_in_key = f"dag:fan-in:{collector.id}"
-    init_calls = {call[0][1]: call[0][2] for call in state_manager.init_fan_in.call_args_list}
-    assert all(call[0][0] == dag_run_id for call in state_manager.init_fan_in.call_args_list)
-    assert collector_fan_in_key in init_calls
-    assert init_calls[collector_fan_in_key] == {step_a.id, root_b.id}
-
-    # Arm roots are submitted (not terminals); step_a's callbacks wire it to the collector.
-    arm_tasks = state_manager.submit_tasks_batch.call_args[0][0]
-    assert {t.id for t in arm_tasks} == {root_a.id, root_b.id}
-
-    # Verify the callback chain is baked correctly into root_a_task so that at
-    # execution time root_a → (submits) step_a → (decrements fan-in) → collector.
-    arm_tasks_by_id = {t.id: t for t in arm_tasks}
-    root_a_task = arm_tasks_by_id[root_a.id]
-    assert len(root_a_task.dag_callbacks) == 1
-    assert isinstance(root_a_task.dag_callbacks[0], SimpleCallback)
-    step_a_spec = root_a_task.dag_callbacks[0].task
-    assert step_a_spec.id == step_a.id
-    fan_in_cbs = [cb for cb in step_a_spec.dag_callbacks if isinstance(cb, FanInCallback)]
-    assert len(fan_in_cbs) == 1
-    assert fan_in_cbs[0].fan_in_key == collector_fan_in_key
+    dispatch = state_manager.dispatch_fanout.call_args.kwargs
+    assert dispatch["fan_ins"] == {}
+    arm_tasks = {t.id: t for t in dispatch["arms"]}
+    assert set(arm_tasks) == {root_a.id, root_b.id}
+    (chain,) = arm_tasks[root_a.id].dag_callbacks
+    assert isinstance(chain, SimpleCallback)
+    assert chain.task.id == step_a.id
+    assert chain.task.dag_callbacks == []
+    assert arm_tasks[root_b.id].dag_callbacks == []
 
 
 @pytest.mark.asyncio
-async def test_handle_dynamic_fanout_arm_with_static_diamond_inits_both_fan_ins():
-    """An arm with a static diamond sub-graph initialises both the inner and outer fan-in sets."""
+async def test_handle_dynamic_fanout_arm_with_static_diamond_inits_its_join():
+    """A static diamond inside an arm keeps its own join; the collector has none."""
     dag_run_id = ULID()
     parent = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
@@ -1261,61 +1180,37 @@ async def test_handle_dynamic_fanout_arm_with_static_diamond_inits_both_fan_ins(
     merge_node = DAGNode("merge_node")
     arm_root.then(b1, b2)
     DAGNode.merge(b1, b2, into=merge_node)
-    # arm_B: single-step
     arm_b = DAGNode("arm_b")
     collector = DAGNode("collector")
     fanout = DynamicFanOut(arms=[arm_root, arm_b], collector=collector)
 
     state_manager = _make_state_manager()
     state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
-    state_manager.submit_task = AsyncMock()
     state_manager.get_queue_config = AsyncMock(return_value=None)
 
     processor = TaskProcessor(state_manager)
-    await processor._handle_dynamic_fanout(parent, fanout, [])
+    await processor._handle_dynamic_fanout(parent, fanout)
 
-    outer_key = f"dag:fan-in:{collector.id}"
     inner_key = f"dag:fan-in:{merge_node.id}"
-    init_calls = {c[0][1]: c[0][2] for c in state_manager.init_fan_in.call_args_list}
-    assert all(c[0][0] == dag_run_id for c in state_manager.init_fan_in.call_args_list)
+    dispatch = state_manager.dispatch_fanout.call_args.kwargs
+    assert dispatch["fan_ins"] == {inner_key: {b1.id, b2.id}}
+    assert state_manager.dispatch_fanout.call_args.args == (dag_run_id,)
 
-    # Outer fan-in: collector waits for the terminal of arm_A (merge_node) and arm_b.
-    assert init_calls[outer_key] == {merge_node.id, arm_b.id}
-    # Inner (static) fan-in within arm_A: merge_node waits for b1 and b2.
-    assert init_calls[inner_key] == {b1.id, b2.id}
-
-    # Only arm roots are submitted — the branch and merge nodes are interior.
-    arm_tasks = state_manager.submit_tasks_batch.call_args[0][0]
-    assert {t.id for t in arm_tasks} == {arm_root.id, arm_b.id}
-
-    # Verify the full callback chain baked into arm_root_task:
-    #   arm_root → SimpleCallback(b1), SimpleCallback(b2)
-    #   b1 → FanInCallback(inner_key, merge_node)
-    #   merge_node → FanInCallback(outer_key, collector)
-    arm_tasks_by_id = {t.id: t for t in arm_tasks}
-    arm_root_task = arm_tasks_by_id[arm_root.id]
-    child_ids = {cb.task.id for cb in arm_root_task.dag_callbacks if isinstance(cb, SimpleCallback)}
-    assert child_ids == {b1.id, b2.id}
-
+    arm_tasks = {t.id: t for t in dispatch["arms"]}
+    assert set(arm_tasks) == {arm_root.id, arm_b.id}
     b1_spec = next(
         cb.task
-        for cb in arm_root_task.dag_callbacks
+        for cb in arm_tasks[arm_root.id].dag_callbacks
         if isinstance(cb, SimpleCallback) and cb.task.id == b1.id
     )
-    inner_cbs = [cb for cb in b1_spec.dag_callbacks if isinstance(cb, FanInCallback)]
-    assert len(inner_cbs) == 1
-    assert inner_cbs[0].fan_in_key == inner_key
-
-    merge_spec = inner_cbs[0].task
-    assert merge_spec.id == merge_node.id
-    outer_cbs = [cb for cb in merge_spec.dag_callbacks if isinstance(cb, FanInCallback)]
-    assert len(outer_cbs) == 1
-    assert outer_cbs[0].fan_in_key == outer_key
+    (inner_cb,) = [cb for cb in b1_spec.dag_callbacks if isinstance(cb, FanInCallback)]
+    assert inner_cb.fan_in_key == inner_key
+    assert inner_cb.task.id == merge_node.id
+    assert inner_cb.task.dag_callbacks == []  # the merge node is the arm's last step
 
 
 @pytest.mark.asyncio
-async def test_handle_declarative_fanout_arm_with_internal_fan_in_inits_both_fan_ins():
+async def test_handle_declarative_fanout_arm_with_internal_fan_in_inits_its_join():
     """
     A mermaid-parsed dispatcher whose arm itself contains a diamond wires up correctly end to end.
 
@@ -1334,7 +1229,7 @@ async def test_handle_declarative_fanout_arm_with_internal_fan_in_inits_both_fan
         E["arm_merge"]
         G["arm_terminal"]
         F["collector"]
-        A -->> B
+        A ==> B
         B --> C
         B --> D
         C --> E
@@ -1359,20 +1254,19 @@ async def test_handle_declarative_fanout_arm_with_internal_fan_in_inits_both_fan
 
     state_manager = _make_state_manager()
     state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
     state_manager.submit_tasks_batch = AsyncMock()
     state_manager.get_queue_config = AsyncMock(return_value=None)
 
     processor = TaskProcessor(state_manager)
     await processor._handle_declarative_fanout(parent, fanout_cb)
 
-    # Two fan-in sets initialised: the arm-internal diamond (arm_merge) and the
-    # outer collector waiting on the arm's terminal (arm_terminal).
-    init_calls = {c[0][1]: c[0][2] for c in state_manager.init_fan_in.call_args_list}
-    assert all(c[0][0] == dag_run_id for c in state_manager.init_fan_in.call_args_list)
-    assert len(init_calls) == 2
+    # One fan-in set: the arm-internal diamond (arm_merge). The collector has none;
+    # it waits on the arm's scope.
+    dispatch = state_manager.dispatch_fanout.call_args.kwargs
+    assert state_manager.dispatch_fanout.call_args.args == (dag_run_id,)
+    assert len(dispatch["fan_ins"]) == 1
 
-    submitted_arms = state_manager.submit_tasks_batch.call_args[0][0]
+    submitted_arms = dispatch["arms"]
     assert len(submitted_arms) == 1
     arm_root_task = submitted_arms[0]
 
@@ -1385,98 +1279,13 @@ async def test_handle_declarative_fanout_arm_with_internal_fan_in_inits_both_fan
     b2_fan_in = next(c for c in branch_cbs["branch_2"].task.dag_callbacks if isinstance(c, FanInCallback))
     assert b1_fan_in.fan_in_key == b2_fan_in.fan_in_key
     assert b1_fan_in.task.name == "arm_merge"
-    assert b1_fan_in.fan_in_key in init_calls
+    assert b1_fan_in.fan_in_key in dispatch["fan_ins"]
 
     # ...and arm_merge -> arm_terminal, chaining onward to the fan-out boundary.
     merge_spec = b1_fan_in.task
     assert len(merge_spec.dag_callbacks) == 1
     assert isinstance(merge_spec.dag_callbacks[0], SimpleCallback)
     assert merge_spec.dag_callbacks[0].task.name == "arm_terminal"
-
-
-@pytest.mark.asyncio
-async def test_handle_dynamic_fanout_with_outer_fan_in_delegates_to_collector():
-    """When the parent has outer FanInCallbacks the collector inherits them and delegate_fan_in is called."""
-    dag_run_id = ULID()
-    outer_fan_in_key = "dag:fan-in:outer-collector"
-    outer_fan_in_cb = FanInCallback(
-        task=DAGTaskSpec(name="outer_collect", queue="default"),
-        fan_in_key=outer_fan_in_key,
-    )
-    parent = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="dispatcher",
-        version=1,
-        status=TaskStatus.COMPLETED,
-        queue="default",
-        dag_run_id=dag_run_id,
-        dag_callbacks=[outer_fan_in_cb],
-    )
-    arm = DAGNode("arm_task")
-    collector = DAGNode("inner_collect")
-    fanout = DynamicFanOut(arms=[arm], collector=collector, propagate_fan_in=True)
-
-    state_manager = _make_state_manager()
-    state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
-    state_manager.submit_task = AsyncMock()
-    state_manager.get_queue_config = AsyncMock(return_value=None)
-    state_manager.task_state.delegate_fan_in = AsyncMock()
-
-    processor = TaskProcessor(state_manager)
-    await processor._handle_dynamic_fanout(parent, fanout, [outer_fan_in_cb])
-
-    # delegate_fan_in must swap parent.id → collector.id in the outer fan-in set.
-    state_manager.task_state.delegate_fan_in.assert_awaited_once_with(
-        dag_run_id, outer_fan_in_key, parent.id, collector.id
-    )
-
-    # The collector task must carry the outer fan-in callback.
-    saved_collector = state_manager.save_task.call_args[0][0]
-    assert saved_collector.id == collector.id
-    assert outer_fan_in_cb in saved_collector.dag_callbacks
-
-
-@pytest.mark.asyncio
-async def test_handle_dynamic_fanout_propagate_fan_in_false_skips_delegation():
-    """propagate_fan_in=False means outer fan-in callbacks are NOT transferred to the collector."""
-    dag_run_id = ULID()
-    outer_fan_in_key = "dag:fan-in:outer-collector"
-    outer_fan_in_cb = FanInCallback(
-        task=DAGTaskSpec(name="outer_collect", queue="default"),
-        fan_in_key=outer_fan_in_key,
-    )
-    parent = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="dispatcher",
-        version=1,
-        status=TaskStatus.COMPLETED,
-        queue="default",
-        dag_run_id=dag_run_id,
-        dag_callbacks=[outer_fan_in_cb],
-    )
-    arm = DAGNode("arm_task")
-    collector = DAGNode("inner_collect")
-    # opt-out: the parent task's FanInCallback should fire immediately, not be delegated
-    fanout = DynamicFanOut(arms=[arm], collector=collector, propagate_fan_in=False)
-
-    state_manager = _make_state_manager()
-    state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
-    state_manager.submit_task = AsyncMock()
-    state_manager.get_queue_config = AsyncMock(return_value=None)
-    state_manager.task_state.delegate_fan_in = AsyncMock()
-
-    processor = TaskProcessor(state_manager)
-    # With propagate_fan_in=False, post_process passes outer_fan_in_cbs=[]
-    await processor._handle_dynamic_fanout(parent, fanout, [])
-
-    # No delegation — delegate_fan_in must not be called.
-    state_manager.task_state.delegate_fan_in.assert_not_awaited()
-
-    # The collector must NOT carry the outer fan-in callback.
-    saved_collector = state_manager.save_task.call_args[0][0]
-    assert outer_fan_in_cb not in saved_collector.dag_callbacks
 
 
 # ── declarative fan-out / _spec_to_dag_node (nested fan-out) ─────────────────
@@ -1494,7 +1303,7 @@ def test_spec_to_dag_node_preserves_nested_dynamic_fanout_callback():
     """
     arm_spec = DAGTaskSpec(id=ULID(), name="inner_arm", queue="default", version=1, parameters={})
     collector_spec = DAGTaskSpec(id=ULID(), name="inner_collector", queue="default", version=1, parameters={})
-    inner_fanout_cb = DynamicFanOutCallback(arm_root=arm_spec, collector=collector_spec, items_key="items")
+    inner_fanout_cb = DynamicFanOutCallback(arm_root=arm_spec, collector=collector_spec)
 
     dispatcher_spec = DAGTaskSpec(
         id=ULID(),
@@ -1520,7 +1329,7 @@ async def test_handle_declarative_fanout_preserves_nested_dispatch_on_arm_task()
     An arm task that is itself a nested dispatcher keeps its own DynamicFanOutCallback.
 
     End-to-end regression test for the canonical nested-fanout mermaid example
-    (A -->> B; B -->> R; R --o D; D --o C): when outer dispatcher A completes and
+    (A ==> B; B ==> R; R --o D; D --o C): when outer dispatcher A completes and
     _handle_declarative_fanout rebuilds/submits arm B, B's submitted task must still
     carry the inner DynamicFanOutCallback — otherwise B's own dispatch to R/D is
     silently dropped when B executes.
@@ -1540,9 +1349,7 @@ async def test_handle_declarative_fanout_preserves_nested_dispatch_on_arm_task()
     inner_collector_spec = DAGTaskSpec(
         id=ULID(), name="inner_collector", queue="default", version=1, parameters={}
     )
-    inner_fanout_cb = DynamicFanOutCallback(
-        arm_root=inner_arm_spec, collector=inner_collector_spec, items_key="items"
-    )
+    inner_fanout_cb = DynamicFanOutCallback(arm_root=inner_arm_spec, collector=inner_collector_spec)
 
     # The outer arm template ("process_batch") is itself a nested dispatcher.
     outer_arm_root = DAGTaskSpec(
@@ -1556,21 +1363,18 @@ async def test_handle_declarative_fanout_preserves_nested_dispatch_on_arm_task()
     outer_collector_spec = DAGTaskSpec(
         id=ULID(), name="aggregate_all", queue="default", version=1, parameters={}
     )
-    outer_cb = DynamicFanOutCallback(
-        arm_root=outer_arm_root, collector=outer_collector_spec, items_key="items"
-    )
+    outer_cb = DynamicFanOutCallback(arm_root=outer_arm_root, collector=outer_collector_spec)
 
     state_manager = _make_state_manager()
     state_manager.init_fan_in = AsyncMock()
-    state_manager.save_task = AsyncMock()
     state_manager.submit_tasks_batch = AsyncMock()
     state_manager.get_queue_config = AsyncMock(return_value=None)
 
     processor = TaskProcessor(state_manager)
     await processor._handle_declarative_fanout(parent, outer_cb)
 
-    state_manager.submit_tasks_batch.assert_awaited_once()
-    submitted_arms = state_manager.submit_tasks_batch.call_args[0][0]
+    state_manager.dispatch_fanout.assert_awaited_once()
+    submitted_arms = state_manager.dispatch_fanout.call_args.kwargs["arms"]
     assert len(submitted_arms) == 1
     arm_task = submitted_arms[0]
     nested_cbs = [cb for cb in arm_task.dag_callbacks if isinstance(cb, DynamicFanOutCallback)]
@@ -1659,7 +1463,7 @@ async def test_monitor_task_cancellation_calls_handle_user_cancelled_task():
         queue="test_queue",
     )
     state_manager = _make_state_manager()
-    state_manager.monitor_task_cancellation.side_effect = UserCancellationError("cancelled")
+    state_manager.cancels.monitor_task_cancellation.side_effect = UserCancellationError("cancelled")
 
     processor = TaskProcessor(state_manager)
     with patch.object(processor, "handle_user_cancelled_task", new_callable=AsyncMock) as mock_handle:
@@ -1686,7 +1490,7 @@ async def test_monitor_task_cancellation_reraises_stale_error_without_handling()
         queue="test_queue",
     )
     state_manager = _make_state_manager()
-    state_manager.monitor_task_cancellation.side_effect = StaleTaskCancelledError("stale")
+    state_manager.cancels.monitor_task_cancellation.side_effect = StaleTaskCancelledError("stale")
 
     processor = TaskProcessor(state_manager)
     with (
@@ -1728,14 +1532,20 @@ async def test_post_process_triggers_dag_callbacks():
     await processor.post_process(parent)
 
     # Exactly one child task should have been submitted (one SimpleCallback)
-    state_manager.submit_tasks_batch.assert_awaited_once()
-    submitted = state_manager.submit_tasks_batch.call_args[0][0][0]
+    state_manager.submit_in_scope.assert_awaited_once()
+    submitted = state_manager.submit_in_scope.call_args[0][0][0]
     assert submitted.name == child_spec.name
+    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id}
 
 
 @pytest.mark.asyncio
-async def test_post_process_skipped_when_dag_run_cancelling():
-    """post_process spawns no descendants when the task's DAG run is marked cancelling."""
+async def test_post_process_runs_in_full_when_dag_run_cancelling():
+    """
+    A task that completed before the cancel reached it runs its post-processing as usual.
+
+    StateManager records what it spawns into a cancelling run CANCELLED instead of queueing
+    it (see test_dag_run_cancellation.py); the processor does not skip anything itself.
+    """
     dag_run_id = ULID()
     child_spec = DAGTaskSpec(name="child_task", queue="default")
     parent = Task(
@@ -1753,7 +1563,7 @@ async def test_post_process_skipped_when_dag_run_cancelling():
     processor = TaskProcessor(state_manager)
     await processor.post_process(parent)
 
-    state_manager.submit_tasks_batch.assert_not_awaited()
+    state_manager.submit_in_scope.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1774,12 +1584,13 @@ async def test_post_process_skips_cancelling_check_for_non_dag_task():
     await processor.post_process(parent)
 
     state_manager.is_dag_run_cancelling.assert_not_awaited()
-    state_manager.submit_tasks_batch.assert_awaited_once()
+    state_manager.submit_in_scope.assert_awaited_once()
+    assert state_manager.submit_in_scope.call_args.kwargs == {"registrant": parent.id}
 
 
 @pytest.mark.asyncio
 async def test_process_completed_task_records_post_process_failure_without_raising():
-    """A post_process failure is logged, recorded on the task, and does not propagate."""
+    """A post_process failure marks the task CONTINUATION_FAILED, keeps its results, and does not propagate."""
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
         name="test_task",
@@ -1789,7 +1600,7 @@ async def test_process_completed_task_records_post_process_failure_without_raisi
         queue="test_queue",
     )
     state_manager = _make_state_manager()
-    task_function = AsyncMock(return_value=TaskResult(results={}))
+    task_function = AsyncMock(return_value=TaskResult(results={"answer": 42}))
     task_config = TaskConfig(name="test_task", version=1, function=task_function, timeout=10)
 
     with (
@@ -1800,9 +1611,11 @@ async def test_process_completed_task_records_post_process_failure_without_raisi
         with patch.object(processor, "post_process", AsyncMock(side_effect=RuntimeError("boom"))):
             result_task = await processor.process(task)  # must not raise
 
-    assert result_task.status == TaskStatus.COMPLETED
+    assert result_task.status == TaskStatus.CONTINUATION_FAILED
+    assert result_task.continuation_pending is True
+    assert result_task.results == {"answer": 42}
     assert any("post_process failed" in e and "boom" in e for e in result_task.errors)
-    assert state_manager.save_task.call_count >= 2  # once on start, once from the failure handler
+    state_manager.fail_continuation.assert_awaited_once_with(result_task, expected=TaskStatus.COMPLETED)
     mock_counter.add.assert_called_once()
 
 
@@ -1824,54 +1637,7 @@ async def test_post_process_with_dynamic_fanout_calls_handle_dynamic_fanout():
     with patch.object(processor, "_handle_dynamic_fanout", new_callable=AsyncMock) as mock_fanout:
         await processor.post_process(parent, dynamic_fanout=fanout)
 
-    mock_fanout.assert_awaited_once_with(parent, fanout, [])
-
-
-@pytest.mark.asyncio
-async def test_post_process_declarative_fanout_skips_delegated_outer_fan_in():
-    """
-    An outer fan-in member that is also a declarative dispatcher must not re-decrement its delegated key.
-
-    Regression test: post_process's skip_fan_in_keys was only ever computed from
-    the programmatic `dynamic_fanout` parameter, never from a declarative
-    DynamicFanOutCallback's own propagate_fan_in — so a nested-declarative
-    dispatcher that was also an outer fan-in member always fell through to
-    generate_callbacks, hit the already-renamed key, and logged a spurious
-    "skipping collector" warning plus a wasted round trip on every completion.
-    """
-    dag_run_id = ULID()
-    outer_fan_in_key = "dag:fan-in:outer-collector"
-    outer_fan_in_cb = FanInCallback(
-        task=DAGTaskSpec(name="outer_collect", queue="default"),
-        fan_in_key=outer_fan_in_key,
-    )
-    inner_fanout_cb = DynamicFanOutCallback(
-        arm_root=DAGTaskSpec(name="inner_worker", queue="default"),
-        collector=DAGTaskSpec(name="inner_collector", queue="default"),
-        items_key="items",
-    )
-    parent = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="dispatcher",
-        version=1,
-        status=TaskStatus.COMPLETED,
-        queue="default",
-        dag_run_id=dag_run_id,
-        dag_callbacks=[outer_fan_in_cb, inner_fanout_cb],
-    )
-
-    state_manager = _make_state_manager()
-    state_manager.task_state.fan_in_complete = AsyncMock()
-
-    processor = TaskProcessor(state_manager)
-    with patch.object(processor, "_handle_declarative_fanout", new_callable=AsyncMock) as mock_declarative:
-        await processor.post_process(parent)
-
-    mock_declarative.assert_awaited_once_with(parent, inner_fanout_cb)
-    # The outer FanInCallback's key must be skipped here -- _handle_declarative_fanout
-    # (mocked above, but exercised for real in test_handle_declarative_fanout_*) is
-    # responsible for delegating it via delegate_fan_in instead.
-    state_manager.task_state.fan_in_complete.assert_not_awaited()
+    mock_fanout.assert_awaited_once_with(parent, fanout)
 
 
 @pytest.mark.asyncio
@@ -2052,172 +1818,12 @@ async def test_run_treats_stale_task_cancelled_error_as_clean_exit():
 # ── post_process_error ────────────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-async def test_post_process_error_submits_error_callbacks():
-    """post_process_error submits tasks returned by generate_error_callbacks."""
-    error_spec = DAGTaskSpec(name="error_handler")
-    child_spec = DAGTaskSpec(name="child")
-    task = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="test_task",
-        version=1,
-        queue="default",
-        status=TaskStatus.FAILED,
-        dag_callbacks=[SimpleCallback(task=child_spec, error_callback=error_spec)],
-    )
-    state_manager = _make_state_manager()
-
-    processor = TaskProcessor(state_manager)
-    await processor.post_process_error(task)
-
-    state_manager.submit_tasks_batch.assert_awaited_once()
-    submitted = state_manager.submit_tasks_batch.call_args[0][0][0]
-    assert submitted.id == error_spec.id
-    assert submitted.parent_ids == [task.id]
-
-
-@pytest.mark.asyncio
-async def test_post_process_error_no_error_callbacks_does_nothing():
-    """post_process_error does not call submit_task when no error callbacks are set."""
-    task = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="test_task",
-        version=1,
-        queue="default",
-        status=TaskStatus.FAILED,
-        dag_callbacks=[SimpleCallback(task=DAGTaskSpec(name="child"))],
-    )
-    state_manager = _make_state_manager()
-
-    processor = TaskProcessor(state_manager)
-    await processor.post_process_error(task)
-
-    state_manager.submit_tasks_batch.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_process_failed_task_records_post_process_error_failure_without_raising():
-    """A post_process_error failure is logged, recorded on the task, and does not propagate."""
-    task = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="test_task",
-        version=1,
-        parameters={},
-        status=TaskStatus.SUBMITTED,
-        queue="test_queue",
-    )
-    state_manager = _make_state_manager()
-    task_function = AsyncMock(side_effect=ValueError("boom"))
-    task_config = TaskConfig(name="test_task", version=1, function=task_function, timeout=10, max_retries=0)
-
-    with (
-        patch("jobbers.task_processor.get_task_config", return_value=task_config),
-        patch("jobbers.task_processor.post_process_failures") as mock_counter,
-    ):
-        processor = TaskProcessor(state_manager)
-        with patch.object(processor, "post_process_error", AsyncMock(side_effect=RuntimeError("kaboom"))):
-            result_task = await processor.process(task)  # must not raise
-
-    assert result_task.status == TaskStatus.FAILED
-    assert any("post_process failed" in e and "kaboom" in e for e in result_task.errors)
-    mock_counter.add.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_failed_task_triggers_error_callback():
-    """When a task fails with an unexpected exception, error callbacks are submitted."""
-    error_spec = DAGTaskSpec(name="error_handler")
-    child_spec = DAGTaskSpec(name="child")
-    task = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="test_task",
-        version=1,
-        status=TaskStatus.SUBMITTED,
-        queue="default",
-        dag_callbacks=[SimpleCallback(task=child_spec, error_callback=error_spec)],
-    )
-    state_manager = _make_state_manager()
-
-    task_function = AsyncMock(side_effect=RuntimeError("boom"))
-    task_config = TaskConfig(name="test_task", version=1, function=task_function, timeout=10, max_retries=0)
-
-    with patch("jobbers.task_processor.get_task_config", return_value=task_config):
-        processor = TaskProcessor(state_manager)
-        result = await processor.process(task)
-
-    assert result.status == TaskStatus.FAILED
-    state_manager.submit_tasks_batch.assert_awaited_once()
-    submitted = state_manager.submit_tasks_batch.call_args[0][0][0]
-    assert submitted.id == error_spec.id
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("trigger_status", ["stalled", "cancelled", "dropped"])
-async def test_non_failed_terminal_statuses_do_not_trigger_error_callback(trigger_status):
-    """
-    STALLED, CANCELLED, and DROPPED tasks must not fire error callbacks.
-
-    Only FAILED represents a task that ran and produced an actionable error.
-    The other terminal statuses are control-flow outcomes (user stopped it,
-    system stopped it, or it was never registered) where firing an error
-    callback would be surprising and is explicitly not supported.
-    """
-    error_spec = DAGTaskSpec(name="error_handler")
-    child_spec = DAGTaskSpec(name="child")
-    task = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="test_task",
-        version=1,
-        status=TaskStatus.SUBMITTED,
-        queue="default",
-        dag_callbacks=[SimpleCallback(task=child_spec, error_callback=error_spec)],
-    )
-    state_manager = _make_state_manager()
-
-    if trigger_status == "stalled":
-        # CancelledError from the system with STOP policy → STALLED
-        task_function = AsyncMock(side_effect=asyncio.CancelledError)
-        task_config = TaskConfig(
-            name="test_task",
-            version=1,
-            function=task_function,
-            timeout=10,
-            on_shutdown=TaskShutdownPolicy.STOP,
-        )
-        with patch("jobbers.task_processor.get_task_config", return_value=task_config):
-            processor = TaskProcessor(state_manager)
-            with contextlib.suppress(asyncio.CancelledError):
-                await processor.process(task)
-        assert task.status == TaskStatus.STALLED
-    elif trigger_status == "cancelled":
-        # Simulate user cancellation: the cancellation monitor sets status to
-        # CANCELLED before CancelledError reaches the process() handler.
-        async def user_cancelled_fn(**_):
-            task.set_status(TaskStatus.CANCELLED)
-            raise asyncio.CancelledError
-
-        task_config = TaskConfig(name="test_task", version=1, function=user_cancelled_fn, timeout=10)
-        with patch("jobbers.task_processor.get_task_config", return_value=task_config):
-            processor = TaskProcessor(state_manager)
-            with contextlib.suppress(asyncio.CancelledError):
-                await processor.process(task)
-        assert task.status == TaskStatus.CANCELLED
-    else:
-        # Unknown task type → DROPPED
-        with patch("jobbers.task_processor.get_task_config", return_value=None):
-            processor = TaskProcessor(state_manager)
-            await processor.process(task)
-        assert task.status == TaskStatus.DROPPED
-
-    state_manager.submit_tasks_batch.assert_not_awaited()
-
-
 # ── handle_success cron_id branch ────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_handle_success_without_cron_id_calls_save_task_if_status():
-    """handle_success CAS-guards the save against the task's prior STARTED status when cron_id is None."""
+async def test_handle_success_without_cron_id_calls_complete_task():
+    """handle_success saves through complete_task, the compare-and-set from STARTED."""
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
         name="test_task",
@@ -2230,13 +1836,13 @@ async def test_handle_success_without_cron_id_calls_save_task_if_status():
     processor = TaskProcessor(state_manager)
     await processor.handle_success(task)
 
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    state_manager.complete_task.assert_awaited_once_with(task)
     assert task.status == TaskStatus.COMPLETED
 
 
 @pytest.mark.asyncio
 async def test_handle_success_drops_write_and_counts_when_task_marked_stale():
-    """When save_task_if_status's CAS fails (task marked STALLED meanwhile), the result is dropped and counted."""
+    """When complete_task's CAS fails (task marked STALLED meanwhile), the result is dropped and counted."""
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
         name="test_task",
@@ -2246,19 +1852,19 @@ async def test_handle_success_drops_write_and_counts_when_task_marked_stale():
         cron_id=None,
     )
     state_manager = _make_state_manager()
-    state_manager.task_state.save_task_if_status.return_value = False
+    state_manager.complete_task.return_value = False
     processor = TaskProcessor(state_manager)
 
     with patch("jobbers.task_processor.tasks_completed_after_stale") as mock_counter:
         await processor.handle_success(task)
 
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    state_manager.complete_task.assert_awaited_once_with(task)
     mock_counter.add.assert_called_once_with(1, {"queue": task.queue, "task": task.name})
 
 
 @pytest.mark.asyncio
-async def test_handle_success_with_cron_id_uses_complete_cron_task():
-    """handle_success delegates to complete_cron_task (not save_task) when cron_id is set."""
+async def test_handle_success_with_cron_id_uses_complete_task():
+    """handle_success saves a cron task through complete_task too, which clears its active run."""
     cron_id = ULID()
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
@@ -2273,8 +1879,7 @@ async def test_handle_success_with_cron_id_uses_complete_cron_task():
     processor = TaskProcessor(state_manager)
     await processor.handle_success(task)
 
-    state_manager.save_task.assert_not_awaited()
-    state_manager.complete_cron_task.assert_awaited_once_with(task)
+    state_manager.complete_task.assert_awaited_once_with(task)
     assert task.status == TaskStatus.COMPLETED
 
 
@@ -2282,7 +1887,7 @@ async def test_handle_success_with_cron_id_uses_complete_cron_task():
 
 
 @pytest.mark.asyncio
-async def test_handle_user_cancelled_task_calls_save_task_if_status():
+async def test_handle_user_cancelled_task_saves_compare_and_set_on_started():
     """handle_user_cancelled_task CAS-guards the save against the task's prior STARTED status."""
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
@@ -2296,13 +1901,13 @@ async def test_handle_user_cancelled_task_calls_save_task_if_status():
 
     await processor.handle_user_cancelled_task(task)
 
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
     assert task.status == TaskStatus.CANCELLED
 
 
 @pytest.mark.asyncio
 async def test_handle_user_cancelled_task_drops_write_and_counts_when_task_marked_stale():
-    """When save_task_if_status's CAS fails (task marked STALLED meanwhile), the cancellation is dropped and counted."""
+    """When the compare-and-set fails (task marked STALLED meanwhile), the cancellation is dropped and counted."""
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
         name="test_task",
@@ -2311,14 +1916,15 @@ async def test_handle_user_cancelled_task_drops_write_and_counts_when_task_marke
         queue="default",
     )
     state_manager = _make_state_manager()
-    state_manager.task_state.save_task_if_status.return_value = False
+    state_manager.save_started_task_outcome.return_value = False
     processor = TaskProcessor(state_manager)
 
     with patch("jobbers.task_processor.tasks_completed_after_stale") as mock_counter:
-        await processor.handle_user_cancelled_task(task)
+        applied = await processor.handle_user_cancelled_task(task)
 
-    state_manager.task_state.save_task_if_status.assert_awaited_once_with(task, TaskStatus.STARTED)
+    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
     mock_counter.add.assert_called_once_with(1, {"queue": task.queue, "task": task.name})
+    assert applied is False  # the worker skips its follow-on cleanup
 
 
 @pytest.mark.asyncio
@@ -2428,51 +2034,6 @@ async def test_timeout_retry_delay_uses_pre_increment_attempt(
     )
 
 
-@pytest.mark.asyncio
-async def test_retried_task_does_not_trigger_error_callback():
-    """A task being retried (SCHEDULED) does not fire error callbacks."""
-    error_spec = DAGTaskSpec(name="error_handler")
-    child_spec = DAGTaskSpec(name="child")
-    task = Task(
-        id="01JQC31AJP7TSA9X8AEP64XG08",
-        name="test_task",
-        version=1,
-        status=TaskStatus.SUBMITTED,
-        queue="default",
-        dag_callbacks=[SimpleCallback(task=child_spec, error_callback=error_spec)],
-    )
-    state_manager = _make_state_manager()
-    state_manager.submit_task = AsyncMock()
-
-    task_config = _retryable_config(max_retries=3)
-    task_config.function = AsyncMock(
-        side_effect=task_config.expected_exceptions[0]("retrying")
-        if task_config.expected_exceptions
-        else ValueError("retrying")
-    )
-
-    # Use an expected exception so retry logic kicks in
-    async def failing_fn(**_):
-        raise ValueError("retry me")
-
-    task_config = TaskConfig(
-        name="test_task",
-        version=1,
-        function=failing_fn,
-        timeout=10,
-        max_retries=3,
-        retry_delay=5,
-        expected_exceptions=(ValueError,),
-    )
-
-    with patch("jobbers.task_processor.get_task_config", return_value=task_config):
-        processor = TaskProcessor(state_manager)
-        result = await processor.process(task)
-
-    assert result.status == TaskStatus.SCHEDULED
-    state_manager.submit_task.assert_not_awaited()
-
-
 # ── FromParent ────────────────────────────────────────────────────────────────
 
 
@@ -2516,8 +2077,8 @@ async def test_from_parent_single_parent_key_present_injects_scalar():
 
 
 @pytest.mark.asyncio
-async def test_from_parent_single_parent_key_absent_no_default_raises_type_error():
-    """Key absent + no Python default -- the kwarg is omitted and the call itself raises."""
+async def test_from_parent_single_parent_key_absent_no_default_fails_the_task():
+    """Key absent + no Python default -- the kwarg is omitted, the call raises, and the task fails."""
     parent_id = ULID()
     task = _make_from_parent_task([parent_id])
     state_manager = _make_state_manager()
@@ -2532,8 +2093,10 @@ async def test_from_parent_single_parent_key_absent_no_default_raises_type_error
             task.__class__, "parent_results", new_callable=AsyncMock, return_value={parent_id: {}}
         ):
             processor = TaskProcessor(state_manager)
-            with pytest.raises(TypeError):
-                await processor.process(task)
+            result = await processor.process(task)
+    assert result.status == TaskStatus.FAILED
+    assert any("missing 1 required positional argument" in e for e in result.errors)
+    state_manager.fail_task.assert_awaited_once_with(task)
 
 
 @pytest.mark.asyncio
@@ -2562,8 +2125,8 @@ async def test_from_parent_single_parent_key_absent_with_python_default_uses_it(
 
 
 @pytest.mark.asyncio
-async def test_from_parent_wrong_parent_count_always_raises():
-    """many=False requires exactly one parent -- always raises, regardless of what the parents' data contains."""
+async def test_from_parent_wrong_parent_count_always_fails_the_task():
+    """many=False requires exactly one parent -- always fails the task, whatever the parents' data contains."""
     p1, p2 = ULID(), ULID()
     task = _make_from_parent_task([p1, p2])
     state_manager = _make_state_manager()
@@ -2582,8 +2145,9 @@ async def test_from_parent_wrong_parent_count_always_raises():
                 task.__class__, "parent_results", new_callable=AsyncMock, return_value=parent_results
             ):
                 processor = TaskProcessor(state_manager)
-                with pytest.raises(ValueError, match="requires exactly one parent"):
-                    await processor.process(task)
+                result = await processor.process(task)
+                assert result.status == TaskStatus.FAILED
+                assert "requires exactly one parent" in result.errors[-1]
     assert calls == []
 
 
@@ -3029,6 +2593,41 @@ async def test_maybe_cleanup_runs_after_dynamic_fanout_registers_arms():
 
     assert task.status == TaskStatus.COMPLETED
     call_names = [c[0] for c in state_manager.mock_calls]
-    submit_index = call_names.index("submit_tasks_batch")
+    submit_index = call_names.index("dispatch_fanout")
     close_index = call_names.index("finalize_dag_run_task")
     assert submit_index < close_index, "arms must be registered before the dispatcher closes out of the run"
+
+
+@pytest.mark.asyncio
+async def test_process_copies_cleaner_fields_onto_task_before_saving_started():
+    """
+    The STARTED save carries the config's heartbeat interval and DLQ policy.
+
+    The Cleaner reads both off the stored task rather than the registry, because it never
+    imports the task module. The worker refreshes them at the start of every attempt, so
+    they reflect the code actually running the task.
+    """
+    seen: list[tuple[TaskStatus, dt.timedelta | None, DeadLetterPolicy]] = []
+
+    async def task_function() -> None: ...
+
+    task_config = TaskConfig(
+        name="test_task",
+        version=1,
+        function=task_function,
+        max_heartbeat_interval=dt.timedelta(minutes=5),
+        dead_letter_policy=DeadLetterPolicy.SAVE,
+    )
+    task = Task(id=ULID(), name="test_task", version=1, status=TaskStatus.SUBMITTED, queue="default")
+    state_manager = _make_state_manager()
+
+    async def _claim(t: Task) -> bool:
+        seen.append((t.status, t.max_heartbeat_interval, t.dead_letter_policy))
+        return True
+
+    state_manager.claim_task = AsyncMock(side_effect=_claim)
+
+    with patch("jobbers.task_processor.get_task_config", return_value=task_config):
+        await TaskProcessor(state_manager).process(task)
+
+    assert seen[0] == (TaskStatus.STARTED, dt.timedelta(minutes=5), DeadLetterPolicy.SAVE)

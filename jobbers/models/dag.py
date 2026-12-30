@@ -33,26 +33,6 @@ root.then(branch_a, branch_b)
 DAGNode.merge(branch_a, branch_b, into=collector)
 ```
 
-**Error callbacks:**
-
-Pass `on_error` to `then()` or `merge()` to submit a task when a node fails
-permanently (status `FAILED`, `CANCELLED`, `STALLED`, or `DROPPED`). The error
-task receives `parent_ids=[failing_task.id]` so it can look up the failure
-details via `await get_current_task().parent_results()`.
-
-```python
-# Fire a notification task if "process_data" fails:
-err = DAGNode("notify_failure", parameters={"channel": "ops"})
-a.then(b, on_error=err)
-
-# Fire a shared error handler if any fan-in predecessor fails:
-err = DAGNode("handle_pipeline_error")
-DAGNode.merge(branch_a, branch_b, into=collector, on_error=err)
-```
-
-Error callbacks only fire on *permanent* failure — tasks that are being retried
-do not trigger them. The error node itself is a plain `DAGNode` and can have its
-own `then()` chain if further steps are needed on failure.
 """
 
 from __future__ import annotations
@@ -60,10 +40,13 @@ from __future__ import annotations
 import datetime as dt  # noqa: TC003 -- resolved at runtime by Pydantic (DAGRunSummary.submitted_at)
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Annotated, Any, Literal, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, get_args, get_origin, get_type_hints
 
-from pydantic import BaseModel, Field, field_serializer
+from pydantic import BaseModel, Field, field_serializer, model_validator
 from ulid import ULID
+
+from jobbers.models.router import RouterFailureReason, RouterMode
+from jobbers.models.task_status import TaskStatus
 
 # ---------------------------------------------------------------------------
 # Serialisable specs (stored inside Task.dag_callbacks in Redis)
@@ -107,15 +90,8 @@ class DAGTaskSpec(BaseModel):
         new_callbacks: list[DAGCallback] = []
         for cb in self.dag_callbacks:
             if isinstance(cb, SimpleCallback):
-                new_err = cb.error_callback._remap(id_map) if cb.error_callback else None
-                new_callbacks.append(
-                    SimpleCallback(
-                        task=cb.task._remap(id_map),
-                        error_callback=new_err,
-                    )
-                )
+                new_callbacks.append(SimpleCallback(task=cb.task._remap(id_map)))
             elif isinstance(cb, FanInCallback):
-                new_err = cb.error_callback._remap(id_map) if cb.error_callback else None
                 new_child = cb.task._remap(id_map)
                 new_collector_id = id_map.setdefault(cb.task.id, new_child.id)
                 new_fan_in_key = f"dag:fan-in:{new_collector_id}"
@@ -123,20 +99,18 @@ class DAGTaskSpec(BaseModel):
                     FanInCallback(
                         task=new_child,
                         fan_in_key=new_fan_in_key,
-                        error_callback=new_err,
                     )
                 )
+            elif isinstance(cb, RouterCallback):
+                new_callbacks.append(RouterCallback(router=cb.router._remap(id_map)))
             else:
-                # DynamicFanOutCallback: remap arm_root and collector specs
-                new_err = cb.error_callback._remap(id_map) if cb.error_callback else None
+                # DynamicFanOutCallback: remap the arm source and collector specs
                 new_callbacks.append(
                     DynamicFanOutCallback(
-                        arm_root=cb.arm_root._remap(id_map),
+                        arm_root=cb.arm_root._remap(id_map) if cb.arm_root is not None else None,
+                        arm_router=cb.arm_router._remap(id_map) if cb.arm_router is not None else None,
                         collector=cb.collector._remap(id_map),
-                        items_key=cb.items_key,
                         fan_in_ttl=cb.fan_in_ttl,
-                        propagate_fan_in=cb.propagate_fan_in,
-                        error_callback=new_err,
                     )
                 )
         return DAGTaskSpec(
@@ -154,7 +128,6 @@ class SimpleCallback(BaseModel):
 
     type: Literal["simple"] = "simple"
     task: DAGTaskSpec
-    error_callback: DAGTaskSpec | None = None  # Submit when the parent task fails permanently
 
 
 class FanInCallback(BaseModel):
@@ -169,7 +142,11 @@ class FanInCallback(BaseModel):
     type: Literal["fan_in"] = "fan_in"
     task: DAGTaskSpec
     fan_in_key: str  # Redis SSET key tracking remaining predecessors
-    error_callback: DAGTaskSpec | None = None  # Submit when this predecessor fails permanently
+
+
+# The dispatcher result key a declarative fan-out reads its items from. Fixed: a
+# diagram has no way to name another, so neither does the callback.
+FANOUT_ITEMS_KEY = "items"
 
 
 class DynamicFanOutCallback(BaseModel):
@@ -180,36 +157,133 @@ class DynamicFanOutCallback(BaseModel):
     spawns one arm instance per entry.
 
     ``arm_root`` is a template ``DAGTaskSpec`` for the root of each arm chain.
-    Each entry in ``dispatcher.results[items_key]`` (a list of dicts) is
+    Each entry in ``dispatcher.results["items"]`` (a list of dicts) is
     shallow-merged into the arm root's parameters (entry values take precedence
     over the template's static parameters).
 
-    ``collector`` is submitted once all arm terminals have completed (fan-in).
-
-    ``propagate_fan_in`` mirrors the same field on ``DynamicFanOut``: when
-    ``True`` (the default), if this dispatcher is itself an arm of an outer
-    fan-in, the outer fan-in responsibility is transferred to ``collector``
-    so the outer fan-in waits for the collector rather than the dispatcher.
+    ``collector`` is submitted once every arm instance has finished: each instance
+    is tracked as a scope (``Task.scope_id``) that closes when it has no pending
+    work left. The collector keeps its spec id; it is also the fan-out's id.
 
     This callback type is produced by the mermaid parser when it encounters a
-    ``-->>`` fan-out edge.  Task functions that need runtime control over arm
+    ``==>`` fan-out edge.  Task functions that need runtime control over arm
     structure should continue to use ``DynamicFanOut`` / ``TaskResult`` instead.
     """
 
     type: Literal["dynamic_fanout"] = "dynamic_fanout"
-    arm_root: DAGTaskSpec
+    arm_root: DAGTaskSpec | None = None
+    # Set instead of ``arm_root`` when the arm root is chosen per item by a
+    # router (mermaid ``A ==> R``). Exactly one of the two is always set.
+    arm_router: RouterSpec | None = None
     collector: DAGTaskSpec
-    items_key: str = "items"
-    fan_in_ttl: int = 86400
-    propagate_fan_in: bool = True
-    error_callback: DAGTaskSpec | None = None
+    fan_in_ttl: int | None = None
+
+    @model_validator(mode="after")
+    def _check_arm_source(self) -> Self:
+        if (self.arm_root is None) == (self.arm_router is None):
+            raise ValueError("DynamicFanOutCallback requires exactly one of arm_root or arm_router")
+        return self
+
+
+class RouterSpec(BaseModel):
+    """
+    Serialisable specification for a router node (a mermaid rhombus).
+
+    ``router``/``version`` name a ``@register_router`` function; ``parameters``
+    come from the node label. ``candidates`` are the task nodes the router's
+    outgoing ``-->`` edges point at -- the router selects exactly one of them,
+    or none.
+
+    ``id`` is pre-assigned so generated diagrams can give the router node a
+    stable identifier alongside the task ULIDs.
+    """
+
+    id: ULID = Field(default_factory=ULID)
+    router: str
+    version: int = 0
+    parameters: dict[str, Any] = {}
+    candidates: list[DAGTaskSpec] = []
+
+    @field_serializer("id", when_used="json")
+    def serialize_id(self, value: ULID) -> str:
+        return str(value)
+
+    def _remap(self, id_map: dict[ULID, ULID]) -> RouterSpec:
+        return RouterSpec(
+            id=id_map.setdefault(self.id, ULID()),
+            router=self.router,
+            version=self.version,
+            parameters=self.parameters,
+            candidates=[c._remap(id_map) for c in self.candidates],
+        )
+
+
+class RouterCallback(BaseModel):
+    """
+    Run a router when the parent task completes and submit the candidate it picks.
+
+    Produced by the mermaid parser for a ``parent --> R`` edge into a rhombus
+    node. The router runs synchronously during callback handling; see
+    ``TaskProcessor._handle_router``. A routing that fails (the router raises, or matches
+    no or several candidates) halts: a FAILED placeholder stands in for the router.
+    """
+
+    type: Literal["router"] = "router"
+    router: RouterSpec
+
+
+class RouterPlaceholderParams(BaseModel):
+    """
+    The stored ``parameters`` of a ``jobbers__rerun_router`` placeholder.
+
+    A model rather than a bare dict because these keys are a contract across two modules
+    and a storage round trip: ``TaskProcessor`` writes them when a routing fails, and the
+    ``jobbers__rerun_router`` system task reads them back, possibly in a later process on
+    a different deploy. As loose dict keys, renaming one was a ``KeyError`` at best and a
+    silently wrong resume at worst. ``mode`` is required: a missing one would otherwise
+    have to be guessed, and guessing ``SIMPLE`` would re-run one selection where the whole
+    fan-out needed re-driving.
+
+    Typing the nested specs also means the round trip is validated at the boundary
+    instead of being re-parsed by hand at the read site.
+
+    ``fanout_callback`` is set only in ``PER_ITEM`` mode, where re-running means rebuilding
+    the entire fan-out rather than repeating one selection.
+
+    ``parent_is_terminal_on_decline`` says whether a resumed routing that declines reports
+    the parent as its arm's terminal, as an inline decline would have (see
+    ``build_router_placeholder``). Required for the same reason as ``mode``.
+    """
+
+    router_spec: RouterSpec
+    parent_id: ULID
+    reason: RouterFailureReason
+    retryable: bool
+    mode: RouterMode
+    parent_is_terminal_on_decline: bool
+    fanout_callback: DynamicFanOutCallback | None = None
+
+    @field_serializer("parent_id", when_used="json")
+    def serialize_parent_id(self, value: ULID) -> str:
+        return str(value)
+
+    @model_validator(mode="after")
+    def _check_fanout_matches_mode(self) -> Self:
+        if (self.mode is RouterMode.PER_ITEM) != (self.fanout_callback is not None):
+            raise ValueError("fanout_callback is required for PER_ITEM mode and only for that mode")
+        return self
 
 
 # Pydantic discriminated union – serialises/deserialises by the ``type`` field.
-DAGCallback = Annotated[SimpleCallback | FanInCallback | DynamicFanOutCallback, Field(discriminator="type")]
+DAGCallback = Annotated[
+    SimpleCallback | FanInCallback | DynamicFanOutCallback | RouterCallback,
+    Field(discriminator="type"),
+]
 
-# Allow self-referential DAGTaskSpec.dag_callbacks.
+# Allow self-referential DAGTaskSpec.dag_callbacks and the forward ref to RouterSpec.
+DynamicFanOutCallback.model_rebuild()
 DAGTaskSpec.model_rebuild()
+RouterPlaceholderParams.model_rebuild()
 
 
 def collect_fan_in_keys(spec: DAGTaskSpec) -> dict[str, set[ULID]]:
@@ -226,17 +300,57 @@ def collect_fan_in_keys(spec: DAGTaskSpec) -> dict[str, set[ULID]]:
             return
         visited.add(s.id)
         for cb in s.dag_callbacks:
+            if isinstance(cb, RouterCallback):
+                # Only one candidate is ever submitted, and which one is unknown
+                # until the router runs, so candidate subtrees' fan-in sets are
+                # initialised at routing time (TaskProcessor._handle_router)
+                # rather than pre-populated here for branches that may never run.
+                continue
             if isinstance(cb, DynamicFanOutCallback):
                 # Arm fan-in sets are initialised at runtime by the processor, so
-                # arm_root is intentionally not walked here. The collector, however,
-                # may itself feed into further static fan-ins (e.g. `collector --> D`
-                # in a mermaid diagram) — those need pre-populating like any other
-                # static edge, so walk into it.
+                # the arm source is intentionally not walked here. The collector,
+                # however, may itself feed into further static fan-ins (e.g.
+                # `collector --> D` in a mermaid diagram) — those need
+                # pre-populating like any other static edge, so walk into it.
                 _walk(cb.collector)
                 continue
             if isinstance(cb, FanInCallback):
                 result.setdefault(cb.fan_in_key, set()).add(s.id)
             _walk(cb.task)
+
+    _walk(spec)
+    return result
+
+
+def collect_queues(spec: DAGTaskSpec) -> set[str]:
+    """
+    Return every queue a DAG rooted at *spec* can submit to.
+
+    Unlike ``collect_fan_in_keys`` this walks everything, router candidates and fan-out
+    arms included: any of them may run, so each queue they name has to exist.
+    """
+    result: set[str] = set()
+    visited: set[ULID] = set()
+
+    def _walk(s: DAGTaskSpec) -> None:
+        if s.id in visited:
+            return
+        visited.add(s.id)
+        result.add(s.queue)
+        for cb in s.dag_callbacks:
+            match cb:
+                case SimpleCallback() | FanInCallback():
+                    _walk(cb.task)
+                case RouterCallback():
+                    for candidate in cb.router.candidates:
+                        _walk(candidate)
+                case DynamicFanOutCallback():
+                    if cb.arm_root is not None:
+                        _walk(cb.arm_root)
+                    if cb.arm_router is not None:
+                        for candidate in cb.arm_router.candidates:
+                            _walk(candidate)
+                    _walk(cb.collector)
 
     _walk(spec)
     return result
@@ -272,29 +386,30 @@ class DAGNode:
         self._queue = queue
         self._version = version
         self._parameters: dict[str, Any] = parameters or {}
-        # (successor_node, fan_in_key or None, error_node or None)
-        self._successors: list[tuple[DAGNode, str | None, DAGNode | None]] = []
-        # DynamicFanOutCallback entries declared via the mermaid parser (-->> / --o edges).
+        # (successor_node, fan_in_key or None)
+        self._successors: list[tuple[DAGNode, str | None]] = []
+        # DynamicFanOutCallback entries declared via the mermaid parser (==> / --o edges).
         self._fanout_callbacks: list[DynamicFanOutCallback] = []
+        # RouterCallback entries declared via the mermaid parser (--> into a rhombus node).
+        self._router_callbacks: list[RouterCallback] = []
 
     @property
     def id(self) -> ULID:
         """Pre-assigned task ULID for this node."""
         return self._id
 
+    @property
+    def queue(self) -> str:
+        """The queue this node's task runs on."""
+        return self._queue
+
     # ------------------------------------------------------------------
     # Graph construction helpers
     # ------------------------------------------------------------------
 
-    def then(
-        self,
-        *nodes: DAGNode,
-        on_error: DAGNode | None = None,
-    ) -> DAGNode:
+    def then(self, *nodes: DAGNode) -> DAGNode:
         """
         Chain: each of *nodes* runs immediately after *this* node completes.
-
-        Pass `on_error` to also submit an error task when *this* node fails permanently.
 
         Each successor is a chain-position task with exactly one parent (this
         node); annotate its function's parameters with ``FromParent(key)`` to
@@ -307,53 +422,17 @@ class DAGNode:
         ```
         """
         for node in nodes:
-            self._successors.append((node, None, on_error))
+            self._successors.append((node, None))
         return self
-
-    @classmethod
-    def find_terminals(cls, roots: list[DAGNode]) -> list[DAGNode]:
-        """
-        Return all leaf nodes (nodes with no successors) reachable from *roots*.
-
-        Used by the processor to determine which nodes should decrement the fan-in
-        set when dynamic fanout arms are multi-step chains rather than single tasks.
-
-        Deliberately looks only at `_successors`, not `_fanout_callbacks`: an arm
-        that is itself a nested dispatcher is still the correct initial terminal
-        here. Its provisional FanInCallback is dynamically delegated to its own
-        nested collector at runtime (see `_handle_declarative_fanout` /
-        `delegate_fan_in`) when that arm's `DynamicFanOutCallback.propagate_fan_in`
-        is True (the default). When it is False, this node completing — not its
-        nested tree completing — is exactly what should close the outer fan-in.
-        """
-        terminals: list[DAGNode] = []
-        visited: set[int] = set()
-
-        def _walk(node: DAGNode) -> None:
-            if id(node) in visited:
-                return
-            visited.add(id(node))
-            if not node._successors:
-                terminals.append(node)
-            else:
-                for successor, _, _ in node._successors:
-                    _walk(successor)
-
-        for root in roots:
-            _walk(root)
-        return terminals
 
     @classmethod
     def merge(
         cls,
         *predecessors: DAGNode,
         into: DAGNode,
-        on_error: DAGNode | None = None,
     ) -> DAGNode:
         """
         Fan-in: `into` runs only after *all* `predecessors` have completed.
-
-        Pass `on_error` to submit an error task when any predecessor fails permanently.
 
         `into` always receives 2+ parents (one per predecessor), so any of its
         function's parameters annotated ``FromParent(key)`` must use
@@ -373,7 +452,7 @@ class DAGNode:
         validate_fan_in_cardinality(predecessors, into)
         fan_in_key = f"dag:fan-in:{into._id}"
         for pred in predecessors:
-            pred._successors.append((into, fan_in_key, on_error))
+            pred._successors.append((into, fan_in_key))
         return into
 
     # ------------------------------------------------------------------
@@ -395,28 +474,21 @@ class DAGNode:
         """Attach a declarative ``DynamicFanOutCallback`` to this node (used by the mermaid parser)."""
         self._fanout_callbacks.append(cb)
 
+    def add_router_callback(self, cb: RouterCallback) -> None:
+        """Attach a declarative ``RouterCallback`` to this node (used by the mermaid parser)."""
+        self._router_callbacks.append(cb)
+
     def _callbacks_recursive(self) -> list[DAGCallback]:
         """Return the list of `DAGCallback` objects for this node's successors."""
         callbacks: list[DAGCallback] = []
-        for successor, fan_in_key, error_node in self._successors:
+        for successor, fan_in_key in self._successors:
             spec = successor.to_spec()
-            error_spec = error_node.to_spec() if error_node is not None else None
             if fan_in_key is None:
-                callbacks.append(
-                    SimpleCallback(
-                        task=spec,
-                        error_callback=error_spec,
-                    )
-                )
+                callbacks.append(SimpleCallback(task=spec))
             else:
-                callbacks.append(
-                    FanInCallback(
-                        task=spec,
-                        fan_in_key=fan_in_key,
-                        error_callback=error_spec,
-                    )
-                )
+                callbacks.append(FanInCallback(task=spec, fan_in_key=fan_in_key))
         callbacks.extend(self._fanout_callbacks)
+        callbacks.extend(self._router_callbacks)
         return callbacks
 
     def to_task(
@@ -454,7 +526,7 @@ class DAGNode:
             if id(node) in visited:
                 return
             visited.add(id(node))
-            for successor, fan_in_key, _error_node in node._successors:
+            for successor, fan_in_key in node._successors:
                 if fan_in_key is not None:
                     result.setdefault(fan_in_key, set()).add(node._id)
                 _walk(successor)
@@ -464,6 +536,9 @@ class DAGNode:
             for cb in node._fanout_callbacks:
                 for key, ids in collect_fan_in_keys(cb.collector).items():
                     result.setdefault(key, set()).update(ids)
+            # Router candidate subtrees are intentionally not walked: only one
+            # candidate ever runs, and which one is unknown until the router
+            # does. Their fan-in sets are initialised at routing time instead.
 
         _walk(self)
         return result
@@ -580,27 +655,89 @@ class DynamicFanOut:
     Describes runtime fan-out: a dynamic set of arms and a collector.
 
     Each element of *arms* may be either a single ``DAGNode`` or the root of a
-    multi-step sub-chain built with ``.then()`` and ``.merge()``.  The processor
-    automatically discovers the terminal (leaf) nodes of each arm and wires the
-    fan-in to those terminals, so the collector fires only after every arm has
-    fully completed.
+    multi-step sub-chain built with ``.then()`` and ``.merge()``.  Each arm runs as
+    its own instance (a scope, ``Task.scope_id``), and the collector fires once every
+    instance has no pending work left -- however that work unfolds at runtime,
+    including routers and nested fan-outs inside the arm. The collector's parents are
+    the tasks that ended each instance, in arm order.
 
-    Do NOT call `DAGNode.merge` yourself — the processor does it.
+    Do NOT wire the collector to the arms yourself -- the processor does it.
     Embed this in a `TaskResult` to trigger fan-out processing.
-
-    ``propagate_fan_in`` controls behaviour when this task is itself an arm of an
-    outer dynamic fanout (i.e. it has a ``FanInCallback`` in its own
-    ``dag_callbacks``).  When ``True`` (the default), the processor transfers
-    those outer callbacks to the collector so the outer fan-in waits for the
-    collector to complete rather than firing as soon as this task dispatches.
-    Set to ``False`` only when you explicitly want the outer fan-in to fire the
-    moment this task returns, before its own nested fanout finishes.
     """
 
     arms: list[DAGNode]
     collector: DAGNode
-    fan_in_ttl: int = 86400
-    propagate_fan_in: bool = True
+    fan_in_ttl: int | None = None
+
+
+class StoredFanOut(BaseModel):
+    """
+    A ``DynamicFanOut`` in a form that can be stored with its dispatcher (``Task.pending_fanout``).
+
+    A fan-out a task function returns lives only in the worker's memory, unlike the
+    declarative kind, which is part of the task's ``dag_callbacks``. When post-processing
+    fails, the worker stores it here so a resume can dispatch it without re-running the
+    function. Node ids survive the round trip: the collector's id is the fan-out's id,
+    which is how a redo tells whether the fan-out was already dispatched.
+    """
+
+    arms: list[DAGTaskSpec]
+    collector: DAGTaskSpec
+    fan_in_ttl: int | None = None
+
+    @classmethod
+    def from_fanout(cls, fanout: DynamicFanOut) -> StoredFanOut:
+        return cls(
+            arms=[arm.to_spec() for arm in fanout.arms],
+            collector=fanout.collector.to_spec(),
+            fan_in_ttl=fanout.fan_in_ttl,
+        )
+
+
+@dataclass(frozen=True)
+class FanoutInstance:
+    """One arm instance of a fan-out: its scope, its position among the items, and its root task."""
+
+    scope_id: ULID
+    item_index: int
+    root_task_id: ULID
+
+
+@dataclass(frozen=True)
+class FanoutInit:
+    """
+    Everything ``TaskStateProtocol.init_fanout`` records when a fan-out dispatches.
+
+    ``fanout_id`` is the collector's id: fixed at parse time and already unique per
+    outer arm instance, so the fan-out needs no identifier of its own.
+
+    ``parent_scope_id`` is the dispatcher's own scope (``None`` at the top level of the
+    run). The collector is registered as pending there, which is what keeps an
+    enclosing arm open until a nested fan-out finishes. ``registrant`` is the task the
+    collector counts as a successor of -- the dispatcher, or the ``jobbers__rerun_router``
+    task re-driving a per-item fan-out -- so it is not mistaken for a terminal.
+    """
+
+    fanout_id: ULID
+    parent_scope_id: ULID | None
+    registrant: ULID
+    instances: tuple[FanoutInstance, ...]
+
+
+@dataclass(frozen=True)
+class ScopeCloseResult:
+    """
+    Outcome of ``TaskStateProtocol.close_scope_task``.
+
+    ``remaining`` is the scope's pending count after the close, or ``-1`` if the task was
+    not pending in it (already closed, or never registered) -- the same idempotency
+    sentinel as ``close_dag_run_task``. ``completed_fanout`` is set exactly once per
+    fan-out: on the close that finished its last open instance. The caller then submits
+    that fan-out's collector.
+    """
+
+    remaining: int
+    completed_fanout: ULID | None = None
 
 
 @dataclass
@@ -670,9 +807,40 @@ class DagRunStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+def dag_run_in_progress(pending_statuses: Iterable[TaskStatus | None]) -> bool:
+    """
+    Whether a run still has work in flight, from the statuses of its *pending* tasks.
+
+    True when any task still in the run's pending set is active (``SUBMITTED``,
+    ``STARTED`` or ``SCHEDULED``). The age-based ``clean_dag_runs`` sweep keeps such a run
+    however old it is: its fan-in and scope tracking have no expiry of their own, so the
+    sweep is what removes them, and removing them while a task is in flight would strand
+    that task's joins and collector.
+
+    Deliberately *not* decided from the run's stored status. A ``partial_failure`` or
+    ``cancelling`` run can still have branches running, and those need their tracking
+    as much as a ``running`` run's do.
+
+    Everything else left pending is waiting on an operator, not progressing, so it
+    doesn't hold the run:
+
+    - stuck tasks (``TaskStatus.stuck_statuses()``), which never close out of the run;
+    - ``UNSUBMITTED`` tasks, which is what a pre-saved fan-out collector is while its
+      arms run. If its arms are in flight they hold the run themselves; if they are all
+      stuck, the collector would otherwise keep a failed run forever;
+    - ``None``, a pending id whose task blob is gone.
+
+    A persisted ``UNSUBMITTED`` always means "never submitted". An immediate retry sets it
+    only in memory (``Task.set_status`` bumps ``retry_attempt``) and ``queue_retry_task``
+    moves the task to ``SUBMITTED`` before it is saved, so a live retry never reads as idle.
+    """
+    active = TaskStatus.active_statuses()
+    return any(status in active for status in pending_statuses)
+
+
 # Outcome recorded against a run's aggregate counters when one of its tasks reaches a
 # terminal status -- "completed" for TaskStatus.COMPLETED, "failed" for any status in
-# TaskStatus.stuck_statuses() (FAILED/STALLED/CANCELLED/DROPPED).
+# TaskStatus.stuck_statuses() (FAILED/STALLED/CANCELLED/DROPPED/CONTINUATION_FAILED).
 DagRunOutcome = Literal["completed", "failed"]
 
 
@@ -719,7 +887,8 @@ class DAGCancelResult(BaseModel):
     Result of StateManager.request_dag_cancellation.
 
     ``already_terminal`` + ``cancelled_immediately`` + ``signalled_running`` always
-    equals ``len(tasks)``. ``signalled_running`` tasks were not individually cancelled
+    equals ``len(tasks)``. A fan-out's collector still waiting on its arms is not among
+    them: it is not queued, so there is nothing to cancel. ``signalled_running`` tasks were not individually cancelled
     here -- a single ``publish_dag_cancellation`` broadcast was sent for the whole run
     regardless of how many tasks were STARTED, so this count does not imply that many
     pub/sub messages were published.
@@ -747,7 +916,8 @@ class DAGResumeReason(StrEnum):
     # Every task is still active or already succeeded; nothing in
     # TaskStatus.stuck_statuses() to retry.
     NO_STUCK_TASKS = "no_stuck_tasks"
-    # The run uses fan-in and its shared tracking hash has outlived its fan_in_ttl.
+    # The run opted into a fan_in_ttl and its fan-in or scope tracking outlived it
+    # (without one, tracking only goes with the run, which DAG_RUN_NOT_FOUND_OR_EXPIRED covers).
     FAN_IN_TRACKING_EXPIRED = "fan_in_tracking_expired"
 
 
@@ -785,4 +955,6 @@ class DAGResumeResult(BaseModel):
 
 # Avoid circular import at module level – Task is only referenced inside methods.
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from jobbers.models.task import Task

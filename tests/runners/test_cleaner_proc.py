@@ -1,158 +1,79 @@
 """Unit tests for jobbers/runners/cleaner_proc.py."""
 
-import argparse
+import dataclasses
 import datetime as dt
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from jobbers.runners.cleaner_proc import cleaner, run
+from jobbers.cleaner import CleanerOptions
+from jobbers.runners.cleaner_proc import cleaner, parser, run
 
 # ── cleaner ───────────────────────────────────────────────────────────────────
 
 
-def _make_args(**kwargs: object) -> argparse.Namespace:
-    defaults = {
-        "static_config": None,
-        "rate_limit_age": None,
-        "min_queue_age": None,
-        "max_queue_age": None,
-        "stale_time": None,
-        "dlq_age": None,
-        "completed_task_age": None,
-        "recover_orphaned_scheduled": False,
-        "drop_stale_indexes": False,
-        "clean_orphaned_dlq": False,
-    }
-    defaults.update(kwargs)
-    return argparse.Namespace(**defaults)
+async def _options_for(*argv: str) -> CleanerOptions:
+    """Run cleaner() on a parsed command line; return the options it ran the Cleaner with."""
+    instance = MagicMock()
+    instance.run = AsyncMock()
+    with (
+        patch("jobbers.db.init_state_manager", AsyncMock(return_value=MagicMock())),
+        patch("jobbers.runners.cleaner_proc.Cleaner", return_value=instance) as cleaner_cls,
+    ):
+        await cleaner(parser.parse_args(list(argv)))
+    cleaner_cls.assert_called_once()
+    instance.run.assert_awaited_once()
+    (options,) = instance.run.call_args.args
+    return options
 
 
 @pytest.mark.asyncio
-async def test_cleaner_calls_state_manager_clean():
-    """cleaner() initializes state manager and calls clean() with the parsed args."""
-    state_manager = MagicMock()
-    state_manager.clean = AsyncMock()
+async def test_no_flags_runs_a_pass_that_does_nothing():
+    assert await _options_for() == CleanerOptions()
 
-    args = _make_args()
 
-    with patch("jobbers.db.init_state_manager", return_value=state_manager):
-        await cleaner(args)
+def test_every_option_has_a_flag():
+    """CleanerOptions.from_args reads each option from the flag of the same name."""
+    defaults = parser.parse_args([])
+    for field in dataclasses.fields(CleanerOptions):
+        assert hasattr(defaults, field.name), field.name
 
-    state_manager.clean.assert_called_once_with(
-        rate_limit_age=None,
-        min_queue_age=None,
-        max_queue_age=None,
-        stale_time=None,
-        dlq_age=None,
-        completed_task_age=None,
-        recover_orphaned_scheduled=False,
-        drop_stale_indexes=False,
-        clean_orphaned_dlq=False,
-    )
+
+SECONDS = dt.timedelta(seconds=300)
 
 
 @pytest.mark.asyncio
-async def test_cleaner_passes_rate_limit_age():
-    state_manager = MagicMock()
-    state_manager.clean = AsyncMock()
-    age = dt.timedelta(seconds=3600)
-
-    args = _make_args(rate_limit_age=age)
-
-    with patch("jobbers.db.init_state_manager", return_value=state_manager):
-        await cleaner(args)
-
-    state_manager.clean.assert_called_once()
-    _, kwargs = state_manager.clean.call_args
-    assert kwargs["rate_limit_age"] == age
-
-
-@pytest.mark.asyncio
-async def test_cleaner_passes_stale_time():
-    state_manager = MagicMock()
-    state_manager.clean = AsyncMock()
-    stale = dt.timedelta(seconds=120)
-
-    args = _make_args(stale_time=stale)
-
-    with patch("jobbers.db.init_state_manager", return_value=state_manager):
-        await cleaner(args)
-
-    _, kwargs = state_manager.clean.call_args
-    assert kwargs["stale_time"] == stale
+@pytest.mark.parametrize(
+    ("argv", "option", "value"),
+    [
+        (["--rate-limit-age", "300"], "rate_limit_age", SECONDS),
+        (["--stale-time", "300"], "stale_time", SECONDS),
+        (["--dlq-age", "300"], "dlq_age", SECONDS),
+        (["--completed-task-age", "300"], "completed_task_age", SECONDS),
+        (["--frozen-continuation-age", "300"], "frozen_continuation_age", SECONDS),
+        (["--unclaimed-task-age", "300"], "unclaimed_task_age", SECONDS),
+        (["--saga-write-age", "300"], "saga_write_age", SECONDS),
+        (["--recover-orphaned-scheduled"], "recover_orphaned_scheduled", True),
+        (["--drop-stale-indexes"], "drop_stale_indexes", True),
+        (["--clean-orphaned-dlq"], "clean_orphaned_dlq", True),
+        (["--sweep-in-progress-dag-runs"], "sweep_in_progress_dag_runs", True),
+        (["--cancel-queued-tasks"], "cancel_queued_tasks", True),
+        (["--clear-scheduled-and-dlq"], "clear_scheduled_and_dlq", True),
+        (["--report-stranded-scheduled"], "report_stranded_scheduled", True),
+    ],
+)
+async def test_each_flag_reaches_its_option(argv, option, value):
+    options = await _options_for(*argv)
+    assert options == dataclasses.replace(CleanerOptions(), **{option: value})
 
 
-@pytest.mark.asyncio
-async def test_cleaner_passes_dlq_age():
-    state_manager = MagicMock()
-    state_manager.clean = AsyncMock()
-    age = dt.timedelta(days=7)
+def test_cleaner_rejects_removed_queue_age_flags():
+    """--min-queue-age / --max-queue-age are gone: they stranded queued tasks (see --cancel-queued-tasks)."""
+    from jobbers.runners.cleaner_proc import parser
 
-    args = _make_args(dlq_age=age)
-
-    with patch("jobbers.db.init_state_manager", return_value=state_manager):
-        await cleaner(args)
-
-    _, kwargs = state_manager.clean.call_args
-    assert kwargs["dlq_age"] == age
-
-
-@pytest.mark.asyncio
-async def test_cleaner_passes_completed_task_age():
-    state_manager = MagicMock()
-    state_manager.clean = AsyncMock()
-    age = dt.timedelta(days=30)
-
-    args = _make_args(completed_task_age=age)
-
-    with patch("jobbers.db.init_state_manager", return_value=state_manager):
-        await cleaner(args)
-
-    _, kwargs = state_manager.clean.call_args
-    assert kwargs["completed_task_age"] == age
-
-
-@pytest.mark.asyncio
-async def test_cleaner_passes_recover_orphaned_scheduled():
-    state_manager = MagicMock()
-    state_manager.clean = AsyncMock()
-
-    args = _make_args(recover_orphaned_scheduled=True)
-
-    with patch("jobbers.db.init_state_manager", return_value=state_manager):
-        await cleaner(args)
-
-    _, kwargs = state_manager.clean.call_args
-    assert kwargs["recover_orphaned_scheduled"] is True
-
-
-@pytest.mark.asyncio
-async def test_cleaner_passes_drop_stale_indexes():
-    state_manager = MagicMock()
-    state_manager.clean = AsyncMock()
-
-    args = _make_args(drop_stale_indexes=True)
-
-    with patch("jobbers.db.init_state_manager", return_value=state_manager):
-        await cleaner(args)
-
-    _, kwargs = state_manager.clean.call_args
-    assert kwargs["drop_stale_indexes"] is True
-
-
-@pytest.mark.asyncio
-async def test_cleaner_passes_clean_orphaned_dlq():
-    state_manager = MagicMock()
-    state_manager.clean = AsyncMock()
-
-    args = _make_args(clean_orphaned_dlq=True)
-
-    with patch("jobbers.db.init_state_manager", return_value=state_manager):
-        await cleaner(args)
-
-    _, kwargs = state_manager.clean.call_args
-    assert kwargs["clean_orphaned_dlq"] is True
+    for flag in ("--min-queue-age", "--max-queue-age"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([flag, "0"])
 
 
 # ── run() otel shutdown ───────────────────────────────────────────────────────

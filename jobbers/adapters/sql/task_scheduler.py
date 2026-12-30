@@ -199,5 +199,11 @@ class SQLTaskScheduler:
             results.append((task, _task_schedule_ensure_utc_nn(row.run_at)))
         return results
 
+    async def scheduled_queues(self) -> set[str]:
+        """Return every queue holding a scheduled task."""
+        async with self._sf() as session:
+            result = await session.execute(select(task_schedule.c.queue).distinct())
+            return {row[0] for row in result.all()}
+
     async def recover_orphans(self, _now: dt.datetime) -> None:
         """No-op: SQL scheduler acquires within a transaction, so no orphan window exists."""

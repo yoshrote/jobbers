@@ -6,61 +6,29 @@ SQLAlchemy task submit adapter.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 from typing import TYPE_CHECKING
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import case, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
-from jobbers.adapters.sql.task_state import _row_to_task, _task_to_row, _upsert_task
+from jobbers.adapters.sql.task_state import _insert_new_task, _register_dag_run, _row_to_task, _task_to_row
 from jobbers.migrations.schema import (
-    dag_run_pending,
-    dag_runs,
     rate_limit_anchors,
     rate_limit_entries,
     task_queue,
     tasks,
 )
-from jobbers.models.dag import DagRunStatus
+from jobbers.models.task import TaskAlreadyExistsError
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     from jobbers.models.queue_config import QueueConfig
     from jobbers.models.task import Task
-
-
-async def _register_dag_run(session: AsyncSession, task: Task) -> None:
-    """
-    Register the task's DAG run in ``dag_runs`` and its pending entry, if it isn't already tracked.
-
-    Operates on a session already inside an open transaction (mirrors
-    ``SQLTaskState.stage_submit_task``'s identical inline closure) so callers can fold this
-    into their own transaction instead of committing it separately.
-    """
-    if task.dag_run_id is None:
-        return
-    dag_run_id_str = str(task.dag_run_id)
-    task_id_str = str(task.id)
-    existing = await session.execute(select(dag_runs).where(dag_runs.c.dag_run_id == dag_run_id_str))
-    if existing.first() is None:
-        await session.execute(
-            insert(dag_runs).values(
-                dag_run_id=dag_run_id_str,
-                submitted_at=task.submitted_at,
-                name=task.dag_run_name or "",
-                status=DagRunStatus.RUNNING.value,
-                completed_count=0,
-                failed_count=0,
-            )
-        )
-    async with session.begin_nested() as sp:
-        try:
-            await session.execute(
-                insert(dag_run_pending).values(dag_run_id=dag_run_id_str, task_id=task_id_str)
-            )
-        except IntegrityError:
-            await sp.rollback()
 
 
 class SQLTaskSubmit:
@@ -79,21 +47,31 @@ class SQLTaskSubmit:
     def _use_for_update(self) -> bool:
         return "sqlite" not in self._dsn
 
-    async def get_next_task(self, queues: set[str], pop_timeout: int = 0) -> Task | None:
+    async def get_next_task(self, queues: Sequence[str], pop_timeout: float = 0) -> Task | None:
         """
-        Atomically pop and return the oldest queued task from any of the given queues.
+        Atomically pop and return the next queued task, trying ``queues`` in order.
 
-        Non-blocking: ``pop_timeout`` is ignored.  Removes the entry from ``task_queue``
-        so subsequent calls will not return the same task.
+        The first queue in ``queues`` that has a task gives its oldest one, as Redis's
+        ``BZPOPMIN`` does with its keys. Removes the entry from ``task_queue`` so
+        subsequent calls will not return the same task. SQL has no blocking pop: with
+        nothing queued it waits ``pop_timeout`` (the worker's poll interval) and returns
+        None, and the caller polls again.
         """
+        task = await self._pop(queues)
+        if task is None and pop_timeout > 0:
+            await asyncio.sleep(pop_timeout)
+        return task
+
+    async def _pop(self, queues: Sequence[str]) -> Task | None:
         if not queues:
             return None
+        rank = case({q: i for i, q in enumerate(queues)}, value=task_queue.c.queue)
         async with self._sf() as session:
             async with session.begin():
                 stmt = (
                     select(task_queue.c.task_id)
-                    .where(task_queue.c.queue.in_(queues))
-                    .order_by(task_queue.c.submitted_at)
+                    .where(task_queue.c.queue.in_(list(queues)))
+                    .order_by(rank, task_queue.c.submitted_at)
                     .limit(1)
                 )
                 if self._use_for_update:
@@ -108,13 +86,19 @@ class SQLTaskSubmit:
                 task_row = task_result.first()
                 return _row_to_task(task_row) if task_row is not None else None
 
+    @property
+    def backend_key(self) -> str:
+        """Same key as ``SQLTaskState`` on this database: its DSN, or the session factory."""
+        return self._dsn or str(id(self._sf))
+
     async def enqueue(self, task: Task) -> None:
         """
         Add an already-persisted task's ID to its queue (saga-safe re-enqueue).
 
-        Assumes the caller has already saved the task blob via
-        ``TaskStateProtocol.save_task()`` — unlike ``submit_task()``, this does not
-        upsert the ``tasks`` row, only ``task_queue`` and DAG-run registration.
+        Writes the queue entry only. The record and the task's DAG-run membership are
+        task-state data, committed before this by the caller's transaction
+        (``UnitOfWork.submit``), so a cancel listing the run's tasks
+        between that commit and this entry already finds the task.
         """
         assert task.submitted_at  # noqa: S101
         task_id_str = str(task.id)
@@ -131,16 +115,19 @@ class SQLTaskSubmit:
                             task_id=task_id_str, queue=task.queue, submitted_at=task.submitted_at
                         )
                     )
-                await _register_dag_run(session, task)
 
     async def submit_task(self, task: Task) -> bool:
-        """Submit a task directly (non-staged)."""
+        """
+        Create and enqueue a new task directly (non-staged).
+
+        Raises TaskAlreadyExistsError, having written nothing, if the task's row exists.
+        """
         assert task.submitted_at  # noqa: S101
         row = _task_to_row(task)
         task_id_str = str(task.id)
         async with self._sf() as session:
             async with session.begin():
-                await _upsert_task(session, row)
+                await _insert_new_task(session, row)
                 result = await session.execute(
                     update(task_queue)
                     .where(task_queue.c.task_id == task_id_str)
@@ -161,9 +148,11 @@ class SQLTaskSubmit:
 
         Mirrors the Redis sorted-set sliding window: ``rate_limit_entries`` holds one row
         per (queue, task_id) currently inside the window. Expired entries are pruned before
-        the limit check, and re-submitting an already-tracked task_id is idempotent (refreshes
-        the timestamp without consuming a new slot). A per-queue row in ``rate_limit_anchors``
-        is locked via SELECT ... FOR UPDATE to serialize concurrent submitters to the same queue.
+        the limit check; an id still in the window (its record deleted by ``cleanup_on``)
+        does not take a second slot. A per-queue row in ``rate_limit_anchors`` is locked via
+        SELECT ... FOR UPDATE to serialize concurrent submitters to the same queue.
+
+        Raises TaskAlreadyExistsError, having written nothing, if the task's row exists.
         """
         assert task.submitted_at  # noqa: S101
         period = queue_config.period_in_seconds()
@@ -178,6 +167,8 @@ class SQLTaskSubmit:
 
         async with self._sf() as session:
             async with session.begin():
+                if (await session.execute(select(tasks.c.id).where(tasks.c.id == task_id_str))).first():
+                    raise TaskAlreadyExistsError(task.id)
                 async with session.begin_nested() as sp:
                     try:
                         await session.execute(insert(rate_limit_anchors).values(queue=queue_name))
@@ -230,7 +221,7 @@ class SQLTaskSubmit:
                         )
                     )
 
-                await _upsert_task(session, _task_to_row(task))
+                await _insert_new_task(session, _task_to_row(task))
                 enqueue_result = await session.execute(
                     update(task_queue)
                     .where(task_queue.c.task_id == task_id_str)

@@ -21,14 +21,20 @@ async function request(method, path, body, params) {
     body: body ? JSON.stringify(body) : undefined,
   })
   const data = await res.json()
-  if (!res.ok) throw new Error(data.detail ?? `HTTP ${res.status}`)
+  if (!res.ok) {
+    // A 422 from FastAPI carries a list of validation errors rather than a string.
+    const detail = Array.isArray(data.detail) ? data.detail.map(d => d.msg).join('; ') : data.detail
+    const err = new Error(detail ?? `HTTP ${res.status}`)
+    err.status = res.status
+    throw err
+  }
   return data
 }
 
 const get  = (path, params)         => request('GET',    path, null, params)
 const post = (path, body, params)   => request('POST',   path, body, params)
 const put  = (path, body)           => request('PUT',    path, body)
-const del  = (path)                 => request('DELETE', path)
+const del  = (path, params)         => request('DELETE', path, null, params)
 
 // ── Registered tasks ───────────────────────────────────────────────────────
 
@@ -141,8 +147,8 @@ export const removeManyFromDLQ = (taskIds) => request('DELETE', '/dead-letter-qu
 export const getAllQueues = () => get('/queues')
 
 /**
- * POST /queues  →  201 { message, queue }
- * @param {{ name: string, max_concurrent?: number|null, rate_numerator?: number|null, rate_denominator?: number|null, rate_period?: 'second'|'minute'|'hour'|'day'|null }} config
+ * POST /queues  →  201 { message, queue, warning? }  (warning: no role holds the queue)
+ * @param {{ name: string, max_concurrent?: number|null, rate_numerator?: number|null, rate_denominator?: number|null, rate_period?: 'second'|'minute'|'hour'|'day'|null, paused?: boolean, priority?: number }} config
  */
 export const createQueue = (config) => post('/queues', config)
 
@@ -150,14 +156,18 @@ export const createQueue = (config) => post('/queues', config)
 export const getQueueConfig = (name) => get(`/queues/${name}/config`)
 
 /**
- * PUT /queues/{queue_name}  →  { message, queue }
+ * PUT /queues/{queue_name}  →  { message, queue, warning? }  (warning: no role holds the queue)
  * @param {string} name
- * @param {{ name: string, max_concurrent?: number|null, rate_numerator?: number|null, rate_denominator?: number|null, rate_period?: 'second'|'minute'|'hour'|'day'|null }} config
+ * @param {{ name: string, max_concurrent?: number|null, rate_numerator?: number|null, rate_denominator?: number|null, rate_period?: 'second'|'minute'|'hour'|'day'|null, paused?: boolean, priority?: number }} config
  */
 export const updateQueue = (name, config) => put(`/queues/${name}`, config)
 
-/** DELETE /queues/{queue_name}  →  { message } */
-export const deleteQueue = (name) => del(`/queues/${name}`)
+/**
+ * DELETE /queues/{queue_name}  →  { message }
+ * 409 while the queue still has queued, running or scheduled tasks, unless force is set.
+ */
+export const deleteQueue = (name, { force = false } = {}) =>
+  del(`/queues/${name}`, force ? { force: 'true' } : undefined)
 
 // ── Roles ──────────────────────────────────────────────────────────────────
 
@@ -292,7 +302,7 @@ export const getDagResumeCheck = (dagRunId) => get(`/dags/${dagRunId}/resume-che
 /**
  * POST /dags/{dag_run_id}/resume
  *
- * Retries every FAILED/STALLED/CANCELLED/DROPPED task in the run from its stored
+ * Retries every FAILED/STALLED/CANCELLED/DROPPED/CONTINUATION_FAILED task in the run from its stored
  * parameters and lets the DAG continue from there.
  * @param {string} dagRunId
  * @returns {{ dag_run_id: string, resumed_task_ids: string[] }}

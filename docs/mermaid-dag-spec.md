@@ -13,16 +13,23 @@ Jobbers uses a subset of the [Mermaid](https://mermaid.js.org/) `flowchart TD` d
 Every node uses a **quoted rectangular-bracket label**:
 
 ```text
-node_id["task_name[@version][:queue][(param=val, ...)]"]
+node_id["task_name[@version][(param=val, ...)]"]
+```
+
+A **router node** uses a rhombus instead, naming a `@register_router` function:
+
+```text
+node_id{"router_name[@version][(param=val, ...)]"}
 ```
 
 | Section | Required | Meaning |
 | --- | --- | --- |
 | `task_name` | yes | Registered task name — must match a `@register_task(name=...)` declaration |
 | `@version` | no | Integer task version; defaults to `0` when omitted |
-| `:queue` | no | Target queue; defaults to `"default"` |
 | `(key=val, …)` | no | Task parameters passed to the task function; values are type-coerced (see below) |
 | `{…}` | **reserved** | Output-only; appended by the generator for status / timestamps / metrics. **Stripped silently on parse** so UI-exported diagrams can be re-submitted without editing. |
+
+A task's queue is not part of its label: it is the label on the edge into it (see [Queues](#queues)). A `:queue` suffix on a task label is a parse error.
 
 ### Parameter value coercion
 
@@ -53,10 +60,43 @@ fetch_data(limit=100, ids=~WzEsMiwzXQ==, config=~eyJyZXRyaWVzIjozfQ==)
 | Arrow | Meaning |
 | ----- | ------- |
 | `-->` | **Success callback** — fires when the source task completes successfully. Automatically promoted to a `FanInCallback` when the destination has ≥ 2 incoming `-->` edges. |
-| `-.->` | **Error callback** — fires only when the source reaches `FAILED` status (retries exhausted or unexpected exception). `CANCELLED`, `STALLED`, and `DROPPED` outcomes do **not** trigger this, nor do tasks that are still retrying. Each source node may have **at most one** `-.->` target. Diagrams with more than one `-.->` from the same source are rejected with a parse error. |
-| `-->>` | **Dynamic fan-out** — the source task's results drive a runtime fan-out. The destination is the arm-chain root template. See the Dynamic fan-out section below. |
-| `--"key">>` | **Dynamic fan-out with custom items key** — same as `-->>` but reads `results["key"]` instead of `results["items"]` for the list of arm parameters. |
+| `==>` | **Dynamic fan-out** — the source task's results drive a runtime fan-out. The destination is the arm-chain root template. See the Dynamic fan-out section below. |
 | `--o` | **Fan-in boundary** — marks the arm terminal. The destination is the collector task submitted once all arm instances have completed. |
+
+Every arrow is valid mermaid, so a jobbers diagram renders in any mermaid viewer. A fan-out always reads `results["items"]`.
+
+Any other arrow (`---`, `->`, `-.-`, `==o`, `A & B --> C`, ...) is a parse error naming the line, so a typo can't silently drop an edge and turn its ends into separate roots.
+
+**There are no error edges**: `-.->` is a parse error. A task that fails permanently halts its path: it holds its run (and, inside a fan-out, its arm) stuck and resumable, so an operator can fix the cause and `POST /dags/{dag_run_id}/resume`. A task that wants a fallback catches its own error and returns a result that says what happened, and its successor decides what that means. See [Handling failures](task-design-guide.md#handling-failures).
+
+### Queues
+
+A task's queue is the pipe label on the edge into it, on any arrow:
+
+```mermaid
+flowchart TD
+    start((start)) -->|heavy| A["fetch"]
+    A -->|bulk| B["transform"]
+    B --> C["publish"]
+```
+
+`A` runs on `heavy`, `B` on `bulk`, and `C` on `default`: an unlabelled edge means the default queue, never "the same queue as before".
+
+- **Roots.** A root has no incoming edge, so it is labelled from a **start marker**, a circle node (`start((start))`, any id and text) that is not a task. A start marker's edges must be labelled `-->` edges, each to a node with no other predecessor.
+- **Joins and collectors.** A node with several incoming edges takes its labelled edges' queue, and they must agree; unlabelled ones defer to them. A diagram that gives one node two queues is a parse error.
+- **Fan-outs.** `A ==>|heavy| B` runs every arm instance's `B` on `heavy`. To spread a fan-out across queues, route each item: `A ==> R` and then `R -->|us| US["process"]`, `R -->|eu| EU["process"]`. The router's `RouteTo("process", queue="eu")` selects between the two.
+- **Routers.** A router does not run on a queue, so a label on the edge *into* a router is a parse error. Label its candidates' edges instead.
+- Labels follow the queue-name rule (`[a-zA-Z_][a-zA-Z0-9_]*`), and the queue must exist. Every queue the diagram names is checked at submit, router candidates and fan-out arms included, since any of them may run: one missing queue rejects the DAG with a 400 and nothing is written. See [queue-operations.md](queue-operations.md).
+
+The generator writes the queue on every edge into a node, and draws a `start((start))` marker for a root on a non-default queue, so its output parses back to the same spec.
+
+Edges involving a **router node** (`R{"..."}`) mean something different — see the Router nodes section below:
+
+| Edge | Meaning |
+| ----- | ------- |
+| `A --> R` | The router runs **once** over `A`'s results and submits the one candidate it picks. A router takes exactly one incoming edge. |
+| `A ==> R` | The router runs **once per item** in `A.results["items"]`; each item is routed independently. |
+| `R --> B` | `B` is a **candidate** the router may select. A router needs at least one. |
 
 ---
 
@@ -92,11 +132,14 @@ flowchart TD
 
 ## Reserved `{...}` section
 
+The generator (`dag_spec_to_mermaid`) only ever draws the DAG as submitted. The admin UI's views of a run are built on the frontend from the stored specs, not from this text (see [interacting-with-dags.md](interacting-with-dags.md#viewing-a-run)).
+
 The generator appends a status section inside the label and colourises nodes when task status is available:
 
 ```mermaid
 flowchart TD
-    01JXXX["fetch_data:heavy{COMPLETED|2026-03-30T10:00Z|43ms}"]:::completed
+    01JXXX["fetch_data{COMPLETED|2026-03-30T10:00Z|43ms}"]:::completed
+    start((start)) -->|heavy| 01JXXX
     01JYYY["process_data{STARTED}"]:::running
     01JZZZ["merge_results{submitted}"]:::pending
 
@@ -119,19 +162,18 @@ The `{...}` section is **always stripped** by the parser, so copying a live-stat
 
 ```mermaid
 flowchart TD
-    A["fetch_data:heavy(url=https://api.example.com,limit=100)"]
+    A["fetch_data(url=https://api.example.com,limit=100)"]
+    start((start)) -->|heavy| A
     B["process_chunk_a"]
     C["process_chunk_b"]
     D["merge_results"]
     E["notify_slack(channel=ops)"]
-    err["notify_failure(channel=alerts)"]
 
     A --> B
     A --> C
     B --> D
     C --> D
     D --> E
-    A -.-> err
 ```
 
 What this describes:
@@ -140,7 +182,7 @@ What this describes:
 2. `A` fans out to `B` and `C` in parallel.
 3. `B` and `C` fan in to `D` — `D` runs only once both complete.
 4. `D` chains to `E` (`notify_slack`).
-5. If `A` fails permanently, `err` (`notify_failure`) is submitted instead.
+5. If `A` fails permanently, nothing after it runs: the run is stuck and resumable.
 
 ---
 
@@ -211,13 +253,13 @@ flowchart TD
     B["process_record"]
     C["aggregate_results"]
 
-    A -->> B
+    A ==> B
     B --o C
 ```
 
 | Edge | Meaning |
 | ---- | ------- |
-| `A -->> B` | `A` is the **dispatcher**; `B` is the **arm template** (root of each arm instance). |
+| `A ==> B` | `A` is the **dispatcher**; `B` is the **arm template** (root of each arm instance). |
 | `B --o C` | `B` is the **arm terminal** (last step of each arm); `C` is the **collector** submitted once all arms complete. |
 
 ### Result data convention
@@ -231,15 +273,7 @@ async def fetch_records(**kwargs) -> dict:
     return {"items": [{"record_id": r.id} for r in records]}
 ```
 
-**Default key:** `"items"`.  Each entry is shallow-merged into the arm template's static parameters (entry values take precedence over template defaults).
-
-**Custom key:** specify it in the edge label:
-
-```mermaid
-A --"batches">> B
-```
-
-This reads `results["batches"]` instead.
+**Items key:** always `"items"`.  Each entry is shallow-merged into the arm template's static parameters (entry values take precedence over template defaults).
 
 If the key is missing or its value is not a list, the processor submits the collector immediately (zero-arm degenerate case) and logs a warning.
 
@@ -254,7 +288,7 @@ flowchart TD
     E["finish_processing"]
     C["aggregate_results"]
 
-    A -->> B
+    A ==> B
     B --> E
     E --o C
 ```
@@ -274,7 +308,7 @@ flowchart TD
     D["merge_chunk"]
     C["aggregate_all"]
 
-    A -->> B
+    A ==> B
     B --> B1
     B --> B2
     B1 --> D
@@ -296,13 +330,19 @@ flowchart TD
     R["process_record"]
     C["aggregate_all"]
 
-    A -->> B
-    B -->> R
+    A ==> B
+    B ==> R
     R --o D
     D --o C
 ```
 
-`B` dispatches an inner fan-out over `R`.  `R` instances fan into `D` (inner collector); `D` instances fan into `C` (outer collector).  `propagate_fan_in=True` (the default) ensures `D` does not decrement the outer fan-in set until its own inner arms complete.
+`B` dispatches an inner fan-out over `R`.  `R` instances fan into `D` (inner collector); `D` instances fan into `C` (outer collector).  Each outer arm instance stays open until its `D` has run, so `C` waits for every inner fan-out.
+
+A nested fan-out can sit anywhere in its arm. It can come later in the chain
+(`A ==> X; X --> B; B ==> R; R --o D; D --o C`); `B` can have other successors beside its fan-out
+(`B --> Q`); and work can follow the inner collector (`D --> Z; Z --o C`). The outer collector waits for
+all of it, because each arm instance is tracked as a unit: it is finished when nothing in it is still
+running or waiting to run.
 
 ### Node IDs in live diagrams
 
@@ -310,10 +350,274 @@ In system-generated diagrams (task detail view), arm nodes are expanded with the
 
 ### Constraints
 
-- Each dispatcher node may have **at most one** `-->>` edge.  Multiple fan-out edges from the same source are rejected with a parse error.
+- Each dispatcher node may have **at most one** `==>` edge.  Multiple fan-out edges from the same source are rejected with a parse error.
 - Each arm terminal may have **at most one** `--o` edge.
 - `--o` cannot be used as a generic Mermaid circle-head arrow in Jobbers diagrams; it always means "fan-in boundary".
-- Error callbacks (`-.->`) on the dispatcher work as normal.  Per-arm error callbacks are not expressible in the diagram; use the Python `DynamicFanOut` / `DAGNode` API directly if per-arm error handling is needed.
+- An arm is its own scope: everything reachable from the `==>` target through `-->` edges, up to
+  the `--o` edges. The arm is entered only by its `==>` and left only by `--o`. Any
+  other edge across that boundary is a parse error, for example `Z --> Y` from outside into the arm,
+  or `X --> C` from an arm node to the collector. Each arm is cloned once per item, so an edge
+  between it and an outside node has no meaning.
+- Every `--o` leaving one arm must reach the same collector. A node belongs to at most one arm, so
+  two fan-outs cannot share arm nodes. `--o` outside an arm is a parse error.
+- A task that fails inside an arm holds the arm open until it is resumed; see
+  [When an arm fails](dag-composition.md#when-an-arm-fails).
+
+---
+
+## Router nodes
+
+A router node picks **which task** handles a payload at runtime. Rectangles are tasks; diamonds are routers.
+
+```mermaid
+flowchart TD
+    A["measure_payload"]
+    R{"route_by_size(threshold=100)"}
+    B["fast_path"]
+    C["slow_path"]
+    D["report"]
+
+    A --> R
+    R --> B
+    R -->|heavy| C
+    B --> D
+    C --> D
+```
+
+When `A` completes, `route_by_size` runs and selects `fast_path` or `slow_path`. Only the selected branch is ever submitted.
+
+### Writing a router
+
+```python
+from jobbers.registry import register_router
+from jobbers.models.router import RouteTo
+
+@register_router(name="route_by_size", version=1)
+def route_by_size(results: dict, *, threshold: int) -> str | RouteTo | None:
+    if results["bytes"] < threshold:
+        return "fast_path"
+    return RouteTo("slow_path", queue="heavy")
+```
+
+- `results` is the parent task's result dict — or, in per-item mode, one **item** from it.
+- Keyword arguments come from the node label's `(key=val, ...)`.
+- Routers must be plain `def`, not `async def`. They run inline on the worker's event loop during
+  callback handling, so they must be fast, pure, and do no I/O. `async def` is rejected at registration.
+- Routers are loaded by the same `task_module` import that loads tasks — define them alongside your
+  `@register_task` functions; no extra CLI flag is needed.
+
+### The return value is a selector
+
+`RouteTo` narrows the router's **declared candidates**; it does not name a free-form destination. This
+keeps the diagram a complete description of what can happen.
+
+| Return value | Behaviour |
+| --- | --- |
+| `None` | The path ends; nothing is submitted. |
+| `"fast_path"` | Shorthand for `RouteTo("fast_path")`. |
+| `RouteTo(task)` | Match by name. **Ambiguous** (and an error) when several candidates share that name. |
+| `RouteTo(task, queue="priority")` | Match by name *and* queue. |
+| `RouteTo(task, version=2)` | Match by name *and* version; combine with `queue` as needed. |
+
+A selection matching zero or more than one candidate is an error (see Failure handling below).
+
+### Same task, different queues
+
+Candidates may share a task name as long as their queue or version differs — routing a subset of work
+to a higher-priority queue is the motivating case:
+
+```mermaid
+flowchart TD
+    A["classify_order"]
+    R{"route_by_tier"}
+    P["fulfil_order"]
+    S["fulfil_order"]
+    C["confirm"]
+
+    A --> R
+    R -->|priority| P
+    R -->|standard| S
+    P --> C
+    S --> C
+```
+
+```python
+@register_router(name="route_by_tier", version=1)
+def route_by_tier(results) -> RouteTo:
+    return RouteTo("fulfil_order", queue="priority" if results["tier"] == "gold" else "standard")
+```
+
+Each queue's capacity and rate limits stay the operator's call — see [resource-management.md](resource-management.md).
+
+### Converging branches are not a fan-in
+
+Above, `C` has two incoming `-->` edges, which would normally promote it to a `FanInCallback`. Because
+both predecessors are branches of the same router, exactly one ever runs, so each is wired as a plain
+success callback instead and `C` fires as soon as the taken branch completes.
+
+A node fed by **both** a router branch and an unconditional predecessor is rejected at parse time: a
+fan-in set cannot be sized when one of its predecessors may never run.
+
+An ordinary fan-in *inside* a single branch works normally — those predecessors all run together.
+
+### Routing the start of a DAG
+
+A router can't be a DAG root: it routes on a task's results, and at submit there are none. To choose
+where a DAG starts, use one of two patterns.
+
+**A. The submitter calls the router.** `@register_router` returns the function unchanged, so the code
+that submits the DAG can call it directly and submit the branch it picks:
+
+```python
+from myapp.routers import route_by_tier
+
+choice = route_by_tier({"tier": order["tier"]})   # RouteTo("fulfil_order", queue="priority")
+diagram = f"""flowchart TD
+    start((start)) -->|{choice.queue}| P
+    P["fulfil_order(order_id={order['id']})"]
+    P --> C
+    C["confirm"]
+"""
+# POST /submit-dag with {"diagram": diagram}
+```
+
+- The chosen task is the DAG's root, so its queue's rate limit applies to it.
+- A router that raises or declines fails in the submitter, before anything is submitted.
+- The router may return a name, a `RouteTo` or `None`; the submitter handles each.
+- The choice isn't drawn in the diagram, and every submitter has to make it. This suits a DAG
+  submitted from one place. It can't be used for a cron DAG, which has no submitter code.
+
+**B. A first task whose job is to route.** Put a task ahead of the router; it can do real work or just
+return what the router needs:
+
+```mermaid
+flowchart TD
+    A["classify_order"]
+    R{"route_by_tier"}
+    P["fulfil_order"]
+    S["fulfil_order"]
+
+    A --> R
+    R -->|priority| P
+    R -->|standard| S
+```
+
+- The choice is drawn in the diagram, works for cron DAGs, and a router failure gets the usual
+  placeholder and resume (see Failure handling below).
+- It costs one task: a queue wait, a worker slot and a stored record.
+- The chosen task is a successor, and successors aren't rate-limited; only the first task's queue is.
+  If the chosen queue's rate limit has to apply, use A. See
+  [resource-management.md](resource-management.md#rate-limits-and-dags).
+
+### Per-item routing
+
+A `==>` edge into a router routes every item of the dispatcher's result list independently, so one
+fan-out can spread arms across several queues:
+
+```mermaid
+flowchart TD
+    A["fetch_records"]
+    R{"route_by_region"}
+    US["process_record"]
+    EU["process_record"]
+    C["aggregate"]
+
+    A ==> R
+    R -->|us| US
+    R -->|eu| EU
+    US --o C
+    EU --o C
+```
+
+```python
+@register_router(name="route_by_region", version=1)
+def route_by_region(item) -> RouteTo | None:
+    return RouteTo("process_record", queue=item["region"])
+```
+
+The router receives one item at a time. Returning `None` for an item drops it — that item contributes
+no arm. `C`'s fan-in is sized from the arms actually spawned, so it still fires exactly once. Every
+candidate's arm must terminate at the same `--o` collector.
+
+### Routers and fan-outs together
+
+Outside an arm, a router and a fan-out compose freely:
+
+| Shape | Example |
+| ----- | ------- |
+| Route after a fan-out completes | `A ==> X; X --o C; C --> R; R --> D` |
+| Fan out from a router's choice | `A --> R; R --> B; B ==> X; X --o C` |
+| Route after a nested fan-out's outer collector | `A ==> B; B ==> X; X --o IC; IC --o OC; OC --> R` |
+
+Edge declaration order does not matter. **Inside an arm**, routers work too:
+
+| Shape | Example |
+| ----- | ------- |
+| Route each item into its arm (per-item) | `A ==> R; R --> US; R --> EU; US --o C; EU --o C` |
+| Route partway through an arm | `A ==> X; X --> R; R --> F; R --> S; F --o C; S --o C` |
+
+The collector waits for whichever branch each arm's router picked. If a router inside an arm
+declines (returns `None`), that arm ends at the router's parent, and the parent's results are what the
+collector receives for it.
+
+**An edge out of a dispatcher means "after the dispatcher"**, like any other edge. In
+`B ==> X; X --o C; B --> J`, `J` runs as soon as `B` completes, alongside the fan-out, and reads
+`B`'s results. To make something wait for the fan-out, start its edge at the collector: `C --> J`.
+
+### Failure handling
+
+A router that raises, is unregistered, or makes a selection matching zero or several candidates
+produces a **placeholder task** — `jobbers__rerun_router`, carrying the router node's own id. The
+parent task stays `COMPLETED` (it did its own work correctly) with its own `errors` untouched, and its
+unrelated callbacks still fire. Returning `None` is *not* a failure: it is a deliberate decline, and
+how you drop an item in per-item mode.
+
+A router failure always **halts**. The placeholder is `FAILED`, lands in the DLQ
+(`DeadLetterPolicy.SAVE`), and makes the run stuck and resumable; inside a fan-out arm it is pending
+in the arm's scope, which holds the arm (and its collector) until the resume. The candidate is not
+run. A router that wants a fallback writes it itself: it catches the problem and returns its fallback
+candidate. See [Handling failures](task-design-guide.md#handling-failures).
+
+The placeholder runs on the parent's queue and shares the router node's id, so the rhombus in a
+rendered diagram carries its state: red when halted, and the usual purple when the router resolved,
+whether the first time or after a resume. Purple means "decision point"; the node that went green is
+the candidate it picked.
+
+**Resuming a halted router.** Deploy a fix, then `POST /dags/{dag_run_id}/resume`. The placeholder is
+`FAILED`, so it is already a stuck task; resuming re-runs the router against the parent's *stored*
+results. The parent is never re-run and siblings are never re-triggered. Because candidate ids are
+assigned at parse time, the re-run submits the same task id it would have the first time, so resuming
+twice is harmless. `GET /dags/{dag_run_id}/resume-check` says up front whether the run is still
+resumable — the run's whole task history has to be intact, which is the same requirement every resume
+has.
+
+Metrics: `router_failures` (tagged `router`, and `reason` — `unregistered` / `raised` /
+`no_candidate` / `ambiguous` / `invalid_return`, and `mode`). An unregistered router is the one transient reason — a
+rolling deploy where some workers lack it — and is recorded as `retryable` on the placeholder.
+
+**Per-item mode** is all-or-nothing: the first item the router cannot route abandons the *whole*
+fan-out — no arm, no collector, no fan-in set — and leaves a `FAILED` placeholder exactly as the halt
+shape above does. Partial dispatch would be worse than none: the collector's fan-in set would be sized
+for arms that exist alongside arms that never will. Because nothing was submitted, a resume simply
+re-drives the entire `DynamicFanOutCallback` (which the placeholder carries) with freshly minted arm
+and collector ids; there is no half-built fan-out to reconcile against.
+
+### Constraints
+
+- A router needs at least one `-->` candidate, and **exactly one** incoming edge — it cannot be a
+  DAG root, be fed by two parents, or be reached by both `-->` and `==>`. Candidate ids are assigned
+  at parse time, so a second parent would submit the same candidate task ids a second time. Give each
+  parent its own router node.
+- A candidate's only incoming edge is its router's. Another path into it (`A --> B`, `A ==> B`,
+  `X --o B` where `B` is a candidate) is a parse error for the same reason. So no task is reachable
+  from two routers.
+- Candidates must be tasks: router chaining (`R1 --> R2`) is not supported. A candidate may itself
+  feed a router (`R1 --> B; B --> R2`) — that is a task between the two, not chaining, and nests to
+  any depth.
+- Candidates must be distinguishable — no two may share the same `(name, version, queue)`.
+- A router cannot be a dispatcher (`R ==>`), an arm terminal (`R --o`) or a collector (`X --o R`).
+- A queue label on the edge into a router is a parse error; routers do not run on a queue.
+- A router selects at most one candidate. Conditional broadcast is not expressible.
 
 ---
 
@@ -321,9 +625,15 @@ In system-generated diagrams (task detail view), arm nodes are expanded with the
 
 | Feature | Status |
 | ------- | ------ |
-| Multiple `-.->` error edges from the same source node | **Parse error.** The parser rejects diagrams with more than one error edge per source. |
-| Per-arm error callbacks | **Not expressible.** Use the `DAGNode` API directly. |
+| An arrow other than `-->`, `==>` or `--o` (such as `-->>` or `-.->`) | **Parse error.** The edge is never silently dropped. |
+| An error callback (`-.->`) | **Not supported.** A failed task halts its path and the run is resumed; a task that wants a fallback handles its own error. |
+| An edge crossing a fan-out arm boundary, other than `==>` in and `--o` out | **Parse error.** An arm is cloned per item. |
 | Multiple arm template chains from one dispatcher | **Not supported.** Each dispatcher has a single arm template. |
+| Router chaining (`R1 --> R2`) | **Parse error.** Candidates must be task nodes. |
+| A router selecting several candidates | **Not supported.** One candidate, or none. |
+| A router with two incoming edges | **Parse error.** Exactly one parent; one router node per parent. |
+| A candidate with an incoming edge besides its router's | **Parse error.** It would be submitted twice. |
+| A node fed by both a router branch and an unconditional edge | **Parse error.** The fan-in set cannot be sized. |
 
 ---
 

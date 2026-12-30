@@ -95,7 +95,7 @@ The simplest routing setup is a static config file — no database migration req
 
 Pass `--static-config routing.json` to any process. A `default` queue and `default` role are the minimum needed to run work.
 
-If you need to create and modify queues at runtime without restarting processes, use a dynamic routing backend instead (`ROUTING_BACKEND=redis`).
+If you need to create and modify queues at runtime without restarting processes, use a dynamic routing backend instead (`ROUTING_BACKEND=redis`). On a dynamic backend the Manager and the Worker create a `default` queue and a `default` role polling it when they start, if either is missing, so a fresh install runs work with no setup. They never overwrite an existing one, so your edits to either stand.
 
 ---
 
@@ -166,7 +166,7 @@ process.then(publish)
 dag_run_id, roots = await get_state_manager().submit_dag(ingest)
 ```
 
-Fan-out, fan-in, and error callbacks are all supported. See [dag-composition.md](dag-composition.md) for the full builder API.
+Fan-out, fan-in and router nodes are all supported. See [dag-composition.md](dag-composition.md) for the full builder API.
 
 ### Mermaid DAGs
 
@@ -174,13 +174,13 @@ You can also describe a DAG as a Mermaid `flowchart TD` diagram and submit it ov
 
 ```mermaid
 flowchart TD
-  A["ingest_data:default"]
-  B["process_data:default"]
-  C["publish_results:default"]
+  A["ingest_data"]
+  B["process_data"]
+  C["publish_results"]
   A --> B --> C
 ```
 
-`-->` means "run B when A succeeds"; `-.->` means "run only when A permanently fails". See [mermaid-dag-spec.md](mermaid-dag-spec.md) for the full node syntax (versions, queues, parameters).
+`-->` means "run B when A succeeds". A task that fails permanently halts the run, which can be resumed once the cause is fixed. See [mermaid-dag-spec.md](mermaid-dag-spec.md) for the full node syntax (versions, queues, parameters).
 
 ---
 
@@ -190,7 +190,9 @@ The Cleaner is a one-shot command run on a cron schedule. It prunes expired stat
 
 ```bash
 # Every 5 minutes: detect stalled tasks (heartbeat older than 10 minutes)
-*/5 * * * * jobbers_cleaner --stale-time 600 --static-config /path/to/routing.json
+# DAG tasks whose post-processing never finished, and tasks a worker took off a queue
+# but never claimed
+*/5 * * * * jobbers_cleaner --stale-time 600 --frozen-continuation-age 600 --unclaimed-task-age 300 --static-config /path/to/routing.json
 
 # Nightly: prune old state
 0 2 * * * jobbers_cleaner \
@@ -203,6 +205,8 @@ The Cleaner is a one-shot command run on a cron schedule. It prunes expired stat
 | Argument | Description |
 | --- | --- |
 | `--stale-time <s>` | Mark tasks whose heartbeat is older than this many seconds as `STALLED`. |
+| `--frozen-continuation-age <s>` | Mark completed DAG tasks whose post-processing never finished (a worker killed mid-way) as `CONTINUATION_FAILED`, so their run can be resumed. |
+| `--unclaimed-task-age <s>` | Put back in its queue a task a worker took off the queue but was killed before claiming, once it was submitted this long ago. |
 | `--completed-task-age <s>` | Delete stored state for terminal tasks older than this. |
 | `--dlq-age <s>` | Remove dead letter queue entries older than this. |
 | `--rate-limit-age <s>` | Prune rate-limit tracking keys older than this. |
@@ -211,6 +215,8 @@ The Cleaner is a one-shot command run on a cron schedule. It prunes expired stat
 
 **Recommended frequencies:**
 
+- **Frozen continuations** (`--frozen-continuation-age`): in the same frequent run as stall detection, if you use DAGs. The threshold must exceed your slowest post-processing (a large fan-out dispatch); 600 seconds is a reasonable start.
+- **Unclaimed tasks** (`--unclaimed-task-age`): in the same frequent run as stall detection. Any threshold is safe; it only bounds how long a lost task waits. 300 seconds is a reasonable start.
 - **Stall detection** (`--stale-time`): every 1–5 minutes. Pick an interval shorter than your shortest `max_heartbeat_interval` so stalled tasks are caught promptly. The threshold should be slightly longer than your longest expected heartbeat gap to avoid false positives.
 - **State pruning** (`--completed-task-age`, `--dlq-age`, `--rate-limit-age`): once daily, off-peak hours.
 - **Orphan recovery** (`--recover-orphaned-scheduled`): include in the nightly run or after any unclean Scheduler restart.

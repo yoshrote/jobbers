@@ -99,30 +99,9 @@ Retried with `--max-connections 300` (or, in production, `REDIS_URL="...?max_con
 
 **Connections are never reclaimed** — redis-py's pool has no idle-connection GC; it only grows to its historical peak simultaneous demand and stays there for the life of the process. A single burst (a synchronized retry storm, a fleet-wide restart, a backlog catch-up after downtime) can permanently inflate a process's connection count until it restarts. Also note connections aren't held for a task's full duration — redis-py returns a connection to the pool after each command completes (except inside a `WATCH`/`MULTI` block) — so the connection count you need is driven by **how many Redis commands can land at the exact same instant**, not by steady-state concurrency. This is why the 50ms-task sweep above needed only ~30 connections at concurrency=200: individual commands are fast, so the odds of many landing simultaneously stay low outside of bursts.
 
-### 4. Parallel fetch loops were prototyped and rejected — more worker processes is the better lever
+### 4. Scale past the per-process ceiling with more worker processes
 
-Since Finding 1 pins the per-process ceiling on the single sequential `BZPOPMIN` fetch loop, the natural next question is whether running multiple concurrent fetch loops within one process raises that ceiling. An earlier version of `redis_load_benchmark.py` prototyped exactly this (a `--fetchers N` flag); it has since been **removed from the script**, but the findings below are kept as the record of why.
-
-**A correctness hazard surfaced immediately.** The naive version — `N` independent `TaskGenerator` instances, each calling `.queues()` every iteration like `worker_proc.main()` does — crashed:
-
-```text
-RuntimeError: readuntil() called while another coroutine is already waiting for incoming data
-```
-
-`TaskGenerator.queues()` calls `StateManager.poll_refresh_signal(role)`, which reads from `RedisRoutingNotifications`'s **single cached pub/sub connection per role**. Two fetch loops for the same role polling that one connection concurrently race on the same underlying socket reader. This is a real, currently-dormant hazard: today it can't fire because every worker process only ever runs one `TaskGenerator`, but it would fire immediately for anyone implementing multiple concurrent fetchers per process without addressing it — worth keeping in mind if this is ever revisited.
-
-**Even after working around that hazard** (by resolving the queue set once and sharing it read-only across fetch loops, rather than each loop polling independently), the throughput gain was modest and came at a real latency cost. At concurrency=25, zero-work tasks, 1500 tasks/level:
-
-| fetchers | tasks/s | redis ops/s | p50 / p95 / p99 latency (ms) |
-| ---: | ---: | ---: | --- |
-| 1 | 470.9 | 8,490 | 3.3 / 4.7 / 5.5 |
-| 2 | 558.6 | 9,509 | 9.1 / 11.2 / 12.2 |
-| 4 | 580.9 | 9,890 | 18.1 / 21.6 / 27.0 |
-| 8 | 572.5 | 9,754 | 29.1 / 39.1 / 47.0 |
-
-Throughput gained **~19% going from 1→2 fetchers, another ~4% from 2→4, then flattened (and slightly regressed) from 4→8**. Meanwhile **p99 latency grew roughly linearly with fetcher count** (~6-9ms per additional fetcher) — each additional fetcher is more concurrent work competing for the same event loop and connection pool, without a proportional throughput return past 2-4. Redis-side ops/sec moved only slightly (~8,500 → ~9,900, still far from Redis's real ceiling), confirming the added fetchers mostly bought *local* scheduling parallelism, not additional Redis capacity.
-
-**Takeaway: running additional worker processes is significantly the better proposition.** It scales throughput linearly, requires no code changes, and introduces none of the shared-connection contention or latency growth this experiment surfaced. Parallel fetch loops are not implemented in `worker_proc.py` and are not planned — if a single process's ceiling genuinely isn't enough, add processes rather than revisiting this.
+A worker process runs one fetch loop, and Finding 1 puts the per-process ceiling on that loop's sequential round trips. Running more worker processes scales throughput linearly, with no code change and nothing shared between them, so it is the lever to use once one process is saturated. (The measurements behind this choice, including why concurrent fetch loops inside one process are not used, are in [.claude/plans/benchmark-experiments.md](../.claude/plans/benchmark-experiments.md).)
 
 ---
 
@@ -144,7 +123,7 @@ These numbers were measured on loopback (Redis Stack in Docker, same host, sub-m
 - Size it to your actual task duration: `concurrency ≈ target_throughput_per_process × avg_task_duration_seconds`. Setting it far above that only holds idle Redis connections for no throughput benefit (see Finding 1).
 - Measure your real per-process ceiling with this benchmark against Redis on your production network path (see [Extrapolating to your environment](#extrapolating-to-your-environment)) — don't assume the loopback numbers above.
 - Once you hit that per-process ceiling, **scale by adding worker processes/replicas**, not by raising concurrency further. Redis has enormous headroom left at the measured ceiling (~8,700 ops/sec against a backend capable of far more); a worker fleet is far more likely to be bottlenecked by the tasks' own external I/O or CPU than by this access pattern.
-- If a per-process ceiling above ~500 tasks/sec is genuinely needed, **add worker processes** — that's the recommended lever. Parallel fetch loops within one process were prototyped and rejected (see [Finding 4](#4-parallel-fetch-loops-were-prototyped-and-rejected--more-worker-processes-is-the-better-lever)): the throughput gain was modest, it introduced a real correctness hazard (a shared per-role pub/sub connection), and it is not implemented in `worker_proc.py`.
+- If a per-process ceiling above ~500 tasks/sec is genuinely needed, **add worker processes** — that's the recommended lever (see [Finding 4](#4-scale-past-the-per-process-ceiling-with-more-worker-processes)).
 
 ### Redis connection tuning
 
@@ -223,8 +202,6 @@ REDIS_URL=redis://localhost:16379 python scripts/redis_load_benchmark.py \
 
 The script is intentionally a thin driver over real `StateManager`/`TaskGenerator`/`TaskProcessor` calls, not a bespoke load generator — to test a different scenario, the natural extension points are `_register_bench_task` (swap in a task body closer to your real workload) and the `--concurrency`/`--sleep-ms`/`--max-connections` sweep dimensions already exposed. Keep any new dimension you want to sweep as its own CLI flag (matching the existing pattern) rather than folding it into an env var, so scripted sweeps stay simple.
 
-If you're tempted to reintroduce parallel fetch loops within one process, read [Finding 4](#4-parallel-fetch-loops-were-prototyped-and-rejected--more-worker-processes-is-the-better-lever) first — it documents a real correctness hazard (a per-role pub/sub connection shared across concurrent fetchers) and modest-at-best throughput gains. Adding worker processes is the recommended way to scale past a single process's ceiling.
-
 ---
 
 ## SQL backend (PostgreSQL)
@@ -257,7 +234,7 @@ SQL has no single-round-trip atomic primitive analogous to a Redis Lua script �
 | Completion (success) | 1 | `UPDATE tasks ... WHERE status = 'STARTED'` — the compare-and-set is a single `WHERE`-guarded `UPDATE`, no separate read-then-write step |
 | Immediate retry | ~4 | Same upsert shape as submit |
 
-Notably, SQL's compare-and-set operations (completion, `compare_and_set_status`) are **cheaper** than Redis's — a single `UPDATE ... WHERE status = ?` is atomic by construction, with no `WATCH`/`MULTI`/retry-on-conflict dance needed (Postgres's row lock handles it). Submit is **more expensive** than Redis's single-Lua-script submit, since there's no equivalent to bundling multiple statements into one round trip.
+Notably, SQL's compare-and-set operations (completion, cancellation) are **cheaper** than Redis's — a single `UPDATE ... WHERE status = ?` is atomic by construction, with no `WATCH`/`MULTI`/retry-on-conflict dance needed (Postgres's row lock handles it). Submit is **more expensive** than Redis's single-Lua-script submit, since there's no equivalent to bundling multiple statements into one round trip.
 
 ### Findings
 
@@ -276,14 +253,7 @@ Throughput plateaus past concurrency≈5 at **~150 tasks/sec/process** — the s
 
 **3. SQLAlchemy's pool degrades gracefully (queues), while redis-py's fails fast.** This is a meaningful behavioral difference, not just a numbers difference. redis-py's pool raises `MaxConnectionsError` **immediately** when the pool is full. SQLAlchemy's pool instead **blocks the caller**, queuing up to `pool_timeout` (default 30s) waiting for a connection to free up, only raising `sqlalchemy.exc.TimeoutError` if that elapses. In practice this means a Postgres connection-pool bottleneck shows up first as **added latency** (silent queueing), not an error — which can mask the problem until something else times out first (an HTTP request deadline on the Manager API, for instance), or until a sustained-enough burst finally exceeds `pool_timeout` itself. Demonstrated directly: realistic jobbers-sized bursts (up to 200 concurrent submits against the 15-connection default) never triggered `TimeoutError` at all — individual round trips are fast enough locally that connections cycle back through the pool before 200 "concurrent" Python coroutines create genuine simultaneous demand. Reproducing the failure required either an artificially tiny pool (`--pool-size 1 --max-overflow 0`) or a deliberately short `--pool-timeout`.
 
-**4. Parallel fetch loops were also prototyped here, and helped even less than for Redis, at a much steeper latency cost.** Like the Redis benchmark, an earlier version of `sql_load_benchmark.py` had a `--fetchers N` flag; it has since been **removed**, but the data is kept as the record of why. At concurrency=25, zero-work tasks:
-
-| fetchers | pool_size / max_overflow | tasks/s | pg xact/s | p50 / p95 / p99 latency (ms) |
-| ---: | --- | ---: | ---: | --- |
-| 1 | 5 / 10 (default) | 148.1 | 656 | 16.4 / 22.0 / 28.4 |
-| 8 | 20 / 20 | 178.2 | 828 | 88.1 / 123.3 / 204.7 |
-
-+20% throughput for a **~5.4x p50 / ~7.2x p99 latency increase** — a markedly worse tradeoff than Redis's parallel-fetch-loop experiment (Redis Finding 4: +19% throughput for a much smaller latency cost). `SELECT ... FOR UPDATE SKIP LOCKED` contention against the same small `task_queue` table under concurrent fetchers costs more here than Redis's lock-free sorted-set pop. **Takeaway: additional worker processes is significantly the better proposition for SQL too, more so than for Redis** — parallel fetch loops are not implemented in `worker_proc.py` and are not planned.
+**4. Scale with worker processes here too.** As with Redis, one process's ceiling is its single fetch loop, and adding worker processes is the way past it. Concurrent fetchers inside one process would also contend on `SELECT ... FOR UPDATE SKIP LOCKED` against the same `task_queue` table.
 
 **5. `synchronous_commit` materially affects both throughput and latency.** Postgres defaults to `synchronous_commit = on` — every `COMMIT` waits for a WAL fsync. Disabling it for a test run (`ALTER SYSTEM SET synchronous_commit = off; SELECT pg_reload_conf();`) at concurrency=5-25, zero-work tasks:
 
@@ -299,7 +269,7 @@ Throughput plateaus past concurrency≈5 at **~150 tasks/sec/process** — the s
 - **Install `asyncpg`** (`pip install -e ".[postgres]"`) and point `SQL_PATH` at Postgres for any multi-worker deployment — this was already documented guidance; this benchmark confirms SQLite would not represent real concurrent behavior.
 - **Tune the connection pool explicitly** via `?pool_size=...&max_overflow=...&pool_timeout=...` on `SQL_PATH` — the same convention as `REDIS_URL`, and no code change needed. The SQLAlchemy defaults (5 / 10 / 30s) are conservative. Size `pool_size + max_overflow` per process the same way as Redis's `max_connections` (Finding 3 in the Redis section): headroom over `WORKER_CONCURRENT_TASKS`, summed across your whole fleet against Postgres's own `max_connections` (defaults to 100 server-side — the same number as redis-py's client-side default, coincidentally).
 - **Don't rely on pool exhaustion to reveal itself as an error.** Because SQLAlchemy queues rather than fails fast, watch p95/p99 task latency (already emitted via the `task_execution_time`/`task_end_to_end_latency` OTel metrics — see [operations.md](operations.md#opentelemetry-metrics)) for creeping growth as a leading indicator, rather than waiting for `TimeoutError` to show up in logs.
-- **Add worker processes** if one process's ~150 tasks/sec ceiling (this environment's number — re-measure on your network path) isn't enough. Parallel fetch loops within one process were prototyped and rejected for this backend too, at a steeper latency cost than for Redis (Finding 4).
+- **Add worker processes** if one process's ~150 tasks/sec ceiling (this environment's number — re-measure on your network path) isn't enough.
 - **Consider `synchronous_commit = off`** only after confirming the durability tradeoff (Finding 5) is acceptable for your task volume and recovery expectations — it's a genuine throughput/latency win, not a Jobbers-specific hack, but it's a deliberate choice to make explicitly, not a default to flip blindly.
 - **Postgres server config, same principles as the Redis section:** run a dedicated instance if possible (row-lock contention on `task_queue`/`tasks` under concurrent workers is sensitive to noisy-neighbor I/O latency); ensure `max_connections` covers your fleet's summed pool ceilings; standard Postgres operational practices (autovacuum tuning, WAL sizing) apply as they would to any moderate-write-volume OLTP workload — nothing Jobbers-specific beyond what's covered above.
 
@@ -344,7 +314,7 @@ One measurement quirk: `pg_xact/s` can read `0` (or, on an error-terminated row,
 
 #### Extending it
 
-Same philosophy as the Redis script: a thin driver over real `StateManager`/`TaskGenerator`/`TaskProcessor` calls. As with the Redis script, parallel fetch loops within one process were prototyped and rejected here (Finding 4) — the same `RedisRoutingNotifications` per-role pub/sub hazard applies, since routing notifications are always Redis-backed regardless of `TASK_BACKEND` (see the architectural note at the top of this section). Add worker processes instead of revisiting that.
+Same philosophy as the Redis script: a thin driver over real `StateManager`/`TaskGenerator`/`TaskProcessor` calls.
 
 ---
 
@@ -375,7 +345,5 @@ The 1s row is arithmetically what "saturate the ceiling with 1-second tasks" req
 **If your target throughput is lower than the ceiling** (the common case — most deployments don't need to saturate a single process), skip the table and use `target_throughput_per_process × avg_task_duration_seconds × 1.5`, floor 5, directly — no need to reach the ceiling at all.
 
 **When the target exceeds one process's ceiling** (`target_throughput_per_process > measured_ceiling`, regardless of task duration): don't raise `WORKER_CONCURRENT_TASKS` past the ceiling-saturating value above — set concurrency to saturate that ceiling and **add more worker processes/replicas** for the rest of the needed throughput (Redis Finding 1 / SQL Finding 1's primary recommendation). Redis has far more headroom to scale into per process than SQL (~470-490 vs. ~150 tasks/sec here) — an SQL-backed deployment will need proportionally more worker processes for the same aggregate throughput target.
-
-**Parallel fetch loops are not part of this formula, and not a lever available at all today.** Both benchmark scripts previously prototyped running multiple concurrent fetch loops within a single process (a `--fetchers` flag) as a way to squeeze more out of one process; that prototype has since been removed from both scripts. It surfaced a real correctness hazard (a per-role pub/sub connection shared across concurrent fetchers) and delivered only modest throughput for a real latency cost — worse for SQL than Redis (Redis Finding 4's +19% throughput for a moderate latency cost vs. SQL Finding 4's +20% for a ~5-7x latency cost). **Running additional worker processes is significantly the better proposition**: it scales linearly, needs no code changes, and avoids that contention entirely — reach for it first, and don't reintroduce parallel fetch loops without re-reading Finding 4 in both sections.
 
 **Once concurrency is set, size the connection pool from it**, not the other way around: `max_connections` (Redis, via `?max_connections=...` on `REDIS_URL`) or `pool_size + max_overflow` (SQL, via the same convention on `SQL_PATH`) should be `WORKER_CONCURRENT_TASKS` plus ~15-20% headroom for bursts, per Redis Finding 3 / SQL Finding 2-3 — summed across your whole fleet against the server's own connection ceiling (Redis's `maxclients`, Postgres's `max_connections`).

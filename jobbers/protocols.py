@@ -4,10 +4,9 @@ Protocol definitions for all pluggable adapters.
 Routing:
 - `RoutingBackendReadOnlyError` — raised by read-only backends on write operations.
 - `QueueConfigProtocol` — interface for queue/role configuration and refresh-tag management.
-- `TaskRoutingConfigProtocol` — interface for task routing configuration.
 - `RoutingBackendProtocol` — interface all routing backends must implement.
 - `CancellationBusProtocol` — pub/sub channel for in-flight task cancellation signals.
-- `RoutingNotificationProtocol` — routing version key and per-role queue-config refresh signals.
+- `RoutingNotificationProtocol` — config version key and per-role queue-config refresh signals.
 
 Task storage / dead-letter queue (split-store protocols):
 - `TaskStateProtocol` — task blob persistence, heartbeats, fan-in sets, DAG run index.
@@ -34,16 +33,23 @@ from typing_extensions import Protocol
 
 if TYPE_CHECKING:
     import datetime as dt
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
     from typing import Any
 
     from ulid import ULID
 
     from jobbers.models.cron_dag import CronDAGEntry
-    from jobbers.models.dag import DAGRunDetail, DagRunOutcome, DAGRunPagination, DAGRunSummary
+    from jobbers.models.dag import (
+        DAGRunDetail,
+        DagRunOutcome,
+        DAGRunPagination,
+        DAGRunSummary,
+        FanoutInit,
+        ScopeCloseResult,
+    )
     from jobbers.models.queue_config import QueueConfig
+    from jobbers.models.saga import PendingSagaWrite, SagaWrite
     from jobbers.models.task import Task, TaskPagination
-    from jobbers.models.task_routing import RoutingConfig
     from jobbers.models.task_status import TaskStatus
 
 
@@ -82,15 +88,6 @@ class QueueConfigProtocol(Protocol):
 
 
 @runtime_checkable
-class TaskRoutingConfigProtocol(Protocol):
-    """Interface for task routing configuration."""
-
-    async def get_routing_config(self, task_name: str, task_version: int) -> RoutingConfig | None: ...
-    async def save_routing_config(self, routing_config: RoutingConfig) -> None: ...
-    async def delete_routing_config(self, task_name: str, task_version: int) -> bool: ...
-
-
-@runtime_checkable
 class RoutingBackendProtocol(Protocol):
     """Interface all routing backends must implement."""
 
@@ -113,11 +110,6 @@ class RoutingBackendProtocol(Protocol):
 
     # Lifecycle
     async def drop_stale_indexes(self) -> list[str]: ...
-
-    # Task routing config CRUD
-    async def get_routing_config(self, task_name: str, task_version: int) -> RoutingConfig | None: ...
-    async def save_routing_config(self, routing_config: RoutingConfig) -> None: ...
-    async def delete_routing_config(self, task_name: str, task_version: int) -> bool: ...
 
 
 class CancellationKind(StrEnum):
@@ -145,10 +137,10 @@ class CancellationBusProtocol(Protocol):  # pragma: no cover
 
 
 class RoutingNotificationProtocol(Protocol):  # pragma: no cover
-    """Routing version key, per-role refresh tags, and pub/sub change signals."""
+    """Config version key, per-role refresh tags, and pub/sub change signals."""
 
-    async def get_routing_version(self) -> ULID | None: ...
-    async def bump_routing_version(self) -> None: ...
+    async def get_config_version(self) -> ULID | None: ...
+    async def bump_config_version(self) -> ULID: ...
     async def get_refresh_tag(self, role: str) -> ULID: ...
     async def bump_refresh_tag(self, role: str) -> str: ...
     async def poll_refresh_signal(self, role: str) -> ULID: ...
@@ -197,6 +189,17 @@ class TaskSubmitProtocol(Protocol):  # pragma: no cover
     deployment (e.g. SQL state + Redis queue), a separate adapter can be supplied.
     """
 
+    @property
+    def backend_key(self) -> str:
+        """
+        Stable string identifying the datastore connection (see ``TaskStateProtocol.backend_key``).
+
+        Equal to the task state's key when both write through the same connection: only
+        then does StateManager stage queue writes into the task state's transaction.
+        Otherwise the task records are committed first and the queue written after.
+        """
+        ...
+
     async def submit_task(self, task: Task) -> bool:
         """Persist the task blob and enqueue it atomically.  Returns True on success."""
         ...
@@ -210,8 +213,9 @@ class TaskSubmitProtocol(Protocol):  # pragma: no cover
         blob and is not gated on the blob's absence, so it is safe to call both for a
         brand-new submission (immediately after saving) and for re-enqueueing a task that
         was already submitted before (e.g. requeue after cancellation, or DLQ resubmission).
-        Used by ``StateManager`` only in saga mode — the atomic pipeline mode instead stages
-        the equivalent ZADD via ``AtomicTaskStateProtocol.stage_submit_task``/``stage_requeue``.
+        Used by ``StateManager`` only when the queue does not share the task state's
+        transaction (another connection, or ``force_saga``); otherwise it stages the
+        equivalent write via ``AtomicTaskStateProtocol.stage_submit_task``/``stage_requeue``.
         """
         ...
 
@@ -219,8 +223,14 @@ class TaskSubmitProtocol(Protocol):  # pragma: no cover
         """Check the sliding rate-limit window and enqueue only if under the limit."""
         ...
 
-    async def get_next_task(self, queues: set[str], pop_timeout: int = 0) -> Task | None:
-        """Blocking pop the next task from any of the given queues.  Returns None on timeout."""
+    async def get_next_task(self, queues: Sequence[str], pop_timeout: float = 0) -> Task | None:
+        """
+        Pop the next task, trying ``queues`` in the order given, waiting at most ``pop_timeout`` seconds.
+
+        The first queue with a task gives its oldest one. Returns None if none arrived in
+        time; 0 does not wait. Never waits longer: the caller re-reads its queues (pauses,
+        role membership, capacity) between calls, so an unbounded wait would hide them.
+        """
         ...
 
     async def clean_rate_limiter(
@@ -250,72 +260,255 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     # Task blob CRUD
     async def save_task(self, task: Task) -> None: ...
     async def get_task(self, task_id: ULID) -> Task | None: ...
-    async def get_tasks_bulk(self, task_ids: list[ULID]) -> list[Task | None]: ...
+    async def get_tasks_bulk(self, task_ids: list[ULID]) -> list[Task | None]:
+        """
+        Fetch several tasks at once: one entry per requested id, **in request order**.
+
+        A missing task is ``None`` in its position. The order is relied on:
+        ``Task.parent_results()`` follows it, and ``FromParent(many=True)`` lists values
+        in that order, which is what keeps a collector's inputs in item order.
+        """
+        ...
+
     async def task_exists(self, task_id: ULID) -> bool: ...
     async def get_active_tasks(self, queues: set[str]) -> list[Task]: ...
     def get_stale_tasks(self, queues: set[str], stale_time: dt.timedelta) -> AsyncGenerator[Task, None]: ...
+    async def get_frozen_continuations(self, completed_before: dt.datetime) -> list[Task]:
+        """
+        DAG tasks stored COMPLETED with ``continuation_pending`` set, completed before the cutoff.
+
+        Such a task's function finished, but its post-processing never got as far as
+        closing it out of its run, which clears the flag in the same transaction: its
+        worker was killed, or lost, in between. The Cleaner marks them
+        CONTINUATION_FAILED (``StateManager.clean(frozen_continuation_age=...)``).
+        """
+        ...
+
+    async def get_unqueued_submitted_tasks(
+        self, queues: set[str], submitted_before: dt.datetime
+    ) -> list[Task]:
+        """
+        Tasks in *queues* stored SUBMITTED, submitted before the cutoff, that are in no queue.
+
+        Every way into a queue stores SUBMITTED, and a task leaves its queue only when a
+        worker pops it, which it then claims (SUBMITTED -> STARTED). A task stored
+        SUBMITTED in no queue was popped by a worker that died before its claim (or saved
+        by a saga path that died before enqueueing it): nothing would ever run it. The
+        Cleaner puts them back (``StateManager.clean(unclaimed_task_age=...)``). The cutoff
+        only keeps the scan small: a just-popped task about to be claimed can still be
+        returned, which the claim's guard makes harmless (``StateManager.claim_task``).
+        """
+        ...
+
     async def get_all_tasks(self, pagination: TaskPagination) -> list[Task]: ...
 
-    async def compare_and_set_status(self, task_id: ULID, expected: TaskStatus, new: TaskStatus) -> bool:
-        """
-        Atomically transition task status only if the current status equals ``expected``.
-
-        Returns True if the transition was applied, False if the current status did not
-        match (e.g. concurrent cancellation changed it first).
-
-        Redis: implemented via WATCH/MULTI on the task key.
-        SQL: implemented via ``UPDATE ... WHERE status = ? RETURNING status``.
-        """
-        ...
-
-    async def save_task_if_status(self, task: Task, expected: TaskStatus) -> bool:
-        """
-        Persist ``task`` exactly as given only if the *stored* task's status equals ``expected``.
-
-        Unlike ``compare_and_set_status``, which re-reads the stored task and flips only
-        its status, this persists the caller-supplied ``task`` object in full. Returns
-        False -- the write is dropped -- if the stored status has already moved on (e.g.
-        the Cleaner marked it STALLED while this worker was still computing a result).
-
-        Redis: implemented via WATCH/MULTI on the task key.
-        SQL: implemented via ``UPDATE ... WHERE id = ? AND status = ?``.
-        """
-        ...
-
     # Heartbeat
-    async def update_task_heartbeat(self, task: Task) -> None: ...
+    async def update_task_heartbeat(self, task: Task) -> None:
+        """Write *task*'s heartbeat as given, creating it if absent: for tests and tooling."""
+        ...
+
+    async def refresh_task_heartbeat(self, task: Task) -> None:
+        """
+        Move *task*'s heartbeat to ``task.heartbeat_at`` if it has one; never create one.
+
+        The heartbeat is a lease: created by the claim, in the claim's own transaction
+        (``AtomicTaskStateProtocol.stage_set_heartbeat``), and removed by the write that
+        ends the attempt. A running task's beats only refresh it, so a beat that lands
+        after the task left ``STARTED`` cannot leave an entry behind.
+        """
+        ...
+
     async def remove_task_heartbeat(self, task: Task) -> None: ...
+
+    async def request_task_cancel(self, task: Task) -> bool:
+        """
+        Record a user's cancel request on *task*'s heartbeat lease; return whether it has one.
+
+        The request lives exactly as long as the lease: it is written only while the task
+        holds a heartbeat (in one step with that check), and removed with the heartbeat by
+        the write that takes the task out of ``STARTED``. So it can neither outlive the
+        attempt it was meant for nor reach the next one. The pub/sub broadcast is the fast
+        path; this is what a worker that missed it finds (``get_cancel_requests``).
+        """
+        ...
+
+    async def get_cancel_requests(
+        self, task_ids: Sequence[ULID], dag_run_ids: Sequence[ULID]
+    ) -> tuple[set[ULID], set[ULID]]:
+        """
+        Return which of *task_ids* hold a cancel request, and which of *dag_run_ids* are being cancelled.
+
+        One round trip however many ids: a worker asks this for its running tasks every
+        cancel-poll interval (``CancelRegistry.poll_stored_cancellations``).
+        """
+        ...
+
+    async def clear_saga_write(self, write: PendingSagaWrite) -> None:
+        """Remove *write*'s record, only if it is still the one stored (same token)."""
+        ...
+
+    async def get_saga_writes(
+        self, kind: SagaWrite, recorded_before: dt.datetime, limit: int = 500
+    ) -> list[PendingSagaWrite]:
+        """
+        Return recorded writes of *kind* older than the cutoff, oldest first.
+
+        Only writes that never ran, or whose clear was lost, are still recorded, so this
+        reads what a crash or a store error left behind, not history.
+        """
+        ...
 
     # Fan-in tracking (scoped per DAG run — consolidated into per-run structures on
     # Redis backends so key count stays flat regardless of collector/nesting count;
     # SQL backends accept dag_run_id for protocol parity but don't need it for routing)
     async def init_fan_in(
-        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID], ttl: int = 86400
+        self, dag_run_id: ULID, fan_in_key: str, predecessor_ids: set[ULID], ttl: int | None = None
     ) -> None: ...
     async def fan_in_complete(self, dag_run_id: ULID, fan_in_key: str, task_id: ULID) -> int: ...
     async def get_fan_in_members(self, dag_run_id: ULID, fan_in_key: str) -> list[ULID]: ...
-    async def delegate_fan_in(self, dag_run_id: ULID, fan_in_key: str, old_id: ULID, new_id: ULID) -> None:
+    async def get_fan_in_remaining(self, dag_run_id: ULID, fan_in_key: str) -> int | None:
         """
-        Atomically replace *old_id* with *new_id* in the tracking and permanent members data for *fan_in_key*.
+        How many of the join's predecessors have not reported yet; None if it was never initialised.
 
-        Used when a dynamic fanout arm itself returns a nested ``DynamicFanOut``
-        with ``propagate_fan_in=True``: the arm's ID is swapped for the
-        grandcollector's ID so the outer fan-in waits for the grandcollector.
+        Read-only. Used when post-processing is redone: a predecessor that already reported
+        gets -1 from ``fan_in_complete`` whether or not its join was then submitted, so the
+        redo asks whether the join is due instead.
         """
         ...
 
     async def dag_run_fan_in_alive(self, dag_run_id: ULID) -> bool:
-        """Whether this run's fan-in tracking is still present (not expired/swept)."""
+        """
+        Whether this run's fan-in and arm-scope tracking is still present (not expired/swept).
+
+        True if either kind of tracking exists: a run whose fan-outs have no explicit join
+        records scopes but no fan-in sets, and is just as resumable.
+        """
         ...
 
-    async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int = 86400) -> None:
-        """Extend (never shrink) this run's fan-in tracking TTL. No-op if it doesn't exist."""
+    async def refresh_dag_run_fan_in_ttl(self, dag_run_id: ULID, ttl: int | None = None) -> None:
+        """Extend (never shrink) this run's fan-in and scope tracking TTL. No-op if it doesn't exist."""
+        ...
+
+    async def discard_dag_run_fan_ins(self, dag_run_id: ULID) -> None:
+        """
+        Delete every fan-in set of a run that never started: one whose root was refused.
+
+        A DAG's fan-ins are written before its root is submitted, so a fast predecessor
+        never reports into a set that does not exist yet. A root refused by its queue's
+        rate limit leaves them behind in a run that never joins the run index, which is
+        all the Cleaner sweeps (``clean_dag_runs``), so nothing else would delete them.
+        Only for a run with nothing submitted: it deletes the sets whatever their state.
+        """
+        ...
+
+    # Arm-instance scopes. Each fan-out arm instance is a scope (Task.scope_id); a fan-out
+    # completes when every one of its instances has no pending task left, and its
+    # collector's parents are the tasks that ended each instance (its "terminals"). Only
+    # tasks *inside* a fan-out arm have a scope; the top level of a run is tracked by the
+    # run's own pending set, so none of these are called with a None scope.
+    async def init_fanout(self, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None) -> None:
+        """
+        Record a dispatching fan-out: its open-instance count, and one scope per instance.
+
+        Each instance starts with its root task pending. When ``fanout.parent_scope_id`` is
+        set (a nested fan-out), the collector is also registered pending in that scope,
+        with ``fanout.registrant`` marked as having a successor -- that is what keeps the
+        enclosing arm open until this fan-out's collector has run. One transaction.
+        """
+        ...
+
+    async def register_scope_tasks(
+        self,
+        dag_run_id: ULID,
+        scope_id: ULID,
+        task_ids: list[ULID],
+        *,
+        registrant: ULID | None,
+    ) -> None:
+        """
+        Mark *task_ids* pending in *scope_id*. Called before they are submitted.
+
+        *registrant* is the task that spawned them; it is marked as having a successor so
+        that its own close does not record it as a terminal. ``None`` when nothing in the
+        scope spawned them (a fan-out's arm roots).
+
+        Idempotent per task while it is pending. A task that already closed in the scope
+        is pending again.
+        """
+        ...
+
+    async def close_scope_task(
+        self, dag_run_id: ULID, scope_id: ULID, task_id: ULID, *, terminal_id: ULID | None
+    ) -> ScopeCloseResult:
+        """
+        Close *task_id* in its scope, recording a terminal if it ended its path.
+
+        The task is recorded as a terminal -- under *terminal_id*, usually its own id --
+        unless it was marked as a registrant. ``terminal_id=None`` means it is never a
+        terminal (a task feeding an explicit join). When the scope's pending count reaches
+        zero, its fan-out's open-instance count drops; the close that takes that to zero
+        reports the fan-out in ``completed_fanout``. Atomic, and idempotent: closing a task
+        that is not pending reports ``remaining=-1`` and changes nothing.
+        """
+        ...
+
+    async def get_fanout_terminals(self, dag_run_id: ULID, fanout_id: ULID) -> list[ULID]:
+        """Return the fan-out's terminals in item order, then id order within an instance: the collector's parents."""
+        ...
+
+    async def get_scope_fanout(self, dag_run_id: ULID, scope_id: ULID) -> tuple[ULID, int] | None:
+        """
+        Return the fan-out *scope_id* is an arm instance of, and how many of its instances are still open.
+
+        None for a scope that is not an arm instance of a recorded fan-out. Read-only. Used
+        when post-processing is redone: closing a task a second time reports
+        ``remaining=-1``, so a redo whose first attempt closed the fan-out's last instance
+        but failed to submit the collector asks whether the fan-out is finished instead.
+        """
+        ...
+
+    async def reopen_scope_task(self, dag_run_id: ULID, scope_id: ULID, task_id: ULID) -> None:
+        """
+        Prepare a stuck task in *scope_id* to be retried by a resume.
+
+        Clears any registrant mark left from its failed attempt. The task itself never
+        closed, so it is still pending.
+        """
         ...
 
     # DAG run index
+    async def register_dag_run_task(self, dag_run_id: ULID, task_id: ULID, *, closed: bool) -> None:
+        """
+        Add *task_id* to the run's membership index directly, as pending or already closed.
+
+        Normally this happens as a side effect of enqueueing, so a task that is created
+        already in a terminal status and never submitted (the router placeholder) would be
+        absent from ``get_dag_run``'s task list -- and therefore invisible to
+        ``can_resume_dag_run``, which is what makes a run resumable. This is how such a
+        task joins the run.
+
+        ``closed=False`` for a stuck status, matching where a real FAILED task ends up
+        (``finalize_dag_run_task`` never closes one). ``closed=True`` for a non-stuck
+        terminal status, matching a real completed task. Idempotent.
+        """
+        ...
+
     async def get_dag_runs(self, pagination: DAGRunPagination) -> tuple[list[DAGRunSummary], int]: ...
     async def get_dag_run(self, dag_run_id: ULID) -> DAGRunDetail | None: ...
-    async def clean_dag_runs(self, now: dt.datetime, max_age: dt.timedelta) -> None: ...
+    async def clean_dag_runs(
+        self, now: dt.datetime, max_age: dt.timedelta, *, include_in_progress: bool = False
+    ) -> list[tuple[ULID, str]]:
+        """
+        Delete runs submitted more than ``max_age`` ago, with all their tracking.
+
+        Keeps a run that still has a task in flight (``dag_run_in_progress`` over its
+        pending tasks' statuses) unless ``include_in_progress`` is set. Returns the id and
+        queue of every ``SCHEDULED`` task deleted (only possible with
+        ``include_in_progress``), whose scheduler entries live in another store and are
+        the caller's to remove.
+        """
+        ...
+
     async def close_dag_run_task(self, dag_run_id: ULID, task_id: ULID) -> int:
         """
         Mark task_id resolved within dag_run_id's pending set; return the remaining count.
@@ -328,19 +521,39 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
 
     # DAG run aggregate status — wholly additive to the pending/closed mechanism above;
     # neither of these reads or writes DAG_RUN_PENDING/DAG_RUN_CLOSED state.
-    async def record_dag_run_task_terminal(self, dag_run_id: ULID, outcome: DagRunOutcome) -> None:
-        """Atomically increment the run's completed/failed counters and recompute+persist status."""
+    async def record_dag_run_task_terminal(
+        self, dag_run_id: ULID, task_id: ULID, outcome: DagRunOutcome
+    ) -> None:
+        """
+        Record *task_id*'s outcome in its run, replacing any earlier one, and recompute the run's status.
+
+        Outcomes are kept per task, and the run's failed/completed counts are their
+        totals, so recording the same outcome twice changes nothing. No-op if the run's
+        record is missing.
+        """
         ...
 
-    async def mark_dag_run_complete(self, dag_run_id: ULID) -> None:
-        """Set status='complete' iff failed_count == 0. No-op if the run's record is missing."""
+    async def forget_dag_run_task_outcomes(self, dag_run_id: ULID, task_ids: list[ULID]) -> None:
+        """
+        Drop the recorded outcomes of *task_ids* and recompute the run's status.
+
+        For tasks about to run again. ``stage_requeue`` stages this for a DAG task on the
+        atomic backends; saga paths call it themselves. No-op if none had an outcome or the
+        run's record is missing.
+        """
         ...
 
     # DAG run cancellation — a persisted marker, since "cancelling" can't be derived
     # from the completed/failed counters alone (a run can be cancelling with zero
     # failures recorded yet).
-    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> None:
-        """Idempotently record that cancellation was requested for this run."""
+    async def mark_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
+        """
+        Idempotently record that cancellation was requested for this run; return whether the run exists.
+
+        Checks the run exists and marks it in one step, so a run deleted meanwhile (the
+        Cleaner's sweep) gets no flag: nothing would remove one, since the sweep walks
+        only existing runs.
+        """
         ...
 
     async def is_dag_run_cancelling(self, dag_run_id: ULID) -> bool:
@@ -351,24 +564,9 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         """
         Clear a previously-set cancellation marker (see "Resuming DAG runs" in docs/interacting-with-dags.md).
 
-        Required before resuming a cancelled run: TaskProcessor's is_dag_run_cancelling
-        gates in post_process/_handle_retry would otherwise keep suppressing the
-        resumed task's own descendants/retries. No-op if the run isn't cancelling.
-        """
-        ...
-
-    # DAG run resume support (see "Resuming DAG runs" in docs/interacting-with-dags.md)
-    async def reconcile_dag_run_task_retry(self, dag_run_id: ULID, count: int = 1) -> None:
-        """
-        Undo ``count`` earlier 'failed' terminal-outcome records for tasks about to be retried.
-
-        record_dag_run_task_terminal's 'failed' counter is otherwise monotonic --
-        without this, a stuck task that's resumed
-        and succeeds would leave the run at partial_failure forever, since the
-        original failure's increment is never undone by a later success. Takes a
-        ``count`` rather than requiring one call per task so resuming N stuck tasks
-        in a run costs one round trip, not N. Floored at 0; no-op if the run's
-        record is missing.
+        Required before resuming a cancelled run: otherwise the resumed task's own
+        descendants would be recorded CANCELLED as they are spawned and its retries
+        turned into cancels. No-op if the run isn't cancelling.
         """
         ...
 
@@ -377,13 +575,6 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     async def drop_stale_indexes(self) -> list[str]: ...
     async def delete_task(self, task: Task) -> None: ...
     async def clean_terminal_tasks(self, now: dt.datetime, max_age: dt.timedelta) -> None: ...
-    async def clean(
-        self,
-        queues: set[str],
-        now: dt.datetime,
-        min_queue_age: dt.datetime | None,
-        max_queue_age: dt.datetime | None,
-    ) -> None: ...
 
 
 @runtime_checkable
@@ -401,8 +592,15 @@ class TaskQueueProtocol(Protocol):  # pragma: no cover
         """Enqueue task_id into queue with the given score.  Returns False if already queued (NX)."""
         ...
 
-    async def get_next_task_id(self, queues: set[str], pop_timeout: int = 0) -> tuple[ULID, str] | None:
-        """Blocking pop from the highest-priority queue.  Returns (task_id, queue_name) or None."""
+    async def get_next_task_id(
+        self, queues: Sequence[str], pop_timeout: float = 0
+    ) -> tuple[ULID, str] | None:
+        """
+        Blocking pop, trying ``queues`` in the order given.  Returns (task_id, queue_name) or None.
+
+        Within a queue, the lowest score comes out first; across queues, the first in
+        ``queues`` with a task wins.
+        """
         ...
 
     async def remove_from_queue(self, task_id: ULID, queue: str) -> None: ...
@@ -445,11 +643,23 @@ class TaskSchedulerProtocol(Protocol):  # pragma: no cover
 
     async def recover_orphans(self, now: dt.datetime) -> None: ...
 
+    async def scheduled_queues(self) -> set[str]:
+        """
+        Return every queue holding at least one scheduled task, configured or not.
+
+        Unlike every other read here this does not go through ``get_all_queues``, so it
+        also finds the scheduled work of a queue that was deleted: the Scheduler and
+        ``/scheduled-tasks`` enumerate by configured queue and can no longer see it.
+        """
+        ...
+
 
 # ---------------------------------------------------------------------------
-# Atomic sub-protocols — extend the base protocols with Redis pipeline staging.
-# StateManager uses these when all adapters share the same backend, enabling
-# MULTI/EXEC atomicity instead of saga-style coordination.
+# Atomic sub-protocols — extend the base protocols with transaction staging.
+# The task state must implement AtomicTaskStateProtocol and AtomicDagRunProtocol:
+# its own tables are always written in one transaction. Every other store (queue,
+# scheduler, DLQ, cron) joins that transaction only when it shares the task state's
+# datastore connection (equal backend_key); otherwise it is written after the commit.
 # ---------------------------------------------------------------------------
 
 
@@ -460,52 +670,182 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
     def pipeline(self, transaction: bool = True) -> TransactionHandle: ...
 
     def stage_save(self, pipe: TransactionHandle, task: Task) -> None: ...
-    def stage_requeue(self, pipe: TransactionHandle, task: Task) -> None: ...
-    def stage_submit_task(self, pipe: TransactionHandle, task: Task) -> None: ...
+    def stage_requeue(self, pipe: TransactionHandle, task: Task) -> None:
+        """Stage the save, the queue entry and the run-outcome forget (a task back in its queue runs again)."""
+        ...
+
+    def stage_submit_task(self, pipe: TransactionHandle, task: Task) -> None:
+        """Stage the save, the queue entry and the DAG-run registration of a first submit."""
+        ...
+
     def stage_remove_from_queue(self, pipe: TransactionHandle, task: Task) -> None: ...
-    def stage_remove_heartbeat(self, pipe: TransactionHandle, task: Task) -> None: ...
+    def stage_forget_dag_run_task_outcomes(
+        self, pipe: TransactionHandle, dag_run_id: ULID, task_ids: list[ULID]
+    ) -> None:
+        """Stage ``forget_dag_run_task_outcomes`` onto *pipe* (no execute)."""
+        ...
+
+    def stage_set_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
+        """Stage writing *task*'s heartbeat (``task.heartbeat_at``): the claim's lease."""
+        ...
+
+    def stage_remove_heartbeat(self, pipe: TransactionHandle, task: Task) -> None:
+        """Stage removing *task*'s heartbeat lease, and with it any cancel request on it."""
+        ...
+
+    def stage_record_saga_write(self, pipe: TransactionHandle, write: PendingSagaWrite) -> None:
+        """
+        Stage recording *write*, replacing any earlier one of its kind for its task.
+
+        ``UnitOfWork`` stages it with the task-state change a saga write follows, and
+        clears it once the write ran; the Cleaner redoes one still recorded
+        (``StateManager.clean(saga_write_age=...)``).
+        """
+        ...
+
+    def stage_reopen_scope_task(
+        self, pipe: TransactionHandle, dag_run_id: ULID, scope_id: ULID, task_id: ULID
+    ) -> None:
+        """Stage ``reopen_scope_task`` onto *pipe*, so a retry's reopen commits with its requeue."""
+        ...
+
     def stage_init_fan_in(
         self,
         pipe: TransactionHandle,
         dag_run_id: ULID,
         fan_in_key: str,
         predecessor_ids: set[ULID],
-        ttl: int = 86400,
+        ttl: int | None = None,
     ) -> None: ...
+    def stage_register_dag_run_task(
+        self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID, *, closed: bool
+    ) -> None: ...
+    def stage_register_dag_run(self, pipe: TransactionHandle, task: Task) -> None:
+        """
+        Stage a submitted task's DAG-run registration: the run's index entry and record, and its pending membership.
+
+        A no-op for a task outside a run. Staged with the task's record whatever the
+        queue: membership is task-state data, and a DAG cancel lists the run's tasks after
+        marking it, so it must find every task whose record committed before the mark.
+        ``stage_submit_task`` stages it too.
+        """
+        ...
+
     async def read_for_watch(self, pipe: TransactionHandle, task_id: ULID) -> Task | None: ...
 
-    async def atomic_dispatch_scheduled(
+    async def stage_init_fanout(
+        self, pipe: TransactionHandle, dag_run_id: ULID, fanout: FanoutInit, ttl: int | None = None
+    ) -> None:
+        """Stage ``init_fanout`` onto *pipe*, so a fan-out is recorded in the same transaction as its arms."""
+        ...
+
+    async def transact_on_records(
         self,
-        task: Task,
-        stage_extra: Callable[[TransactionHandle], None],
+        task_ids: list[ULID],
+        plan: Callable[
+            [list[Task | None], frozenset[ULID]], Callable[[TransactionHandle], Awaitable[None]] | None
+        ],
+        *,
+        runs: Sequence[ULID] = (),
     ) -> bool:
         """
-        Atomically transition a SCHEDULED task to SUBMITTED.
+        Read *task_ids*' records and *runs*' cancel flags under a guard; commit *plan*'s writes only if none changed.
 
-        Reads the current task state, verifies it is not cancelled or missing, sets
-        status to SUBMITTED, stages a requeue, and calls stage_extra(pipe) for any
-        additional staged operations before committing.
+        ``plan(stored, cancelling)`` gets the records (None for an absent one), in order,
+        and the runs among *runs* marked cancelling, and returns None to write nothing,
+        or an async function that stages the writes into the transaction. Returns
+        whether a transaction committed.
 
-        Returns True if dispatched, False if the task was not found or already cancelled.
-        Locking strategy: WATCH/MULTI (Redis) or SELECT FOR UPDATE (SQL).
+        This is the one primitive behind ``StateManager.spawn``: deciding from the stored
+        state what to create, and creating it, are one step, so two writers of the same
+        records (a first attempt and a resume's redo of the same post-processing) cannot
+        both act on a read the other has made stale, and a cancel cannot land between a
+        spawn's look at the run and its commit.
+
+        Locking strategy: Redis WATCHes the records and each run's cancel flag and reruns
+        ``plan`` from a fresh read when one changes before EXEC (``plan`` must therefore
+        be safe to call again). SQL takes locks in the order every status change takes
+        them, task rows before ``dag_runs`` (two transactions taking them in opposite
+        orders deadlock): the present rows FOR UPDATE, in id order, then each run's
+        ``dag_runs`` row, which carries the cancel flag and is the anchor that serialises
+        two creators of a task that does not exist yet (an absent row cannot be locked);
+        then it reads again each record that was absent, since a creator holding the
+        anchor may have written it. (SQLite has no FOR UPDATE; its writers are
+        serialised by the database lock.)
         """
+        ...
+
+    async def stage_register_scope_tasks(
+        self,
+        pipe: TransactionHandle,
+        dag_run_id: ULID,
+        scope_id: ULID,
+        task_ids: list[ULID],
+        *,
+        registrant: ULID | None,
+    ) -> None:
+        """Stage ``register_scope_tasks`` into *pipe*'s transaction (see TaskStateProtocol)."""
         ...
 
     async def atomic_save_if_status(
         self,
         task: Task,
-        expected: TaskStatus,
+        expected: TaskStatus | None,
         stage_extra: Callable[[TransactionHandle], None],
+        *,
+        require: Callable[[Task], bool] | None = None,
+        with_heartbeat: bool = False,
+        unless_cancelling: ULID | None = None,
     ) -> bool:
         """
-        Apply the same guard as ``save_task_if_status``, plus a same-transaction extra staged op.
+        Save *task* only if its stored status is still ``expected``, with extra staged ops.
 
-        Reads the stored task's status under lock; if it matches ``expected``, stages
-        the caller-supplied ``task`` save and calls stage_extra(pipe) (e.g. a dead-letter
-        add) before committing both atomically. Returns False -- nothing staged or
-        committed -- if the stored status no longer matches.
+        ``expected`` None means the task must not exist yet: the compare-and-set that
+        creates one (``StateManager.create_task``). Two creators of one id race to exactly
+        one write: Redis by WATCH, SQL by the primary key (an absent row cannot be locked).
+
+        Reads the stored task under lock; if its status matches ``expected`` and
+        ``require`` (if given) accepts the stored task, stages the caller-supplied
+        ``task`` save and calls stage_extra(pipe) (e.g. a dead-letter add) before
+        committing both atomically. Returns False -- nothing staged or committed --
+        otherwise.
+
+        ``with_heartbeat`` makes the stored task given to ``require`` carry its current
+        heartbeat (``heartbeat_at``), and a heartbeat written between the read and the
+        commit makes the write retry from the read, so a guard on the heartbeat holds at
+        commit. SQL keeps the heartbeat in the task's row, so it always does; Redis keeps
+        it in the queue's heartbeat set and watches that set only when asked, because then
+        every heartbeat in the queue makes the transaction retry. Only the Cleaner's
+        stall write asks.
+
+        ``unless_cancelling`` names a DAG run whose cancel flag is read under the same
+        guard: if the run is marked cancelling, nothing is written and False is
+        returned. ``StateManager.transition`` passes it for every write that puts a DAG
+        task back in its queue or the scheduler, so no such write can land behind a
+        cancel that already listed the task. Redis WATCHes the run's flag key; SQL locks
+        the run's ``dag_runs`` row after the task row, the order every status change
+        takes them in.
 
         Locking strategy: WATCH/MULTI (Redis) or SELECT FOR UPDATE (SQL).
+        """
+        ...
+
+    async def atomic_save_if_status_results(
+        self,
+        task: Task,
+        expected: TaskStatus | None,
+        stage_extra: Callable[[TransactionHandle], None],
+        *,
+        require: Callable[[Task], bool] | None = None,
+        with_heartbeat: bool = False,
+        unless_cancelling: ULID | None = None,
+    ) -> list[Any] | None:
+        """
+        ``atomic_save_if_status``, returning the transaction's per-op results, or None if not applied.
+
+        The save's result comes first, then whatever ``stage_extra`` staged, in order:
+        for a caller that needs a staged op's result (``finalize_dag_run_task`` reads its
+        run's remaining pending count from the close it stages).
         """
         ...
 
@@ -530,7 +870,39 @@ class AtomicDeadQueueProtocol(DeadQueueProtocol, Protocol):  # pragma: no cover
 
 
 @runtime_checkable
-class AtomicDagRunProtocol(Protocol):  # pragma: no cover
+class AtomicDagRunTerminalProtocol(Protocol):  # pragma: no cover
+    """
+    Staging for the run's terminal counter write alone. Implemented by all three backends.
+
+    Split out from AtomicDagRunProtocol because the two have different users. Folding
+    *this* write into a caller's pipeline is about atomicity, not round trips: a
+    placeholder that is registered into its run's pending set but whose terminal outcome
+    never posted leaves the run reporting `running` with a stuck task in it. That matters
+    on SQL exactly as much as on Redis, even though SQL has no round trip to save here
+    (its record_dag_run_task_terminal is already a single UPDATE).
+
+    AtomicDagRunProtocol additionally stages the pending -> closed *move*, which is where
+    the round-trip saving and the sweep semantics live, and which only the Redis adapters
+    implement.
+    """
+
+    def pipeline(self, transaction: bool = True) -> TransactionHandle: ...
+
+    def stage_record_dag_run_task_terminal(
+        self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID, outcome: DagRunOutcome
+    ) -> None:
+        """
+        Stage ``record_dag_run_task_terminal`` onto pipe (no execute).
+
+        Synchronous, so a caller can stage it from an ``atomic_save_if_status`` callback
+        and record a task's outcome in the same transaction as the status write that
+        produced it: a write that loses its compare-and-set then records nothing.
+        """
+        ...
+
+
+@runtime_checkable
+class AtomicDagRunProtocol(AtomicDagRunTerminalProtocol, Protocol):  # pragma: no cover
     """
     Optional additive capability, checked independently of AtomicTaskStateProtocol.
 
@@ -538,31 +910,13 @@ class AtomicDagRunProtocol(Protocol):  # pragma: no cover
     single pipelined round trip instead of two separate EVALSHA calls.
 
     Not part of AtomicTaskStateProtocol itself -- an adapter can be atomic-pipeline-
-    eligible (stage_save, stage_requeue, etc.) without implementing this. SQL's
-    record_dag_run_task_terminal is already a single UPDATE with no separate round
-    trip to fold away, so SQLTaskState has no reason to implement it; only
-    RedisTaskState/RedisJSONTaskState do.
+    eligible (stage_save, stage_requeue, etc.) without implementing this. All three
+    task-state adapters implement it. The staged close's result must be
+    ``[removed, remaining]`` (``[0, -1]`` when the task was not pending), which is what
+    StateManager reads back from the transaction's result list.
     """
 
-    def pipeline(self, transaction: bool = True) -> TransactionHandle: ...
-
-    async def stage_record_dag_run_task_terminal(
-        self, pipe: TransactionHandle, dag_run_id: ULID, outcome: DagRunOutcome
-    ) -> None:
-        """
-        Stage the counter-increment + status recompute onto pipe.
-
-        Must be awaited even though it only queues a command onto pipe and performs
-        no I/O of its own: registered Lua scripts (redis-py's AsyncScript) are
-        coroutines regardless of whether `client` is the live connection or a
-        pipeline. The actual result is only available in the list returned by
-        `await pipe.execute()`.
-        """
-        ...
-
-    async def stage_close_dag_run_task(
-        self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID
-    ) -> None:
+    def stage_close_dag_run_task(self, pipe: TransactionHandle, dag_run_id: ULID, task_id: ULID) -> None:
         """Stage close_dag_run_task's SREM/SADD/SCARD move onto pipe (see stage_record_dag_run_task_terminal)."""
         ...
 
@@ -613,7 +967,7 @@ class AtomicCronDAGSchedulerProtocol(CronDAGSchedulerProtocol, Protocol):  # pra
     a backend with the task-state adapter and fold cron ops into the same pipeline.
     The three ``stage_*`` methods cover the two hot dispatch-path touch points:
     - ``dispatch_cron_dag``: ``stage_reschedule`` + ``stage_set_active_run`` (+ fan-in)
-    - ``complete_cron_task``: ``stage_clear_active_run`` (+ task save)
+    - ``complete_task`` (a cron root task): ``stage_clear_active_run`` (+ task save)
     """
 
     @property

@@ -1,6 +1,6 @@
 # Task Composition: Programmatic DAGs
 
-Jobbers supports directed acyclic graphs (DAGs) of tasks using a fluent builder API. A DAG lets you express dependencies between tasks — fan-out to parallelise work, fan-in to collect results, and error callbacks to handle permanent failures — all described in Python before any task runs.
+Jobbers supports directed acyclic graphs (DAGs) of tasks using a fluent builder API. A DAG lets you express dependencies between tasks — fan-out to parallelise work, fan-in to collect results, and routers to choose a branch at runtime — all described in Python before any task runs.
 
 ## Core Concepts
 
@@ -77,9 +77,9 @@ root.then(chunk_a, chunk_b, chunk_c)
 
 ```mermaid
 graph TD
-    R[split_work] --> A[process_chunk shard=a]
-    R --> B[process_chunk shard=b]
-    R --> C[process_chunk shard=c]
+    R[split_work] --> A["process_chunk(shard=a)"]
+    R --> B["process_chunk(shard=b)"]
+    R --> C["process_chunk(shard=c)"]
 ```
 
 All three `process_chunk` tasks are submitted simultaneously when `split_work` completes. They run concurrently, limited only by queue concurrency settings.
@@ -98,8 +98,8 @@ DAGNode.merge(a, b, into=collector)
 
 ```mermaid
 graph TD
-    A[process_chunk shard=a] --> C[merge_results]
-    B[process_chunk shard=b] --> C
+    A["process_chunk(shard=a)"] --> C[merge_results]
+    B["process_chunk(shard=b)"] --> C
 ```
 
 `merge_results` is submitted only after **all** predecessors have completed. Under the hood, `submit_dag` pre-populates a Redis set with both predecessor IDs; each predecessor atomically removes itself from the set on completion, and the last one out triggers the collector.
@@ -122,8 +122,8 @@ DAGNode.merge(a, b, into=collector)
 
 ```mermaid
 graph TD
-    R[split_work] --> A[process_chunk shard=a]
-    R --> B[process_chunk shard=b]
+    R[split_work] --> A["process_chunk(shard=a)"]
+    R --> B["process_chunk(shard=b)"]
     A --> C[merge_results]
     B --> C
 ```
@@ -163,6 +163,49 @@ graph TD
     EB --> M
     M --> P[publish]
 ```
+
+---
+
+### Router Nodes
+
+Every pattern above has a shape fixed at submission time. A **router node** decides which task runs
+based on what the previous one produced. Routers are declared in a mermaid diagram as a rhombus
+(`R{"..."}`), not through the `DAGNode` builder:
+
+```mermaid
+flowchart TD
+    A["classify_order"]
+    R{"route_by_tier"}
+    P["fulfil_order"]
+    S["fulfil_order"]
+    C["confirm"]
+
+    A --> R
+    R -->|priority| P
+    R -->|standard| S
+    P --> C
+    S --> C
+```
+
+```python
+from jobbers.registry import register_router
+from jobbers.models.router import RouteTo
+
+@register_router(name="route_by_tier", version=1)
+def route_by_tier(results) -> RouteTo:
+    return RouteTo("fulfil_order", queue="priority" if results["tier"] == "gold" else "standard")
+```
+
+Only the selected branch is ever submitted. Because both predecessors of `confirm` are branches of the
+same router, `confirm` is *not* promoted to a fan-in — exactly one runs, so it fires as soon as that
+branch completes.
+
+A router must be a plain `def`: it runs synchronously during callback handling and must do no I/O.
+`RouteTo` selects among the candidates the diagram declares rather than naming an arbitrary task, so
+the diagram stays a complete description of what can happen.
+
+See [mermaid-dag-spec.md](mermaid-dag-spec.md#router-nodes) for per-item routing, failure handling, and
+the full constraint list.
 
 ---
 
@@ -236,48 +279,22 @@ async def combine(**kwargs):
         ...
 ```
 
-### Error Callbacks
+### Failures
 
-Pass `on_error` to `then()` or `merge()` to submit a task when a node fails **permanently** (all retries exhausted, status `FAILED`):
+A node that fails permanently (`FAILED` after its retries, or
+`STALLED`, `CANCELLED`, `DROPPED`, `CONTINUATION_FAILED`) halts its path: nothing after it runs,
+anything waiting on it (a fan-in, a fan-out's collector) keeps waiting, and the run reports
+`failed` or `partial_failure` and stays [resumable](interacting-with-dags.md#4-resuming-dag-runs).
+Fix the cause and resume the run; only the stuck tasks run again.
 
-```python
-notify = DAGNode("notify_failure", parameters={"channel": "ops-alerts"})
-a.then(b, on_error=notify)
-```
-
-```mermaid
-graph TD
-    A[fetch_data] -->|COMPLETED| B[process_data]
-    A -->|FAILED| E[notify_failure]
-```
-
-The error task receives `parent_ids=[failing_task.id]` so it can inspect the failure. Use `parent_errors()`, not `parent_results()`, to see *why* it failed — a permanently-failed task's `results` stays `{}` (the function raised before returning anything); the error text lives in `errors`:
-
-```python
-@register_task(name="notify_failure")
-async def notify_failure(**kwargs):
-    task = get_current_task()
-    errors = next(iter((await task.parent_errors()).values()), [])
-    last_error = errors[-1] if errors else "unknown error"
-    ...
-```
-
-`parent_results()` is still the right call if the failing task saved partial results via `task.make_result(...)` before raising — the two accessors are independent and can be combined.
-
-Error callbacks only fire on **permanent** failure — tasks still in their retry window do not trigger them.
-
-For fan-in, a single `on_error` node fires when **any** predecessor fails:
-
-```python
-err = DAGNode("handle_pipeline_error")
-DAGNode.merge(branch_a, branch_b, into=collector, on_error=err)
-```
-
-The error node itself is a plain `DAGNode` and can have its own `then()` chain for multi-step failure handling.
+When a node should carry on past a failure instead, it handles the failure itself: catch the
+error, return a result that says what happened, and let its successor decide what that means.
+[Handling failures](task-design-guide.md#handling-failures) covers the patterns: a last-attempt
+outcome, a collector that sorts its parents, and a router with its own fallback.
 
 ### Dynamic Fan-Out
 
-When the number of arms is not known until runtime, declare it in the mermaid diagram using `-->>` (fan-out) and `--o` (fan-in boundary) edges:
+When the number of arms is not known until runtime, declare it in the mermaid diagram using `==>` (fan-out) and `--o` (fan-in boundary) edges:
 
 ```mermaid
 flowchart TD
@@ -285,7 +302,7 @@ flowchart TD
     B["process_record"]
     C["aggregate_results"]
 
-    D -->> B
+    D ==> B
     B --o C
 ```
 
@@ -301,14 +318,13 @@ async def dispatch_records(**kwargs) -> dict:
     }
 ```
 
-The processor reads `results["items"]` and spawns one `process_record` instance per entry, merging the entry dict into the arm template's parameters.  The fan-in is wired automatically — `aggregate_results` is submitted once all arm instances complete.
+The processor reads `results["items"]` and spawns one `process_record` instance per entry, merging the entry dict into the arm template's parameters.  `aggregate_results` is submitted once every arm instance has finished — including anything an arm spawns at runtime, such as a routed branch or a nested fan-out.
 
 #### Result data conventions
 
 | Convention | Details |
 | ---------- | ------- |
-| Default key | `"items"` — the processor reads `results["items"]` by default |
-| Custom key | Add a label to the `-->>` edge: `D --"batches">> B` reads `results["batches"]` |
+| Items key | Always `"items"` — the processor reads `results["items"]` |
 | Entry shape | Each entry is a `dict`; its keys are merged into the arm template's static parameters (entry values take precedence) |
 | Non-list / missing | Processor submits the collector immediately with zero arms and logs a warning |
 | Other result fields | Any other keys in the returned dict (`"count"`, etc.) are stored on the dispatcher task and accessible via `parent_results()` |
@@ -324,12 +340,44 @@ flowchart TD
     E["finish_processing"]
     C["aggregate_results"]
 
-    D -->> B
+    D ==> B
     B --> E
     E --o C
 ```
 
 Each arm instance runs `B → E`.  The `--o` edge on `E` marks it as the terminal.
+
+#### When an arm fails
+
+If any task in an arm fails permanently (`FAILED`, `STALLED`, `CANCELLED`, `DROPPED` or
+`CONTINUATION_FAILED`, after its retries), the collector **does not run**. It keeps waiting for that arm, the
+run reports `failed` or `partial_failure`, and the run stays
+[resumable](interacting-with-dags.md#4-resuming-dag-runs). Fix the cause, resume the run,
+and the failed task runs again. When it completes, the arm finishes as normal and the
+collector runs once, with every arm's results.
+
+This is deliberate:
+
+- **A collector only ever sees complete input.** An aggregate over 99 of 100 records is
+  usually wrong in a way nothing downstream can detect. Waiting turns a silent gap into
+  a visible failed run.
+- **Releasing the collector early would make resuming pointless.** If the collector ran
+  without the failed arm, re-running that arm later would have nowhere to deliver its
+  result. The collector would already have finished, and its successors with it.
+  Holding the collector is what lets a resume finish the job the run started.
+
+There is no way to skip a failed arm and run the collector anyway. If the run should not
+continue, cancel it. If an arm should be allowed to come up short, its tasks handle their own
+failures and report them in their results, so the arm completes and the collector sees what
+happened; see [Handling failures](task-design-guide.md#handling-failures).
+
+#### What the collector receives
+
+The collector's parents are the tasks that **ended** each arm: the last task on each path
+through it. For a plain chain that is the chain's last step. Inside an arm with a router,
+it is the last step of the branch the router picked, or the router's parent if the router
+declined. Parents come in item order (the order of the dispatcher's `items` list), so
+`FromParent(..., many=True)` values line up with the items that produced them.
 
 #### Programmatic API (advanced)
 
@@ -416,9 +464,9 @@ The graph must be a **DAG** — no cycles. Jobbers does not detect cycles at bui
 
 ### Fan-In Key Lifetime
 
-Fan-in tracking sets are created with a TTL (default 24 hours for dynamic fan-out; permanent for static DAGs until all predecessors complete). If a predecessor task is abandoned without reaching a terminal status within the TTL, the collector will never fire. Use heartbeat monitoring and the Cleaner process to detect stalled tasks early.
+Fan-in and fan-out-scope tracking is stored per DAG run (a fixed set of `dag-run:{id}:*` keys on Redis, or rows carrying `dag_run_id` on SQL). It has no expiry of its own. The Cleaner's `clean_dag_runs` (`--completed-task-age`) removes it together with the run and the run's task records, once the run's last task finished longer ago than that age. It never removes a run that still has a task `submitted`, `started` or `scheduled`, whatever the run's own status, and terminal-task pruning never deletes a DAG task on its own. A predecessor that hangs therefore holds its collector indefinitely instead of silently losing the join. Use heartbeat monitoring (`max_heartbeat_interval` + the Cleaner's `--stale-time`) to turn a hung task into a resumable `STALLED` one.
 
-See [dag-run-completion-tracking.md](dag-run-completion-tracking.md) for how fan-in state is consolidated per DAG run and cleaned up in a fixed number of keys, instead of relying purely on independent per-key TTLs.
+`fan_in_ttl` (on `DynamicFanOut` or a `==>` callback) is an opt-in upper bound, `None` by default. A run that sets it loses its tracking after that many seconds, and an unfilled join then never fires. See [interacting-with-dags.md](interacting-with-dags.md#fan-in-tracking-lives-as-long-as-the-run).
 
 ### No Cross-Run Dependencies
 
@@ -426,13 +474,13 @@ A `DAGNode` graph describes a **single run**. You cannot make one cron run depen
 
 ### Nested Dynamic Fan-Out
 
-When using the mermaid syntax (`-->>` / `--o`), nesting is supported — an arm task can itself be a dispatcher with its own `-->>` / `--o` pair (see the mermaid spec for the nested example).  When using the programmatic `DynamicFanOut` API directly, nesting requires the inner `DynamicFanOut` to be returned from the arm task function, which the processor handles via `propagate_fan_in`.
+When using the mermaid syntax (`==>` / `--o`), nesting is supported — an arm task can itself be a dispatcher with its own `==>` / `--o` pair (see the mermaid spec for the nested example).  When using the programmatic `DynamicFanOut` API directly, an arm task function returns its own `DynamicFanOut`.  Either way the outer collector waits for the inner fan-out: each arm instance is finished only when nothing in it is still running or waiting to run, and the inner fan-out's collector counts as part of the outer arm.
 
-Deep/wide nesting can put thousands of tasks in a single DAG run. See [dag-run-completion-tracking.md](dag-run-completion-tracking.md) for how DAG-run completion tracking stays O(1) per task completion at that scale, including a real ordering hazard that was found and fixed along the way.
+Deep/wide nesting can put thousands of tasks in a single DAG run. See the design record [dag-execution-and-failure.md](../.claude/plans/dag-execution-and-failure.md) ("Tracking a run") for how DAG-run completion tracking stays O(1) per task completion at that scale.
 
 ### Static DAG Shape
 
-For non-dynamic DAGs, the graph shape (which tasks exist and how they connect) is fixed at submission time. You cannot add new nodes to an in-flight DAG after it has started. For variable-length pipelines, use dynamic fan-out.
+For non-dynamic DAGs, the graph shape (which tasks exist and how they connect) is fixed at submission time. You cannot add new nodes to an in-flight DAG after it has started. For variable-length pipelines, use dynamic fan-out; to choose between shapes the diagram already declares, use a [router node](#router-nodes).
 
 ### Fan-In Result Access
 
@@ -440,8 +488,4 @@ For fan-in collectors (static or dynamic), `parent_results()` returns a `dict[UL
 
 ### SQL Task State and Optimistic Dispatch
 
-The SQL task state adapter does not implement the Redis WATCH/MULTI optimistic locking protocol. If you use `TASK_BACKEND=sql`, the scheduler dispatches tasks in saga mode (sequential calls) rather than an atomic pipeline. This means a crash between the state update and the queue push is possible; the Cleaner process reconciles this on its next run.
-
-### FanIn multiple-predecessors failure note
-
-When multiple FanIn predecessors fail concurrently, each will try to submit an error callback task with the same pre-assigned ULID. The first writer wins; subsequent submissions overwrite or conflict depending on the adapter. This is acceptable for the initial implementation — in practice most DAGs have at most one failing predecessor per fan-in. This can be addressed later with a Redis-set guard similar to the fan-in tracking set.
+`SQLTaskState` implements the full atomic protocol with `SELECT ... FOR UPDATE` in place of Redis's WATCH/MULTI, so an all-SQL deployment dispatches scheduled tasks atomically too. Saga mode (writes after the task state's commit, reconciled by the Cleaner) applies only to a queue, scheduler or DLQ that cannot share the task state's transaction.

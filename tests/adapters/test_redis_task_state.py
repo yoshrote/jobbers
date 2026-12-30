@@ -14,11 +14,12 @@ Section 3 — RedisDeadQueue edge case (``msgpack_dead_queue`` fixture).
 
 import datetime as dt
 import json
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from ulid import ULID
 
+from jobbers.models.dag import FanoutInit, FanoutInstance
 from jobbers.models.task import PaginationOrder, Task, TaskPagination
 from jobbers.models.task_status import TaskStatus
 
@@ -236,55 +237,6 @@ async def test_get_stale_tasks_filters_out_missing_blobs(redis_task_adapter):
 
 
 @pytest.mark.asyncio
-async def test_clean_noop_when_no_age_params_leaves_sorted_set_intact(redis_task_adapter):
-    """clean() with neither min_queue_age nor max_queue_age does nothing to the sorted set."""
-    state, submit = redis_task_adapter
-    await submit.submit_task(make_task())
-    await state.clean(queues={"default"}, now=dt.datetime.now(dt.UTC))
-    members = await state.data_store.zrange(state.TASKS_BY_QUEUE(queue="default"), 0, -1)
-    assert bytes(ULID1) in members
-
-
-@pytest.mark.asyncio
-async def test_clean_inverted_time_range(redis_task_adapter):
-    """`clean()` removes everything outside the (max_queue_age, min_queue_age) window."""
-    state, submit = redis_task_adapter
-    await submit.submit_task(make_task(ULID1, submitted_at=FROZEN_TIME))
-    await state.clean(
-        queues={"default"},
-        now=FROZEN_TIME + dt.timedelta(hours=1),
-        min_queue_age=FROZEN_TIME + dt.timedelta(seconds=30),
-        max_queue_age=FROZEN_TIME - dt.timedelta(seconds=30),
-    )
-    members = await state.data_store.zrange(state.TASKS_BY_QUEUE(queue="default"), 0, -1)
-    assert bytes(ULID1) not in members
-
-
-@pytest.mark.asyncio
-async def test_clean_max_queue_age_removes_old_entries_from_sorted_set(redis_task_adapter):
-    """max_queue_age removes entries at or before that timestamp from the sorted set."""
-    state, submit = redis_task_adapter
-    await submit.submit_task(make_task(ULID1, submitted_at=FROZEN_TIME - dt.timedelta(days=2)))
-    await submit.submit_task(make_task(ULID2, submitted_at=FROZEN_TIME))
-    await state.clean(queues={"default"}, now=FROZEN_TIME, max_queue_age=FROZEN_TIME - dt.timedelta(days=1))
-    members = await state.data_store.zrange(state.TASKS_BY_QUEUE(queue="default"), 0, -1)
-    assert bytes(ULID1) not in members
-    assert bytes(ULID2) in members
-
-
-@pytest.mark.asyncio
-async def test_clean_min_queue_age_removes_entries_from_sorted_set(redis_task_adapter):
-    """min_queue_age removes entries at or after that timestamp from the sorted set."""
-    state, submit = redis_task_adapter
-    await submit.submit_task(make_task(ULID1, submitted_at=FROZEN_TIME - dt.timedelta(days=10)))
-    await submit.submit_task(make_task(ULID2, submitted_at=FROZEN_TIME))
-    await state.clean(queues={"default"}, now=FROZEN_TIME, min_queue_age=FROZEN_TIME - dt.timedelta(days=1))
-    members = await state.data_store.zrange(state.TASKS_BY_QUEUE(queue="default"), 0, -1)
-    assert bytes(ULID1) in members
-    assert bytes(ULID2) not in members
-
-
-@pytest.mark.asyncio
 async def test_clean_terminal_tasks_deletes_blob(redis_task_adapter):
     """A completed task blob older than max_age is deleted from the key-value store."""
     state, submit = redis_task_adapter
@@ -482,10 +434,15 @@ async def test_clean_terminal_tasks_skips_non_ulid_keys(redis_task_adapter):
 
 @pytest.mark.asyncio
 async def test_clean_dag_runs_removes_stale_entries_from_sorted_set(redis_task_adapter):
-    """clean_dag_runs removes DAG run entries older than max_age from the sorted set."""
+    """clean_dag_runs removes finished DAG run entries older than max_age from the sorted set."""
     state, submit = redis_task_adapter
-    old_score = (FROZEN_TIME - dt.timedelta(days=10)).timestamp()
-    await state.data_store.zadd(state.DAG_RUNS, {bytes(ULID1): old_score})
+    old_task = make_task(submitted_at=FROZEN_TIME - dt.timedelta(days=10))
+    old_task.dag_run_id = ULID1
+    await submit.submit_task(old_task)
+    old_task.set_status(TaskStatus.COMPLETED)
+    old_task.completed_at = FROZEN_TIME - dt.timedelta(days=9)
+    await state.save_task(old_task)
+    await state.close_dag_run_task(ULID1, old_task.id)
     await state.clean_dag_runs(FROZEN_TIME, dt.timedelta(days=7))
     assert await state.data_store.zscore(state.DAG_RUNS, bytes(ULID1)) is None
 
@@ -684,6 +641,69 @@ async def test_refresh_dag_run_fan_in_ttl_noop_when_absent(redis_task_adapter):
     """refresh_dag_run_fan_in_ttl on a dag_run_id with no fan-in tracking does not raise."""
     state, submit = redis_task_adapter
     await state.refresh_dag_run_fan_in_ttl(ULID())
+
+
+# A TTL this large means "no expiry" (see _shared._NO_EXPIRY_SECONDS); a day is far below it.
+_EFFECTIVELY_NEVER = 10 * 365 * 86400
+
+
+@pytest.mark.asyncio
+async def test_init_fan_in_default_has_no_practical_expiry(redis_task_adapter):
+    """With no fan_in_ttl (the default), tracking is left for clean_dag_runs to remove."""
+    state, submit = redis_task_adapter
+    dag_run_id = ULID()
+    await state.init_fan_in(dag_run_id, "fan-in:default", {ULID1})
+    assert await state.data_store.ttl(state.DAG_RUN_FANIN(dag_run_id=dag_run_id)) > _EFFECTIVELY_NEVER
+    assert await state.data_store.ttl(state.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id)) > _EFFECTIVELY_NEVER
+
+
+@pytest.mark.asyncio
+async def test_init_fan_in_finite_ttl_does_not_shrink_unset_one(redis_task_adapter):
+    """A later collector's finite ttl must not put an expiry on a run an earlier one left unbounded."""
+    state, submit = redis_task_adapter
+    dag_run_id = ULID()
+    await state.init_fan_in(dag_run_id, "fan-in:unbounded", {ULID1})
+    await state.init_fan_in(dag_run_id, "fan-in:bounded", {ULID2}, ttl=100)
+    assert await state.data_store.ttl(state.DAG_RUN_FANIN(dag_run_id=dag_run_id)) > _EFFECTIVELY_NEVER
+
+
+@pytest.mark.asyncio
+async def test_init_fan_in_unset_ttl_lifts_finite_one(redis_task_adapter):
+    """An unset ttl after a finite one is the longer of the two, so it wins."""
+    state, submit = redis_task_adapter
+    dag_run_id = ULID()
+    await state.init_fan_in(dag_run_id, "fan-in:bounded", {ULID1}, ttl=100)
+    await state.init_fan_in(dag_run_id, "fan-in:unbounded", {ULID2})
+    assert await state.data_store.ttl(state.DAG_RUN_FANIN(dag_run_id=dag_run_id)) > _EFFECTIVELY_NEVER
+
+
+@pytest.mark.asyncio
+async def test_init_fanout_default_has_no_practical_expiry(redis_task_adapter):
+    """Scope tracking follows the same default as fan-in: no expiry of its own."""
+    state, submit = redis_task_adapter
+    dag_run_id = ULID()
+    scope_id = ULID()
+    await state.init_fanout(
+        dag_run_id,
+        FanoutInit(
+            fanout_id=ULID(),
+            parent_scope_id=None,
+            registrant=ULID2,
+            instances=(FanoutInstance(scope_id=scope_id, item_index=0, root_task_id=ULID1),),
+        ),
+    )
+    assert await state.data_store.ttl(state.DAG_RUN_SCOPE_META(dag_run_id=dag_run_id)) > _EFFECTIVELY_NEVER
+
+
+@pytest.mark.asyncio
+async def test_refresh_dag_run_fan_in_ttl_default_lifts_expiry(redis_task_adapter):
+    """A resume refreshes with no ttl, handing an opted-in run's tracking back to the Cleaner."""
+    state, submit = redis_task_adapter
+    dag_run_id = ULID()
+    await state.init_fan_in(dag_run_id, "fan-in:resumed", {ULID1}, ttl=100)
+    await state.refresh_dag_run_fan_in_ttl(dag_run_id)
+    assert await state.data_store.ttl(state.DAG_RUN_FANIN(dag_run_id=dag_run_id)) > _EFFECTIVELY_NEVER
+    assert await state.data_store.ttl(state.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id)) > _EFFECTIVELY_NEVER
 
 
 @pytest.mark.asyncio
@@ -922,7 +942,7 @@ async def test_clean_orphaned_entries_removes_stale_queue_index_member(msgpack_d
     await _add_to_dlq(dq, task, FROZEN_TIME)
 
     # Simulate a stale-queue removal: the real index set ("q1") never gets cleaned.
-    await dq.remove_from_dlq(task.id, queue="wrong-queue", name=task.name)
+    await dq.remove_from_dlq(task.id, queue="wrong_queue", name=task.name)
     assert await dq.data_store.smembers(dq.DLQ_QUEUE(queue="q1")) == {bytes(task.id)}
 
     removed = await dq.clean_orphaned_entries()
@@ -964,7 +984,7 @@ async def test_clean_orphaned_entries_preserves_concurrently_added_valid_member(
     await _add_to_dlq(dq, stale_task, FROZEN_TIME)
     # Make the only current member of dlq-queue:q1 stale (remove it from the DLQ proper, but
     # leave the index set itself untouched -- like a stale-queue remove_from_dlq() would).
-    await dq.remove_from_dlq(stale_task.id, queue="wrong-queue", name=stale_task.name)
+    await dq.remove_from_dlq(stale_task.id, queue="wrong_queue", name=stale_task.name)
     assert await dq.data_store.smembers(dq.DLQ_QUEUE(queue="q1")) == {bytes(stale_task.id)}
 
     # Inject a "concurrent" add_to_dlq landing right after _clean_stale_index_members() takes
@@ -984,3 +1004,102 @@ async def test_clean_orphaned_entries_preserves_concurrently_added_valid_member(
 
     assert removed == 1
     assert await dq.data_store.smembers(dq.DLQ_QUEUE(queue="q1")) == {bytes(new_task.id)}
+
+
+# ── _watched_transaction: a write between the WATCHed read and EXEC reruns the check ──
+
+
+async def _write_during_first_read(state, task_id, write):
+    """Patch the WATCHed reads so another client's *write* lands after the first read."""
+    original, original_many = state.read_for_watch, state.read_many_for_watch
+    calls = 0
+
+    async def _after_read() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await write()
+
+    async def read(pipe, tid):
+        current = await original(pipe, tid)
+        await _after_read()
+        return current
+
+    async def read_many(pipe, tids):
+        current = await original_many(pipe, tids)
+        await _after_read()
+        return current
+
+    return (
+        patch.multiple(
+            state,
+            read_for_watch=AsyncMock(side_effect=read),
+            read_many_for_watch=AsyncMock(side_effect=read_many),
+        ),
+        lambda: calls,
+    )
+
+
+@pytest.mark.asyncio
+async def test_atomic_save_if_status_rechecks_after_a_concurrent_write(redis_task_adapter):
+    """A status change between the read and the commit aborts the save, and the retry sees it."""
+    state, _ = redis_task_adapter
+    await state.save_task(make_task(status=TaskStatus.STARTED))
+    stalled = make_task(status=TaskStatus.STALLED)
+    patcher, calls = await _write_during_first_read(state, ULID1, lambda: state.save_task(stalled))
+
+    with patcher:
+        applied = await state.atomic_save_if_status(
+            make_task(status=TaskStatus.COMPLETED), TaskStatus.STARTED, lambda pipe: None
+        )
+
+    assert applied is False
+    assert calls() == 2  # the first EXEC was aborted, the retry read STALLED
+    assert (await state.get_task(ULID1)).status == TaskStatus.STALLED
+
+
+@pytest.mark.asyncio
+async def test_atomic_save_if_status_applies_on_retry_when_the_check_still_holds(redis_task_adapter):
+    """A concurrent write that leaves the expected status in place is retried and then applied."""
+    state, _ = redis_task_adapter
+    await state.save_task(make_task(status=TaskStatus.STARTED))
+    patcher, calls = await _write_during_first_read(
+        state, ULID1, lambda: state.save_task(make_task(status=TaskStatus.STARTED))
+    )
+
+    with patcher:
+        applied = await state.atomic_save_if_status(
+            make_task(status=TaskStatus.COMPLETED), TaskStatus.STARTED, lambda pipe: None
+        )
+
+    assert applied is True
+    assert calls() == 2
+    assert (await state.get_task(ULID1)).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_transact_on_records_replans_from_a_fresh_read_after_a_concurrent_write(redis_task_adapter):
+    """A record another client writes between the read and the commit makes ``plan`` run again on it."""
+    state, _ = redis_task_adapter
+    other = make_task(task_id=ULID2, status=TaskStatus.SUBMITTED)
+    patcher, calls = await _write_during_first_read(state, ULID1, lambda: state.save_task(other))
+    plans: list[list[TaskStatus | None]] = []
+
+    def plan(stored, cancelling):
+        plans.append([None if t is None else t.status for t in stored])
+
+        async def stage(pipe) -> None:
+            for task_id, cur in zip((ULID1, ULID2), stored, strict=True):
+                if cur is None:
+                    state.stage_save(pipe, make_task(task_id=task_id, status=TaskStatus.UNSUBMITTED))
+
+        return stage
+
+    with patcher:
+        assert await state.transact_on_records([ULID1, ULID2], plan) is True
+
+    # The write landed after the WATCHed read (one round trip for both records): the first
+    # plan decided from the stale read, its EXEC aborted, and plan ran again on the fresh one.
+    assert plans == [[None, None], [None, TaskStatus.SUBMITTED]]
+    assert (await state.get_task(ULID2)).status == TaskStatus.SUBMITTED
+    assert calls() == 2  # one read per attempt

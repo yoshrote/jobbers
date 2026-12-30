@@ -78,7 +78,7 @@ async def test_run_cancel_listener_supervised_restarts_after_unexpected_failure(
         raise asyncio.CancelledError
 
     state_manager = MagicMock()
-    state_manager.run_cancel_listener = AsyncMock(side_effect=flaky_listener)
+    state_manager.cancels.run_cancel_listener = AsyncMock(side_effect=flaky_listener)
 
     with (
         patch("jobbers.runners.worker_proc.asyncio.sleep", new=AsyncMock()),
@@ -94,12 +94,12 @@ async def test_run_cancel_listener_supervised_restarts_after_unexpected_failure(
 async def test_run_cancel_listener_supervised_propagates_cancellation_immediately():
     """A CancelledError on the first attempt propagates without being treated as a crash."""
     state_manager = MagicMock()
-    state_manager.run_cancel_listener = AsyncMock(side_effect=asyncio.CancelledError)
+    state_manager.cancels.run_cancel_listener = AsyncMock(side_effect=asyncio.CancelledError)
 
     with pytest.raises(asyncio.CancelledError):
         await _run_cancel_listener_supervised(state_manager)
 
-    state_manager.run_cancel_listener.assert_awaited_once()
+    state_manager.cancels.run_cancel_listener.assert_awaited_once()
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -111,7 +111,9 @@ async def _run_cancel_listener_forever() -> None:
 
 def _make_state_manager() -> MagicMock:
     sm = MagicMock()
-    sm.run_cancel_listener = MagicMock(side_effect=_run_cancel_listener_forever)
+    sm.cancels.run_cancel_listener = MagicMock(side_effect=_run_cancel_listener_forever)
+    sm.cancels.run_cancel_poller = MagicMock(side_effect=lambda interval: _run_cancel_listener_forever())
+    sm.ensure_default_queue = AsyncMock()
     return sm
 
 

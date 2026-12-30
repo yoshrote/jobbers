@@ -2,7 +2,19 @@
 
 from __future__ import annotations
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, MetaData, String, Table, Text
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+)
 
 metadata = MetaData()
 
@@ -24,6 +36,8 @@ queues = Table(
     Column("rate_numerator", Integer, nullable=True),
     Column("rate_denominator", Integer, nullable=True),
     Column("rate_period", String, nullable=True),
+    Column("paused", Boolean, nullable=False, server_default="0"),
+    Column("priority", Integer, nullable=False, server_default="0"),
 )
 
 role_queues = Table(
@@ -43,16 +57,6 @@ role_queues = Table(
         nullable=False,
         primary_key=True,
     ),
-)
-
-task_routing = Table(
-    "task_routing",
-    metadata,
-    Column("task_name", String, primary_key=True),
-    Column("task_version", Integer, primary_key=True),
-    Column("strategy", String, nullable=False),
-    Column("queues", String, nullable=False),  # JSON array of queue names
-    Column("weights", String, nullable=True),  # JSON array of floats, NULL unless WEIGHTED
 )
 
 Index("idx_role_queues_role_queue", role_queues.c.role, role_queues.c.queue)
@@ -77,11 +81,23 @@ tasks = Table(
     Column("retried_at", DateTime(timezone=True), nullable=True),
     Column("started_at", DateTime(timezone=True), nullable=True),
     Column("heartbeat_at", DateTime(timezone=True), nullable=True),
+    # A user's cancel request, part of the heartbeat lease: set only while heartbeat_at is,
+    # cleared with it. Never written by a record save (Task has no such field).
+    Column("cancel_requested", Boolean, nullable=False, server_default="0"),
     Column("completed_at", DateTime(timezone=True), nullable=True),
     Column("parent_ids", Text, nullable=False, default="[]"),
     Column("cron_id", String(26), nullable=True),
     Column("dag_run_id", String(26), nullable=True),
     Column("dag_callbacks", Text, nullable=False, default="[]"),
+    # The fan-out arm instance the task belongs to (Task.scope_id); NULL at a run's top level.
+    Column("scope_id", String(26), nullable=True),
+    # Copies of the registered TaskConfig's values (Task.attach_config), so the Cleaner can
+    # detect stalls without importing the task module. Seconds; NULL means no heartbeat check.
+    Column("max_heartbeat_interval", Float, nullable=True),
+    Column("dead_letter_policy", String, nullable=False, server_default="none"),
+    # Task.continuation_pending / Task.pending_fanout: post-processing to redo on resume.
+    Column("continuation_pending", Boolean, nullable=False, server_default="0"),
+    Column("pending_fanout", Text, nullable=True),
 )
 
 Index("idx_tasks_queue_submitted", tasks.c.queue, tasks.c.submitted_at)
@@ -92,6 +108,29 @@ Index("idx_tasks_name_status", tasks.c.name, tasks.c.status)
 Index("idx_tasks_dag_run_id", tasks.c.dag_run_id)
 Index("idx_tasks_queue_heartbeat", tasks.c.queue, tasks.c.heartbeat_at)
 Index("idx_tasks_status_completed", tasks.c.status, tasks.c.completed_at)
+# The Cleaner's frozen-continuation check: the few tasks still flagged, not every
+# retained completed task (which is all (status, completed_at) narrows it to).
+# Two equality columns before the range, so a planner without statistics (SQLite)
+# always ranks it above idx_tasks_status_completed rather than tying with it.
+Index(
+    "idx_tasks_continuation_pending",
+    tasks.c.continuation_pending,
+    tasks.c.status,
+    tasks.c.completed_at,
+)
+
+# Saga writes (jobbers.models.saga) recorded with the task-state commit they follow and
+# deleted once run: at most one per (kind, task). Holds only unfinished writes.
+task_saga_writes = Table(
+    "task_saga_writes",
+    metadata,
+    Column("kind", String, primary_key=True),
+    Column("task_id", String(26), primary_key=True),
+    Column("token", String(26), nullable=False),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    Column("at", DateTime(timezone=True), nullable=False),
+)
+Index("idx_task_saga_writes_recorded", task_saga_writes.c.kind, task_saga_writes.c.recorded_at)
 
 task_queue = Table(
     "task_queue",
@@ -115,9 +154,13 @@ task_fan_in = Table(
     Column("task_id", String(26), nullable=False, primary_key=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("completed", Boolean, nullable=False, server_default="0"),
+    # The run the join belongs to, so clean_dag_runs can delete its rows with the run's.
+    # fan_in_key alone is already unique; this is for cleanup, not lookup.
+    Column("dag_run_id", String(26), nullable=True),
 )
 
 Index("idx_task_fan_in_created", task_fan_in.c.created_at)
+Index("idx_task_fan_in_dag_run", task_fan_in.c.dag_run_id)
 
 # Pure lock anchor, one row per fan_in_key, holding no data of its own -- mirrors
 # rate_limit_anchors below. task_fan_in has no natural one-row-per-fan_in_key anchor
@@ -127,7 +170,10 @@ fan_in_anchors = Table(
     "fan_in_anchors",
     metadata,
     Column("fan_in_key", String, primary_key=True),
+    Column("dag_run_id", String(26), nullable=True),  # for clean_dag_runs, as on task_fan_in
 )
+
+Index("idx_fan_in_anchors_dag_run", fan_in_anchors.c.dag_run_id)
 
 dag_runs = Table(
     "dag_runs",
@@ -154,6 +200,77 @@ dag_run_pending = Table(
 )
 
 Index("idx_dag_run_pending_run", dag_run_pending.c.dag_run_id)
+
+# One row per task with a recorded outcome in its run: "failed" (a stuck status) or
+# "completed". dag_runs.failed_count/completed_count are these rows' counts, rewritten in
+# the same transaction as any change here; recording an outcome twice changes nothing, and
+# a task going back on its queue drops its row (see SQLTaskState._outcomes_in_session).
+dag_run_outcomes = Table(
+    "dag_run_outcomes",
+    metadata,
+    Column("dag_run_id", String(26), nullable=False, primary_key=True),
+    Column("task_id", String(26), nullable=False, primary_key=True),
+    Column("outcome", String, nullable=False),
+)
+
+# ---------------------------------------------------------------------------
+# Arm-instance scopes (TaskStateProtocol's scope operations)
+# ---------------------------------------------------------------------------
+
+# One row per fan-out that dispatched. fanout_id is the collector's id. The row doubles
+# as the lock anchor for the fan-out's open-instance countdown.
+dag_fanouts = Table(
+    "dag_fanouts",
+    metadata,
+    Column("fanout_id", String(26), primary_key=True),
+    Column("dag_run_id", String(26), nullable=False),
+    Column("open_instances", Integer, nullable=False),
+)
+
+Index("idx_dag_fanouts_run", dag_fanouts.c.dag_run_id)
+
+# One row per scope that has had a task registered in it. fanout_id/item_index are NULL
+# for a scope that is not an arm instance of a recorded fan-out. Locked FOR UPDATE by
+# every close, which serialises concurrent closers in one arm instance.
+dag_scopes = Table(
+    "dag_scopes",
+    metadata,
+    Column("scope_id", String(26), primary_key=True),
+    Column("dag_run_id", String(26), nullable=False),
+    Column("fanout_id", String(26), nullable=True),
+    Column("item_index", Integer, nullable=True),
+    Column("pending_count", Integer, nullable=False, server_default="0"),
+)
+
+Index("idx_dag_scopes_run", dag_scopes.c.dag_run_id)
+
+# A task's membership in its scope. `marked` = it registered a successor there, so it is
+# not a terminal.
+dag_scope_members = Table(
+    "dag_scope_members",
+    metadata,
+    Column("scope_id", String(26), primary_key=True),
+    Column("task_id", String(26), primary_key=True),
+    Column("dag_run_id", String(26), nullable=False),
+    Column("pending", Boolean, nullable=False, server_default="0"),
+    Column("marked", Boolean, nullable=False, server_default="0"),
+)
+
+Index("idx_dag_scope_members_run", dag_scope_members.c.dag_run_id)
+
+# The tasks that ended an arm instance: a fan-out collector's parents, read in
+# (item_index, task_id) order.
+dag_scope_terminals = Table(
+    "dag_scope_terminals",
+    metadata,
+    Column("scope_id", String(26), primary_key=True),
+    Column("task_id", String(26), primary_key=True),
+    Column("dag_run_id", String(26), nullable=False),
+    Column("fanout_id", String(26), nullable=False),
+    Column("item_index", Integer, nullable=False),
+)
+
+Index("idx_dag_scope_terminals_fanout", dag_scope_terminals.c.fanout_id, dag_scope_terminals.c.item_index)
 
 # Lock anchor only -- holds no rate-limit data itself. SELECT ... FOR UPDATE needs an
 # existing row to lock, but rate_limit_entries may have zero rows for a queue (first
@@ -270,14 +387,20 @@ cron_dispatch_locks = Table(
 # ---------------------------------------------------------------------------
 
 TABLE_GROUPS: dict[str, list[Table]] = {
-    "routing": [roles, queues, role_queues, task_routing],
+    "routing": [roles, queues, role_queues],
     "task_state": [
         tasks,
         task_queue,
+        task_saga_writes,
         task_fan_in,
         fan_in_anchors,
         dag_runs,
         dag_run_pending,
+        dag_run_outcomes,
+        dag_fanouts,
+        dag_scopes,
+        dag_scope_members,
+        dag_scope_terminals,
         rate_limit_anchors,
         rate_limit_entries,
     ],

@@ -27,13 +27,13 @@
     "/submit-task": {
       "post": {
         "summary": "Submit Task",
-        "description": "Handle task submission.",
+        "description": "Handle task submission.\n\nResubmitting an existing task id (a retried request) is a no-op: the response carries\nthe stored task, unchanged.",
         "operationId": "submit_task_submit_task_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Task"
+                "$ref": "#/components/schemas/TaskSubmission"
               }
             }
           },
@@ -109,7 +109,7 @@
     "/task-status/{task_id}": {
       "get": {
         "summary": "Get Task Status",
-        "description": "Retrieve the status of a specific task.\n\nIf the task is the root of a DAG (has ``dag_callbacks``), the response\nincludes a ``dag_diagram`` field containing a mermaid flowchart of the\nfull DAG structure rooted at this task.",
+        "description": "Retrieve the status of a specific task.\n\nIf the task is the root of a DAG (has ``dag_callbacks``), the response\nincludes a ``dag_diagram`` field containing a mermaid flowchart of the\nfull DAG structure rooted at this task.\n\n``version``, ``parent_ids``, ``scope_id`` and ``dag_callbacks`` place the task within\nits DAG run. The frontend's run views build the plan from the roots' ``dag_callbacks``\n(the DAG as submitted, as data), and map each fan-out arm instance -- a copy of its arm\ntemplate with ids minted at runtime -- back to the template by walking the instance\nroot's own ``dag_callbacks`` beside it.",
         "operationId": "get_task_status_task_status__task_id__get",
         "parameters": [
           {
@@ -496,7 +496,7 @@
       },
       "post": {
         "summary": "Create Queue",
-        "description": "Create a new queue with its configuration. Returns 409 if the queue already exists.",
+        "description": "Create a new queue with its configuration. Returns 409 if the queue already exists.\n\nThe response carries a ``warning`` when no role holds the queue yet: until one does,\nnothing polls it.",
         "operationId": "create_queue_queues_post",
         "requestBody": {
           "content": {
@@ -579,7 +579,7 @@
     "/queues/{queue_name}": {
       "put": {
         "summary": "Update Queue",
-        "description": "Create or update the configuration for a queue. The name in the body is ignored; the path name is used.",
+        "description": "Create or update the configuration for a queue.\n\nThe path name is the one that is saved, but the body's ``name`` is still validated\nagainst QUEUE_NAME_PATTERN by ``QueueConfig`` -- an unparseable name in the body is a\n422 even though the value is then discarded. The response carries a ``warning`` when\nno role holds the queue.",
         "operationId": "update_queue_queues__queue_name__put",
         "parameters": [
           {
@@ -588,6 +588,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$",
               "title": "Queue Name"
             }
           }
@@ -629,7 +630,7 @@
       },
       "delete": {
         "summary": "Delete Queue",
-        "description": "Delete a queue and remove it from all roles. Returns 404 if the queue does not exist.",
+        "description": "Delete a queue and remove it from all roles. Returns 404 if the queue does not exist.\n\nReturns 409 while the queue still has queued, running or scheduled tasks, which the\ndelete would strand; ``?force=true`` deletes anyway. Dead-lettered tasks are not\nchecked. The check and the delete are separate steps, so work arriving in between\nis not caught: stop submitting to the queue first.",
         "operationId": "delete_queue_queues__queue_name__delete",
         "parameters": [
           {
@@ -639,6 +640,16 @@
             "schema": {
               "type": "string",
               "title": "Queue Name"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Force"
             }
           }
         ],
@@ -1325,169 +1336,10 @@
         }
       }
     },
-    "/task-routing/{task_name}/{task_version}": {
-      "get": {
-        "summary": "Get Task Routing",
-        "description": "Retrieve the routing configuration for a specific task type.",
-        "operationId": "get_task_routing_task_routing__task_name___task_version__get",
-        "parameters": [
-          {
-            "name": "task_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Task Name"
-            }
-          },
-          {
-            "name": "task_version",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Task Version"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Get Task Routing Task Routing  Task Name   Task Version  Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "put": {
-        "summary": "Update Task Routing",
-        "description": "Create or update the routing configuration for a task type. Path parameters override body values.",
-        "operationId": "update_task_routing_task_routing__task_name___task_version__put",
-        "parameters": [
-          {
-            "name": "task_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Task Name"
-            }
-          },
-          {
-            "name": "task_version",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Task Version"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RoutingConfig"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Update Task Routing Task Routing  Task Name   Task Version  Put"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "delete": {
-        "summary": "Delete Task Routing",
-        "description": "Remove the routing configuration for a task type. Returns 404 if it does not exist.",
-        "operationId": "delete_task_routing_task_routing__task_name___task_version__delete",
-        "parameters": [
-          {
-            "name": "task_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Task Name"
-            }
-          },
-          {
-            "name": "task_version",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Task Version"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Delete Task Routing Task Routing  Task Name   Task Version  Delete"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/submit-dag": {
       "post": {
         "summary": "Submit Dag",
-        "description": "Submit an ad-hoc DAG defined as a mermaid flowchart.\n\nParses the diagram, assigns ULIDs to each node, initialises fan-in Redis\nsets, and enqueues all root tasks.  Returns the IDs of the submitted root\ntasks.",
+        "description": "Submit an ad-hoc DAG defined as a mermaid flowchart.\n\nParses the diagram, assigns ULIDs to each node, initialises fan-in Redis\nsets, and enqueues all root tasks.  Returns the IDs of the submitted root\ntasks.\n\nReturns 400 for a DAG naming a queue that does not exist, and for a DAG with\nseveral roots when any root's queue is rate-limited\n(the limit could admit some roots and reject the rest), and 429 when a single\nroot is rejected by its queue's rate limit; nothing is submitted in either case.",
         "operationId": "submit_dag_submit_dag_post",
         "requestBody": {
           "content": {
@@ -1528,7 +1380,7 @@
     "/cron-dags": {
       "post": {
         "summary": "Create Cron Dag",
-        "description": "Create a new cron-scheduled DAG entry.",
+        "description": "Create a new cron-scheduled DAG entry. Returns 400 if the diagram names a queue that does not exist.",
         "operationId": "create_cron_dag_cron_dags_post",
         "requestBody": {
           "required": true,
@@ -1944,7 +1796,7 @@
     "/dags/{dag_run_id}/resume": {
       "post": {
         "summary": "Resume Dag",
-        "description": "Retry every FAILED/STALLED/CANCELLED/DROPPED task in a DAG run from its stored parameters.\n\nRequires the run's task history, DAG run index, and (if the run uses fan-in)\nfan-in tracking to not have been expunged by Cleaner age-based cleanup or fan-in\nTTL expiry -- see GET /dags/{dag_run_id}/resume-check and\ndocs/dag-resume-design.md for what each unresumable reason means.",
+        "description": "Retry every stuck task in a DAG run from its stored parameters.\n\nStuck means FAILED, STALLED, CANCELLED, DROPPED or CONTINUATION_FAILED. A\nCONTINUATION_FAILED task's function is not run again: the worker redoes only its\npost-processing, from its stored results.\n\nRequires the run's task history, DAG run index, and (if the run uses fan-in)\nfan-in tracking to not have been expunged by Cleaner age-based cleanup or fan-in\nTTL expiry -- see GET /dags/{dag_run_id}/resume-check and\ndocs/interacting-with-dags.md for what each unresumable reason means.",
         "operationId": "resume_dag_dags__dag_run_id__resume_post",
         "parameters": [
           {
@@ -1986,17 +1838,6 @@
   },
   "components": {
     "schemas": {
-      "BackoffStrategy": {
-        "type": "string",
-        "enum": [
-          "constant",
-          "linear",
-          "exponential",
-          "exponential_jitter"
-        ],
-        "title": "BackoffStrategy",
-        "description": "Backoff strategy to use when retrying a task."
-      },
       "BulkCancelRequest": {
         "properties": {
           "task_ids": {
@@ -2061,79 +1902,6 @@
         ],
         "title": "CronDAGRequest",
         "description": "Request body for creating or updating a cron-scheduled DAG."
-      },
-      "DAGTaskSpec": {
-        "properties": {
-          "id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 26,
-                "minLength": 26,
-                "pattern": "[0-7][0123456789ABCDEFGHJKMNPQRSTVWXYZ]{25}"
-              },
-              {
-                "type": "string",
-                "maxLength": 16,
-                "minLength": 16,
-                "contentMediaType": "application/octet-stream"
-              }
-            ],
-            "title": "Id"
-          },
-          "name": {
-            "type": "string",
-            "title": "Name"
-          },
-          "queue": {
-            "type": "string",
-            "title": "Queue",
-            "default": "default"
-          },
-          "version": {
-            "type": "integer",
-            "title": "Version",
-            "default": 0
-          },
-          "parameters": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Parameters",
-            "default": {}
-          },
-          "dag_callbacks": {
-            "items": {
-              "oneOf": [
-                {
-                  "$ref": "#/components/schemas/SimpleCallback"
-                },
-                {
-                  "$ref": "#/components/schemas/FanInCallback"
-                },
-                {
-                  "$ref": "#/components/schemas/DynamicFanOutCallback"
-                }
-              ],
-              "discriminator": {
-                "propertyName": "type",
-                "mapping": {
-                  "dynamic_fanout": "#/components/schemas/DynamicFanOutCallback",
-                  "fan_in": "#/components/schemas/FanInCallback",
-                  "simple": "#/components/schemas/SimpleCallback"
-                }
-              }
-            },
-            "type": "array",
-            "title": "Dag Callbacks",
-            "default": []
-          }
-        },
-        "type": "object",
-        "required": [
-          "name"
-        ],
-        "title": "DAGTaskSpec",
-        "description": "Serialisable specification for a single task node.\n\nThe `id` is pre-assigned at DAG construction time so that fan-in sets can\nreference it before the task is ever submitted."
       },
       "DLQRemoveRequest": {
         "properties": {
@@ -2225,97 +1993,6 @@
         "title": "DLQResubmitRequest",
         "description": "Filter criteria for bulk resubmission from the dead letter queue.\n\nProvide either `task_ids` for an explicit list, or one or more of `queue`,\n`task_name`, and `task_version` to select by filter. At least one field\nmust be set to prevent accidentally resubmitting the entire queue."
       },
-      "DeadLetterPolicy": {
-        "type": "string",
-        "enum": [
-          "none",
-          "save"
-        ],
-        "title": "DeadLetterPolicy",
-        "description": "Dead letter policy to use when a task fails."
-      },
-      "DynamicFanOutCallback": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "const": "dynamic_fanout",
-            "title": "Type",
-            "default": "dynamic_fanout"
-          },
-          "arm_root": {
-            "$ref": "#/components/schemas/DAGTaskSpec"
-          },
-          "collector": {
-            "$ref": "#/components/schemas/DAGTaskSpec"
-          },
-          "items_key": {
-            "type": "string",
-            "title": "Items Key",
-            "default": "items"
-          },
-          "fan_in_ttl": {
-            "type": "integer",
-            "title": "Fan In Ttl",
-            "default": 86400
-          },
-          "propagate_fan_in": {
-            "type": "boolean",
-            "title": "Propagate Fan In",
-            "default": true
-          },
-          "error_callback": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DAGTaskSpec"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "type": "object",
-        "required": [
-          "arm_root",
-          "collector"
-        ],
-        "title": "DynamicFanOutCallback",
-        "description": "Declarative dynamic fan-out driven by the dispatcher task's result data.\n\nThe processor reads arm parameters from the dispatcher task's results and\nspawns one arm instance per entry.\n\n``arm_root`` is a template ``DAGTaskSpec`` for the root of each arm chain.\nEach entry in ``dispatcher.results[items_key]`` (a list of dicts) is\nshallow-merged into the arm root's parameters (entry values take precedence\nover the template's static parameters).\n\n``collector`` is submitted once all arm terminals have completed (fan-in).\n\n``propagate_fan_in`` mirrors the same field on ``DynamicFanOut``: when\n``True`` (the default), if this dispatcher is itself an arm of an outer\nfan-in, the outer fan-in responsibility is transferred to ``collector``\nso the outer fan-in waits for the collector rather than the dispatcher.\n\nThis callback type is produced by the mermaid parser when it encounters a\n``-->>`` fan-out edge.  Task functions that need runtime control over arm\nstructure should continue to use ``DynamicFanOut`` / ``TaskResult`` instead."
-      },
-      "FanInCallback": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "const": "fan_in",
-            "title": "Type",
-            "default": "fan_in"
-          },
-          "task": {
-            "$ref": "#/components/schemas/DAGTaskSpec"
-          },
-          "fan_in_key": {
-            "type": "string",
-            "title": "Fan In Key"
-          },
-          "error_callback": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DAGTaskSpec"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "type": "object",
-        "required": [
-          "task",
-          "fan_in_key"
-        ],
-        "title": "FanInCallback",
-        "description": "Submit `task` only once all fan-in predecessors have completed.\n\n`fan_in_key` is a Redis key for a set of pending predecessor task IDs.\nEach predecessor removes its own ID via `TaskStateProtocol.fan_in_complete`;\nwhen the set becomes empty the collector task is submitted."
-      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -2342,6 +2019,7 @@
         "properties": {
           "name": {
             "type": "string",
+            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$",
             "title": "Name"
           },
           "max_concurrent": {
@@ -2360,7 +2038,8 @@
           "rate_numerator": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "integer",
+                "minimum": 1.0
               },
               {
                 "type": "null"
@@ -2371,7 +2050,8 @@
           "rate_denominator": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "integer",
+                "minimum": 1.0
               },
               {
                 "type": "null"
@@ -2388,6 +2068,16 @@
                 "type": "null"
               }
             ]
+          },
+          "paused": {
+            "type": "boolean",
+            "title": "Paused",
+            "default": false
+          },
+          "priority": {
+            "type": "integer",
+            "title": "Priority",
+            "default": 0
           }
         },
         "type": "object",
@@ -2466,64 +2156,10 @@
         "title": "RootResponse",
         "description": "Response model for the root endpoint."
       },
-      "RoutingConfig": {
-        "properties": {
-          "task_name": {
-            "type": "string",
-            "title": "Task Name",
-            "default": ""
-          },
-          "task_version": {
-            "type": "integer",
-            "title": "Task Version",
-            "default": 0
-          },
-          "strategy": {
-            "$ref": "#/components/schemas/RoutingStrategy"
-          },
-          "queues": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Queues"
-          },
-          "weights": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "number"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Weights"
-          }
-        },
-        "type": "object",
-        "required": [
-          "strategy",
-          "queues"
-        ],
-        "title": "RoutingConfig",
-        "description": "Queue routing configuration for a task type."
-      },
-      "RoutingStrategy": {
-        "type": "string",
-        "enum": [
-          "single",
-          "weighted"
-        ],
-        "title": "RoutingStrategy",
-        "description": "Queue routing strategy for a task type."
-      },
       "ScheduleTaskRequest": {
         "properties": {
           "task": {
-            "$ref": "#/components/schemas/Task"
+            "$ref": "#/components/schemas/TaskSubmission"
           },
           "run_at": {
             "type": "string",
@@ -2539,35 +2175,6 @@
         ],
         "title": "ScheduleTaskRequest",
         "description": "Request body for scheduling a task at a specific time."
-      },
-      "SimpleCallback": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "const": "simple",
-            "title": "Type",
-            "default": "simple"
-          },
-          "task": {
-            "$ref": "#/components/schemas/DAGTaskSpec"
-          },
-          "error_callback": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DAGTaskSpec"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "type": "object",
-        "required": [
-          "task"
-        ],
-        "title": "SimpleCallback",
-        "description": "Submit `task` immediately when the parent task completes."
       },
       "SubmitDAGRequest": {
         "properties": {
@@ -2596,7 +2203,24 @@
         "title": "SubmitDAGRequest",
         "description": "Request body for ad-hoc DAG submission from a mermaid diagram."
       },
-      "Task": {
+      "TaskStatus": {
+        "type": "string",
+        "enum": [
+          "unsubmitted",
+          "submitted",
+          "started",
+          "completed",
+          "cancelled",
+          "stalled",
+          "failed",
+          "dropped",
+          "scheduled",
+          "continuation_failed"
+        ],
+        "title": "TaskStatus",
+        "description": "Enumeration of task statuses."
+      },
+      "TaskSubmission": {
         "properties": {
           "id": {
             "anyOf": [
@@ -2613,216 +2237,31 @@
                 "contentMediaType": "application/octet-stream"
               }
             ],
-            "title": "Id"
+            "title": "Id",
+            "description": "The task's id. Resubmitting an existing id leaves that task alone."
           },
           "name": {
             "type": "string",
-            "title": "Name"
-          },
-          "queue": {
-            "type": "string",
-            "title": "Queue",
-            "default": "default"
+            "title": "Name",
+            "description": "Registered task name."
           },
           "version": {
             "type": "integer",
             "title": "Version",
+            "description": "Registered task version.",
             "default": 0
+          },
+          "queue": {
+            "type": "string",
+            "title": "Queue",
+            "description": "The queue the task runs on; it must exist.",
+            "default": "default"
           },
           "parameters": {
             "additionalProperties": true,
             "type": "object",
             "title": "Parameters",
-            "default": {}
-          },
-          "results": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Results",
-            "default": {}
-          },
-          "errors": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Errors",
-            "default": []
-          },
-          "retry_attempt": {
-            "type": "integer",
-            "title": "Retry Attempt",
-            "default": 0
-          },
-          "status": {
-            "$ref": "#/components/schemas/TaskStatus",
-            "default": "unsubmitted"
-          },
-          "submitted_at": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Submitted At"
-          },
-          "retried_at": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Retried At"
-          },
-          "started_at": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Started At"
-          },
-          "heartbeat_at": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Heartbeat At"
-          },
-          "completed_at": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Completed At"
-          },
-          "task_config": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TaskConfig"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "dag_callbacks": {
-            "items": {
-              "oneOf": [
-                {
-                  "$ref": "#/components/schemas/SimpleCallback"
-                },
-                {
-                  "$ref": "#/components/schemas/FanInCallback"
-                },
-                {
-                  "$ref": "#/components/schemas/DynamicFanOutCallback"
-                }
-              ],
-              "discriminator": {
-                "propertyName": "type",
-                "mapping": {
-                  "dynamic_fanout": "#/components/schemas/DynamicFanOutCallback",
-                  "fan_in": "#/components/schemas/FanInCallback",
-                  "simple": "#/components/schemas/SimpleCallback"
-                }
-              }
-            },
-            "type": "array",
-            "title": "Dag Callbacks"
-          },
-          "parent_ids": {
-            "items": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "maxLength": 26,
-                  "minLength": 26,
-                  "pattern": "[0-7][0123456789ABCDEFGHJKMNPQRSTVWXYZ]{25}"
-                },
-                {
-                  "type": "string",
-                  "maxLength": 16,
-                  "minLength": 16,
-                  "contentMediaType": "application/octet-stream"
-                }
-              ]
-            },
-            "type": "array",
-            "title": "Parent Ids"
-          },
-          "cron_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 26,
-                "minLength": 26,
-                "pattern": "[0-7][0123456789ABCDEFGHJKMNPQRSTVWXYZ]{25}"
-              },
-              {
-                "type": "string",
-                "maxLength": 16,
-                "minLength": 16,
-                "contentMediaType": "application/octet-stream"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cron Id"
-          },
-          "dag_run_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 26,
-                "minLength": 26,
-                "pattern": "[0-7][0123456789ABCDEFGHJKMNPQRSTVWXYZ]{25}"
-              },
-              {
-                "type": "string",
-                "maxLength": 16,
-                "minLength": 16,
-                "contentMediaType": "application/octet-stream"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Dag Run Id"
-          },
-          "dag_run_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Dag Run Name"
+            "description": "Arguments for the task function."
           }
         },
         "type": "object",
@@ -2830,159 +2269,8 @@
           "id",
           "name"
         ],
-        "title": "Task",
-        "description": "A task to be executed."
-      },
-      "TaskConfig": {
-        "properties": {
-          "name": {
-            "type": "string",
-            "title": "Name"
-          },
-          "version": {
-            "type": "integer",
-            "title": "Version",
-            "default": 0
-          },
-          "max_concurrent": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Max Concurrent",
-            "default": 1
-          },
-          "timeout": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Timeout"
-          },
-          "max_retries": {
-            "type": "integer",
-            "title": "Max Retries",
-            "default": 3
-          },
-          "retry_delay": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Retry Delay"
-          },
-          "backoff_strategy": {
-            "$ref": "#/components/schemas/BackoffStrategy",
-            "default": "exponential"
-          },
-          "max_retry_delay": {
-            "type": "integer",
-            "title": "Max Retry Delay",
-            "default": 3600
-          },
-          "on_shutdown": {
-            "$ref": "#/components/schemas/TaskShutdownPolicy",
-            "default": "stop"
-          },
-          "dead_letter_policy": {
-            "$ref": "#/components/schemas/DeadLetterPolicy",
-            "default": "none"
-          },
-          "cleanup_on": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/TaskStatus"
-                },
-                "type": "array",
-                "uniqueItems": true
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cleanup On"
-          },
-          "max_heartbeat_interval": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "duration"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Max Heartbeat Interval"
-          },
-          "function": {
-            "type": "string",
-            "title": "Function",
-            "readOnly": true
-          },
-          "expected_exceptions": {
-            "anyOf": [
-              {
-                "items": {},
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Expected Exceptions"
-          },
-          "dependency_graph": {
-            "type": "array",
-            "title": "Dependency Graph",
-            "readOnly": true
-          }
-        },
-        "type": "object",
-        "required": [
-          "name",
-          "function"
-        ],
-        "title": "TaskConfig",
-        "description": "Configuration for a task."
-      },
-      "TaskShutdownPolicy": {
-        "type": "string",
-        "enum": [
-          "continue",
-          "stop",
-          "resubmit"
-        ],
-        "title": "TaskShutdownPolicy",
-        "description": "Possible ways to handle tasks when the worker is being shut down."
-      },
-      "TaskStatus": {
-        "type": "string",
-        "enum": [
-          "unsubmitted",
-          "submitted",
-          "started",
-          "completed",
-          "cancelled",
-          "stalled",
-          "failed",
-          "dropped",
-          "scheduled"
-        ],
-        "title": "TaskStatus",
-        "description": "Enumeration of task statuses."
+        "title": "TaskSubmission",
+        "description": "A task as a client submits it: only the fields a client may set.\n\nEvery other field of a stored task (its status, results, run and scope membership,\ncontinuation state) is the framework's, so a body carrying one -- a copy of a stored\ntask's JSON, say -- has it ignored rather than trusted."
       },
       "ValidationError": {
         "properties": {
