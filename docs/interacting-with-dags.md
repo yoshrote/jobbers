@@ -18,7 +18,7 @@ For single-task submission, scheduling, cancellation, and DLQ recovery, see [int
 
 ## 1. Submit a DAG to a queue
 
-A DAG submits a graph of tasks where each node runs after its predecessors complete. Fan-out, fan-in, and error-callback patterns are all supported. See [dag-composition.md](dag-composition.md) for the full reference.
+A DAG submits a graph of tasks where each node runs after its predecessors complete. Fan-out, fan-in and router patterns are all supported. See [dag-composition.md](dag-composition.md) for the full reference.
 
 ### Programmatic
 

@@ -73,7 +73,7 @@ Operations that use atomic pipelines:
 
 Every status change is a compare-and-set (`StateManager.transition`, over `atomic_save_if_status`): the task is read under WATCH (Redis, retrying on `WatchError`) or `SELECT FOR UPDATE` (SQL, no retry loop), and the write and everything staged with it commit only if the stored status is still the expected one. Dispatching a scheduled task is one of them, from `SCHEDULED`.
 
-`stage_remove_heartbeat` (new in `AtomicTaskStateProtocol`) stages the heartbeat sorted-set removal onto an existing pipeline, so stall detection can batch the blob save and the heartbeat removal in one transaction without `StateManager` touching Redis key names directly.
+`stage_remove_heartbeat` (on `AtomicTaskStateProtocol`) stages the heartbeat sorted-set removal onto an existing pipeline, so stall detection can batch the blob save and the heartbeat removal in one transaction without `StateManager` touching Redis key names directly.
 
 A cancel and a worker's pickup are compare-and-sets against each other. A worker claims a task it popped by saving it `STARTED` only if it is still stored `SUBMITTED` (`StateManager.claim_task`), and a cancel saves `CANCELLED` only if the task still has the status it was read with (`_cancel_if_unstarted`, through `atomic_save_if_status`). Every way into a queue stores `SUBMITTED`, so a failed claim means something else claimed the task, and the worker drops it unrun. A failed cancel re-reads and signals the task if a worker now has it.
 

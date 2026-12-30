@@ -1,6 +1,6 @@
 # Task Composition: Programmatic DAGs
 
-Jobbers supports directed acyclic graphs (DAGs) of tasks using a fluent builder API. A DAG lets you express dependencies between tasks — fan-out to parallelise work, fan-in to collect results, and error callbacks to handle permanent failures — all described in Python before any task runs.
+Jobbers supports directed acyclic graphs (DAGs) of tasks using a fluent builder API. A DAG lets you express dependencies between tasks — fan-out to parallelise work, fan-in to collect results, and routers to choose a branch at runtime — all described in Python before any task runs.
 
 ## Core Concepts
 
@@ -281,7 +281,7 @@ async def combine(**kwargs):
 
 ### Failures
 
-There are no error callbacks. A node that fails permanently (`FAILED` after its retries, or
+A node that fails permanently (`FAILED` after its retries, or
 `STALLED`, `CANCELLED`, `DROPPED`, `CONTINUATION_FAILED`) halts its path: nothing after it runs,
 anything waiting on it (a fan-in, a fan-out's collector) keeps waiting, and the run reports
 `failed` or `partial_failure` and stays [resumable](interacting-with-dags.md#4-resuming-dag-runs).
@@ -476,7 +476,7 @@ A `DAGNode` graph describes a **single run**. You cannot make one cron run depen
 
 When using the mermaid syntax (`==>` / `--o`), nesting is supported — an arm task can itself be a dispatcher with its own `==>` / `--o` pair (see the mermaid spec for the nested example).  When using the programmatic `DynamicFanOut` API directly, an arm task function returns its own `DynamicFanOut`.  Either way the outer collector waits for the inner fan-out: each arm instance is finished only when nothing in it is still running or waiting to run, and the inner fan-out's collector counts as part of the outer arm.
 
-Deep/wide nesting can put thousands of tasks in a single DAG run. See the design record [dag-execution-and-failure.md](../.claude/plans/dag-execution-and-failure.md) ("Tracking a run") for how DAG-run completion tracking stays O(1) per task completion at that scale, including a real ordering hazard that was found and fixed along the way.
+Deep/wide nesting can put thousands of tasks in a single DAG run. See the design record [dag-execution-and-failure.md](../.claude/plans/dag-execution-and-failure.md) ("Tracking a run") for how DAG-run completion tracking stays O(1) per task completion at that scale.
 
 ### Static DAG Shape
 

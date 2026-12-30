@@ -1,8 +1,7 @@
 # Changing Queue Configuration on a Running System
 
 A task names its queue directly — there is no routing layer that can redirect it
-after the fact. That makes queue changes simpler to reason about than they used to
-be, and it moves the whole burden of "where does this work go" onto two levers:
+after the fact. That puts the whole burden of "where does this work go" onto two levers:
 **queue config** (capacity, rate limits) and **role membership** (which workers
 consume which queues).
 
@@ -145,7 +144,7 @@ PUT /roles/default  { "queues": ["normal", "urgent"] }
 Workers pick the new queue up on their next fetch cycle, no restart. This is the
 fastest lever available and the one to reach for first in an incident: it moves
 *capacity to the work* rather than work to capacity, which is the only direction
-still possible now that queues are named directly.
+available, since a task's queue is fixed when it is first submitted.
 
 ### 4.5 Isolate a workload
 

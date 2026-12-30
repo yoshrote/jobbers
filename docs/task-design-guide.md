@@ -175,7 +175,7 @@ By default a Task that fails permanently -- `FAILED` after its retries, or `STAL
 `CANCELLED`, `DROPPED` -- **halts its path**. Nothing after it runs, anything waiting on it
 (a fan-in, a fan-out's collector) keeps waiting, and the DAG run reports `failed` or
 `partial_failure` and stays resumable: fix the cause, `POST /dags/{dag_run_id}/resume`, and only
-the stuck tasks run again. There are no error callbacks. That default is usually right: a
+the stuck tasks run again. That default is usually right: a
 collector over 99 of 100 records is wrong in a way nothing downstream can detect.
 
 When a step *should* carry on past a failure, the Task handles it itself and says what happened

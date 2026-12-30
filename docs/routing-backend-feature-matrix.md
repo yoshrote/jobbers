@@ -2,7 +2,7 @@
 
 The routing backend controls where queue and role config is stored. Select via the `ROUTING_BACKEND` environment variable. The four options have meaningfully different infrastructure requirements, consistency guarantees, and operational tradeoffs.
 
-(The name is historical: this backend no longer stores any task-routing rules — a task names its queue directly. See [resource-management.md](resource-management.md).)
+(It stores queues and roles only; a task names its queue directly. See [resource-management.md](resource-management.md).)
 
 ## Feature matrix
 

@@ -29,7 +29,7 @@ node_id{"router_name[@version][(param=val, ...)]"}
 | `(key=val, …)` | no | Task parameters passed to the task function; values are type-coerced (see below) |
 | `{…}` | **reserved** | Output-only; appended by the generator for status / timestamps / metrics. **Stripped silently on parse** so UI-exported diagrams can be re-submitted without editing. |
 
-A task's queue is not part of its label: it is the label on the edge into it (see [Queues](#queues)). `task_name:queue` is a parse error that names the replacement.
+A task's queue is not part of its label: it is the label on the edge into it (see [Queues](#queues)). A `:queue` suffix on a task label is a parse error.
 
 ### Parameter value coercion
 
@@ -65,9 +65,9 @@ fetch_data(limit=100, ids=~WzEsMiwzXQ==, config=~eyJyZXRyaWVzIjozfQ==)
 
 Every arrow is valid mermaid, so a jobbers diagram renders in any mermaid viewer. A fan-out always reads `results["items"]`.
 
-Any other arrow (`---`, `->`, `-.-`, `==o`, `A & B --> C`, ...) is a parse error naming the line, so a typo can't silently drop an edge and turn its ends into separate roots. Fan-out was once written `-->>`; it is now `==>`, and the error for `-->>` says so.
+Any other arrow (`---`, `->`, `-.-`, `==o`, `A & B --> C`, ...) is a parse error naming the line, so a typo can't silently drop an edge and turn its ends into separate roots.
 
-**There are no error edges.** `-.->` used to declare a task to run when its source failed; it is now a parse error, with a message saying why. A task that fails permanently halts its path: it holds its run (and, inside a fan-out, its arm) stuck and resumable, so an operator can fix the cause and `POST /dags/{dag_run_id}/resume`. A task that wants a fallback catches its own error and returns a result that says what happened, and its successor decides what that means. See [Handling failures](task-design-guide.md#handling-failures).
+**There are no error edges**: `-.->` is a parse error. A task that fails permanently halts its path: it holds its run (and, inside a fan-out, its arm) stuck and resumable, so an operator can fix the cause and `POST /dags/{dag_run_id}/resume`. A task that wants a fallback catches its own error and returns a result that says what happened, and its successor decides what that means. See [Handling failures](task-design-guide.md#handling-failures).
 
 ### Queues
 
@@ -625,7 +625,7 @@ and collector ids; there is no half-built fan-out to reconcile against.
 
 | Feature | Status |
 | ------- | ------ |
-| An arrow other than `-->`, `==>` or `--o` (including the retired `-->>` and `-.->`) | **Parse error.** The edge is never silently dropped. |
+| An arrow other than `-->`, `==>` or `--o` (such as `-->>` or `-.->`) | **Parse error.** The edge is never silently dropped. |
 | An error callback (`-.->`) | **Not supported.** A failed task halts its path and the run is resumed; a task that wants a fallback handles its own error. |
 | An edge crossing a fan-out arm boundary, other than `==>` in and `--o` out | **Parse error.** An arm is cloned per item. |
 | Multiple arm template chains from one dispatcher | **Not supported.** Each dispatcher has a single arm template. |

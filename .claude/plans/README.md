@@ -12,6 +12,7 @@ the code disagree, the code wins. Fix the record.
 | [dag-routing-and-queues.md](dag-routing-and-queues.md) | Router nodes; why a queue is named directly with no layer above it; queue rules (priority, pause, rate limits, delete guard, config propagation); router failure placeholders; the mermaid parser's lessons; what was removed, rejected or deferred |
 | [dag-execution-and-failure.md](dag-execution-and-failure.md) | Failure handling as the task author's job; run tracking, arm-instance scopes and per-task outcomes; continuation failures and frozen continuations; cancellation; resume and DLQ resubmit; retention and the Cleaner's sweeps |
 | [consistency-and-races.md](consistency-and-races.md) | The race classes the reviews kept finding and the structure that removed each; atomic and saga modes; claims and the heartbeat lease; Redis, SQL and SQLite lessons; performance and testing lessons; the review history |
+| [benchmark-experiments.md](benchmark-experiments.md) | Why a worker runs one fetch loop: the parallel fetch loop measurements on Redis and SQL, and the per-role pub/sub hazard they surfaced |
 | [worker-stall-detection-design.md](worker-stall-detection-design.md) | Proposal, not built: detecting a wedged worker process rather than a task |
 
 ## Comparisons with other frameworks
