@@ -107,6 +107,23 @@ async def _apply_shutdown_policies(active: dict[asyncio.Task[None], Task]) -> No
         await asyncio.gather(*active, return_exceptions=True)
 
 
+async def _shut_down(
+    task_generator: TaskGenerator, active: dict[asyncio.Task[None], Task], *watchers: asyncio.Task[None]
+) -> None:
+    """
+    Stop fetching, apply each running task's shutdown policy and wait for them, then stop the watchers.
+
+    The cancel listener and poller keep running while tasks drain: a CONTINUE task
+    finishing up can still be cancelled by a user, or aborted once the Cleaner marks it
+    STALLED.
+    """
+    task_generator.stop()
+    try:
+        await _apply_shutdown_policies(active)
+    finally:
+        await _stop_watchers(*watchers)
+
+
 async def main(
     poll_interval: float = DEFAULT_POLL_INTERVAL,
     cancel_poll_interval: float = DEFAULT_CANCEL_POLL_INTERVAL,
@@ -162,9 +179,7 @@ async def main(
         logger.info("Worker shutting down")
         for sig in registered_signals:
             loop.remove_signal_handler(sig)
-        await _stop_watchers(cancel_listener, cancel_poller)
-        task_generator.stop()
-        await _apply_shutdown_policies(active)
+        await _shut_down(task_generator, active, cancel_listener, cancel_poller)
 
 
 def _load_task_module(arg: str) -> None:

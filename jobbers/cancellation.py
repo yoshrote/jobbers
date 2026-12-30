@@ -89,10 +89,15 @@ class CancelRegistry:
         return True
 
     def signal_cancel_dag(self, dag_run_id: ULID) -> int:
-        """Fire the cancel event for every in-flight, unshielded task on this worker in dag_run_id."""
+        """
+        Fire the cancel event of every in-flight, unshielded task on this worker in dag_run_id.
+
+        Returns how many it newly signalled: a handle already set (by the broadcast, or by
+        a task's own stored request) is left as it is and not counted again.
+        """
         n = 0
         for handle in self._handles.values():
-            if handle.dag_run_id == dag_run_id and not handle.shielded:
+            if handle.dag_run_id == dag_run_id and not handle.shielded and not handle.event.is_set():
                 handle.event.set()
                 n += 1
         return n
@@ -152,8 +157,7 @@ class CancelRegistry:
             if not live[task_id].event.is_set() and self.signal_cancel(task_id):
                 signalled += 1
         for run in cancelling:
-            if any(h.dag_run_id == run and not h.event.is_set() for h in live.values()):
-                signalled += self.signal_cancel_dag(run)
+            signalled += self.signal_cancel_dag(run)
         if signalled:
             stored_cancels_found.add(signalled)
             logger.warning("Found %d stored cancel(s) whose broadcast this worker missed.", signalled)

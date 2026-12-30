@@ -311,8 +311,9 @@ async def _register_dag_run(session: AsyncSession, task: Task) -> None:
             await sp.rollback()
             already_member = True
     if already_member:
-        # A task resubmitted after it closed -- an error handler re-fired by a second
-        # failure of its source -- is pending again, as on Redis.
+        # A task registered again after it closed is pending again, as on Redis's SADD
+        # into the pending set: registering is idempotent, and never leaves a task both
+        # pending and closed.
         await session.execute(
             update(dag_run_pending)
             .where(dag_run_pending.c.dag_run_id == dag_run_id_str, dag_run_pending.c.task_id == task_id_str)
@@ -478,9 +479,9 @@ class SQLTaskState:
         """
         Insert a fan-in's predecessors, resetting any already there to not-completed.
 
-        Re-initialising a set starts it over, as Redis's HSET does: an error handler fired a
-        second time re-initialises the joins on its path, and rows left completed by the
-        first firing would otherwise make the second one's closes no-ops.
+        Re-initialising a set starts it over, as Redis's HSET does, so the two backends
+        agree. ``StateManager.spawn`` stages a join only in the transaction that creates the
+        tasks feeding it, so no report into an existing set is lost by the reset.
         """
         async with session.begin_nested() as sp:
             try:
@@ -631,7 +632,20 @@ class SQLTaskState:
                 return None
             if unless_cancelling is not None and await self._run_cancelling_locked(pipe, unless_cancelling):
                 return None
-            self.stage_save(pipe, task)
+            if expected is None:
+                # A create: insert, never upsert. The row was absent when read, but an absent
+                # row cannot be locked, so another creator may have written it since; an
+                # upsert would then overwrite that task (one a worker may have started).
+                # Later saves of the same task in *stage_extra* (a requeue) stay upserts:
+                # by then this insert wrote the row.
+                row = _task_to_row(task)
+
+                async def _insert(s: AsyncSession) -> None:
+                    await s.execute(insert(tasks).values(**row))
+
+                pipe.add_op(_insert)
+            else:
+                self.stage_save(pipe, task)
             stage_extra(pipe)
             try:
                 return list(await pipe.execute())

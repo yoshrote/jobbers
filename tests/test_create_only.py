@@ -204,3 +204,58 @@ async def test_a_spawn_acting_on_a_stale_absent_read_does_not_overwrite(state_ma
     assert stored is not None
     assert stored.status == TaskStatus.STARTED
     assert await sm.get_next_task(["default"], pop_timeout=0) is None
+
+
+@pytest.mark.asyncio
+async def test_a_create_acting_on_a_stale_absent_read_does_not_overwrite(state_manager_sql, monkeypatch):
+    """
+    Another creator wrote the task, and a worker started it, after this create read it absent.
+
+    Before, SQL's create was an upsert, so on Postgres (where an absent row cannot be
+    locked) the second of two DLQ resubmits reset a STARTED task to SUBMITTED and queued
+    it again. Now the create is an insert, the duplicate key refuses it, and the stored
+    task is left alone.
+    """
+    sm = state_manager_sql
+    task = _probe()
+    task.set_status(TaskStatus.SUBMITTED)  # as the DLQ resubmit of an orphan entry does
+    assert await sm.create_task(task.model_copy(deep=True), uow=sm._unit_of_work().requeue(task))
+    popped = await sm.get_next_task(["default"])
+    assert popped is not None
+    popped.set_status(TaskStatus.STARTED)
+    assert await sm.claim_task(popped)
+
+    real = sm.task_state.read_for_watch
+    stale = True
+
+    async def _read_before_the_other_creator(pipe: Any, task_id: ULID) -> Any:
+        nonlocal stale
+        found = await real(pipe, task_id)
+        if stale and found is not None:
+            stale = False
+            return None  # the row was not there yet when this create read it
+        return found
+
+    monkeypatch.setattr(sm.task_state, "read_for_watch", _read_before_the_other_creator)
+    again = task.model_copy(deep=True)
+    created = await sm.create_task(again, uow=sm._unit_of_work().requeue(again))
+
+    assert not stale  # the stale read was used
+    assert not created
+    stored = await sm.task_state.get_task(task.id)
+    assert stored is not None
+    assert stored.status == TaskStatus.STARTED
+    assert await sm.get_next_task(["default"], pop_timeout=0) is None
+
+
+@pytest.mark.asyncio
+async def test_a_create_with_a_requeue_of_the_same_task_applies(sm):
+    """The create's insert and the requeue's later save of the same row go in one transaction."""
+    task = _probe()
+    task.set_status(TaskStatus.SUBMITTED)  # as the DLQ resubmit of an orphan entry does
+    assert await sm.create_task(task, uow=sm._unit_of_work().requeue(task))
+
+    assert (await _get(sm, task.id)).status == TaskStatus.SUBMITTED
+    popped = await sm.get_next_task(["default"], pop_timeout=0)
+    assert popped is not None
+    assert popped.id == task.id

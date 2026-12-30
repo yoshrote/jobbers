@@ -14,7 +14,13 @@ from jobbers.models.task import Task
 from jobbers.models.task_config import TaskConfig
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
 from jobbers.models.task_status import TaskStatus
-from jobbers.runners.worker_proc import _load_task_module, _run_cancel_listener_supervised, main, run
+from jobbers.runners.worker_proc import (
+    _load_task_module,
+    _run_cancel_listener_supervised,
+    _shut_down,
+    main,
+    run,
+)
 
 # ── _load_task_module ─────────────────────────────────────────────────────────
 
@@ -316,3 +322,39 @@ def test_run_calls_shutdown_otel_even_on_failure():
         run()
 
     mock_shutdown.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_keeps_the_cancel_watchers_running_while_tasks_drain():
+    """
+    A CONTINUE task finishing during shutdown can still be cancelled.
+
+    Before, the cancel listener and poller were stopped before the running tasks' shutdown
+    policies applied, so a cancel for a task left to finish never reached it.
+    """
+    continue_task = Task(
+        id=ULID(), name="continue_task", version=1, queue="default", status=TaskStatus.STARTED
+    )
+    continue_task.task_config = TaskConfig(
+        name="continue_task", version=1, function=AsyncMock(), on_shutdown=TaskShutdownPolicy.CONTINUE
+    )
+    cancel_arrives = asyncio.Event()
+
+    async def _watcher() -> None:
+        await asyncio.sleep(0.05)
+        cancel_arrives.set()  # what the listener does when a cancel is broadcast
+        await asyncio.sleep(10)
+
+    async def _draining() -> None:
+        await asyncio.wait_for(cancel_arrives.wait(), timeout=2)
+
+    watcher = asyncio.create_task(_watcher())
+    running = asyncio.create_task(_draining())
+    generator = MagicMock()
+
+    await _shut_down(generator, {running: continue_task}, watcher)
+
+    assert running.done()
+    assert running.exception() is None, "the cancel never reached the draining task"
+    assert watcher.cancelled()
+    generator.stop.assert_called_once()

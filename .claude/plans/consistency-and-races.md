@@ -209,6 +209,7 @@ The aim is that a run's per-task cost stays flat as the run grows.
 | Rounds 5 and 6 | Lock order; cancel flag read outside the guard; membership after the commit; upsert creation; check-then-mark; SQLite savepoints | A fact read in a different step from the write | `e005fe5`, `548d426` |
 | Performance check, items 1–9 | Quadratic recount; full-history scans; per-record round trips; lost saga adds; lost cancel broadcasts | Per-task cost growing with run size; after-commit writes with no backstop | `8873903`, `974b96f` |
 | Complexity check, items 1–5 | A 2,785-line `StateManager`; a parser function at complexity 71; long `process` and worker `main` | Code that had not been split by concern | `e2ea484`, `8410645` |
+| Branch review | SQL create upserting; static config read strictly; one Cleaner failure ending the pass; a redo shielded after its claim; `endpoint` read as `end`; DAG cancels counted twice; watchers stopped before tasks drained | Each its own: a create that was not an insert, a read path that missed the lenient rule, an await before the guard it needed | after `25afef1` |
 
 ## Still open
 

@@ -866,12 +866,14 @@ class TaskProcessor:
         """
         logger.info("Task %s: redoing its post-processing; its function already succeeded.", task.id)
         fanout = _stored_to_fanout(task.pending_fanout)
+        # A redo is all post-processing: no user or DAG cancel interrupts it, as none
+        # interrupts a first attempt's (see process). Shielded before the claim, whose
+        # await would otherwise let a DAG cancel or a stored-cancel poll fire the handle
+        # (registered in run) and cancel the redo it starts.
+        self.state_manager.cancels.shield_from_user_cancel(task.id)
         self.mark_task_as_started(task)
         if not await self._claim(task):
             return task
-        # A redo is all post-processing: no user or DAG cancel interrupts it, as none
-        # interrupts a first attempt's (see process).
-        self.state_manager.cancels.shield_from_user_cancel(task.id)
         async with self._running(task, on_cancel=self._redo_shut_down) as attempt:
             try:
                 async with self._keeping_alive(task):
@@ -1231,7 +1233,7 @@ class TaskProcessor:
         fan-out's id); ``_close_in_scope`` submits it when the last instance has no
         pending work left, with the instances' terminals as its parents. It needs no
         wiring to the arms, so whatever an arm does at runtime -- route, fan out again,
-        fail over to an error handler -- the collector waits for all of it.
+        halt on a failure -- the collector waits for all of it.
 
         For a nested fan-out (the dispatcher is itself in an arm) the collector is also
         registered pending in the dispatcher's scope, which keeps the enclosing arm open

@@ -38,6 +38,18 @@ frozen_continuations_marked = meter.create_counter("frozen_continuations_marked"
 unclaimed_tasks_requeued = meter.create_counter("unclaimed_tasks_requeued", unit="1")
 saga_writes_redone = meter.create_counter("saga_writes_redone", unit="1")
 stale_cancellations_published = meter.create_counter("stale_cancellations_published", unit="1")
+
+
+class CleanerError(Exception):
+    """
+    Raised at the end of a Cleaner pass in which a check, or a repair of one candidate, failed.
+
+    Each failure was logged with its traceback when it happened, and every other check
+    and candidate still ran: one bad record does not stop the rest of the pass, and the
+    process still exits non-zero so the scheduler running it sees the failure.
+    """
+
+
 _T = TypeVar("_T")
 
 
@@ -112,22 +124,30 @@ class Cleaner:
         self.sm = sm
 
     async def run(self, options: CleanerOptions) -> None:
-        """Do one pass: the resets first, then every enabled repair and upkeep step, concurrently."""
+        """
+        Do one pass: the resets first, then every enabled repair and upkeep step, concurrently.
+
+        A step that fails is logged and the others still run; the pass then raises
+        ``CleanerError``.
+        """
         o = options
         now = dt.datetime.now(dt.UTC)
         queues = set(await self.sm.get_all_queues())
+        failed: list[str] = []
+
+        async def _step(name: str, op: Coroutine[Any, Any, object]) -> None:
+            try:
+                await op
+            except Exception:
+                logger.exception("Cleaner step %s failed; the rest of the pass carries on.", name)
+                failed.append(name)
 
         if o.report_stranded_scheduled:
-            for stranded in sorted(await self.stranded_scheduled_queues()):
-                logger.warning(
-                    "Queue %r was deleted but still holds scheduled tasks, which will never be "
-                    "dispatched; recreate the queue and add it to a role to release them.",
-                    stranded,
-                )
+            await _step("report_stranded_scheduled", self._report_stranded_scheduled())
         if o.cancel_queued_tasks:
-            await self.cancel_queued_tasks(queues)
+            await _step("cancel_queued_tasks", self.cancel_queued_tasks(queues))
         if o.clear_scheduled_and_dlq:
-            await self.clear_scheduled_and_dlq(queues, now)
+            await _step("clear_scheduled_and_dlq", self.clear_scheduled_and_dlq(queues, now))
 
         ops: list[Coroutine[Any, Any, object]] = []
         if o.drop_stale_indexes:
@@ -151,7 +171,17 @@ class Cleaner:
             ops.append(self._redo_saga_writes(now - o.saga_write_age))
         if o.stale_time:
             ops.append(self._mark_stalled_tasks(queues, o.stale_time, now))
-        await asyncio.gather(*ops)
+        await asyncio.gather(*(_step(op.__qualname__, op) for op in ops))
+        if failed:
+            raise CleanerError(f"Cleaner steps failed: {', '.join(sorted(failed))}; see the log for each.")
+
+    async def _report_stranded_scheduled(self) -> None:
+        for stranded in sorted(await self.stranded_scheduled_queues()):
+            logger.warning(
+                "Queue %r was deleted but still holds scheduled tasks, which will never be "
+                "dispatched; recreate the queue and add it to a role to release them.",
+                stranded,
+            )
 
     async def _mark_task_stale(self, task: Task, needs_dlq: bool, now: dt.datetime) -> bool:
         """
@@ -186,10 +216,30 @@ class Cleaner:
 
         *repair* makes the guarded write for one stored task (or recorded write) and returns
         it as written, or None if its guard lost (something else moved the task on first,
-        and that stands).
+        and that stands). A repair that raises is logged and the others still apply; the
+        check then raises ``CleanerError``, so a bad record shows as a failed pass rather
+        than stopping every repair queued behind it.
         """
-        written = await asyncio.gather(*(repair(t) for t in found))
-        return [t for t in written if t is not None]
+        items = list(found)
+        results = await asyncio.gather(*(repair(t) for t in items), return_exceptions=True)
+        written: list[_T] = []
+        errors = 0
+        for item, result in zip(items, results, strict=True):
+            if isinstance(result, BaseException):
+                if not isinstance(result, Exception):
+                    raise result  # a cancellation (or exit) is not a failed repair
+                errors += 1
+                logger.error(
+                    "Cleaner could not repair %s %s.",
+                    type(item).__name__,
+                    getattr(item, "id", None) or getattr(item, "task_id", None),
+                    exc_info=result,
+                )
+            elif result is not None:
+                written.append(result)
+        if errors:
+            raise CleanerError(f"{errors} of {len(items)} repairs failed")
+        return written
 
     async def _mark_stalled_tasks(self, queues: set[str], stale_time: dt.timedelta, now: dt.datetime) -> int:
         """
