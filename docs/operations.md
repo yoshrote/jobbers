@@ -191,6 +191,8 @@ jobbers_cleaner \
 
 Duration arguments (`--stale-time`, `--frozen-continuation-age`, `--unclaimed-task-age`, `--completed-task-age`, `--dlq-age`, `--rate-limit-age`) are in seconds. All arguments are optional.
 
+If a step fails, or one task's repair within a step does, the error is logged with its traceback and every other step and task is still processed; the command then exits with status 1. A record the Cleaner cannot handle therefore shows up as a failed cron run each time, without stopping the rest of the pass.
+
 | Argument | Description |
 | --- | --- |
 | `--stale-time <s>` | Mark tasks whose heartbeat is older than this as `stalled`. |

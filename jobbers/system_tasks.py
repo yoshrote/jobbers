@@ -22,6 +22,7 @@ from jobbers.models.dag import RouterPlaceholderParams
 from jobbers.models.router import RouterMode
 from jobbers.models.task_config import DeadLetterPolicy
 from jobbers.registry import register_task
+from jobbers.spawn_markers import router_choice_markers
 from jobbers.task_processor import (
     RouterError,
     TaskProcessor,
@@ -95,9 +96,16 @@ async def rerun_router(**params: Any) -> dict[str, Any]:
         logger.info("Router '%s' re-run on task %s declined to route.", spec.router, parent_id)
         return {"routed": None}
 
+    rerun_id = get_current_task().id
     submitted = await submit_router_choice(
-        state_manager, parent, spec, chosen, registrant=get_current_task().id
+        state_manager,
+        parent,
+        spec,
+        chosen,
+        registrant=rerun_id,
+        markers=router_choice_markers(spec, rerunning=rerun_id),
     )
+    # The only marker is this task's own record, which router_choice_markers leaves out.
     assert submitted is not None  # noqa: S101 -- no markers: only a marker stops a spawn
     logger.info(
         "Router '%s' re-run on task %s routed to %s (%s).",

@@ -190,6 +190,14 @@ class UnknownQueueError(TaskException):
     """
 
 
+def _redo_not_cancellable(task_id: ULID) -> TaskException:
+    """Build the refusal for cancelling a continuation redo: its function already completed."""
+    return TaskException(
+        f"Task {task_id}'s function has already completed and its post-processing is "
+        "being redone; it cannot be cancelled."
+    )
+
+
 class StateManager:
     """Coordinator for managing task state across the job store."""
 
@@ -806,40 +814,36 @@ class StateManager:
 
     async def request_task_cancellation(self, task_id: ULID) -> Task | None:
         """
-        Publish a cancellation request for a task.
+        Cancel a task: unstarted, take it off its queue or scheduler; running, ask its worker.
 
         Returns None if the task does not exist.
         Raises TaskException if the task status does not permit cancellation.
+
+        One decision, made from the stored task and made again from a fresh read whenever
+        the task moves on under it (a worker claims it, the scheduler queues it, it
+        finishes): every path is decided by the same rules, rather than a second copy of
+        them for "it moved on".
         """
         task = await self.task_state.get_task(task_id)
-        if task is None:
-            return None
-        match task.status:
-            case TaskStatus.SCHEDULED | TaskStatus.SUBMITTED:
-                cancelled, moved_on = await self._cancel_unstarted([task])
-                if cancelled:
-                    return cancelled[0]
-                if not moved_on:
-                    return None  # deleted while being cancelled
-                # A worker claimed it, or it finished, between the read and the cancel.
-                task = moved_on[0]
-                if task.status in _UNSTARTED_STATUSES:
-                    raise TaskException(f"Task {task_id} kept changing status; try the cancel again.")
-                if task.status != TaskStatus.STARTED:
+        for _ in range(_CANCEL_ATTEMPTS):
+            if task is None:
+                return None  # never existed, or deleted while being cancelled
+            match task.status:
+                case TaskStatus.SCHEDULED | TaskStatus.SUBMITTED:
+                    cancelled = await self._cancel_if_unstarted(task)
+                    if cancelled is not None:
+                        return cancelled
+                    task = await self.task_state.get_task(task_id)  # moved on: decide again
+                case TaskStatus.STARTED if task.continuation_pending:
+                    # A continuation redo: the function already completed, and a cancel
+                    # never interrupts post-processing (shield_from_user_cancel).
+                    raise _redo_not_cancellable(task_id)
+                case TaskStatus.STARTED:
+                    await self._cancel_running(task)
+                    return task
+                case _:
                     raise TaskException(f"Task has status '{task.status}' and cannot be cancelled.")
-                await self._cancel_running(task)
-            case TaskStatus.STARTED if task.continuation_pending:
-                # A continuation redo: the function already completed, and a cancel never
-                # interrupts post-processing (shield_from_user_cancel).
-                raise TaskException(
-                    f"Task {task_id}'s function has already completed and its post-processing is "
-                    "being redone; it cannot be cancelled."
-                )
-            case TaskStatus.STARTED:
-                await self._cancel_running(task)
-            case _:
-                raise TaskException(f"Task has status '{task.status}' and cannot be cancelled.")
-        return task
+        raise TaskException(f"Task {task_id} kept changing status; try the cancel again.")
 
     async def _cancel_running(self, task: Task) -> None:
         """
@@ -1312,16 +1316,16 @@ class StateManager:
         fanout: FanoutInit,
         arms: list[Task],
         ttl: int | None,
-        markers: Sequence[ULID] = (),
+        markers: Sequence[ULID],
     ) -> bool:
         """
         Record a fan-out and submit its arms, once: arm joins, the pre-saved collector, ``init_fanout``, the arms.
 
-        One ``spawn``: the collector's id is a marker, so a fan-out whose collector has a
-        record was dispatched (by this or another attempt of the same post-processing)
-        and nothing is written; otherwise the whole fan-out is written in one
-        transaction. *markers* adds others, such as a per-item router's id, under which a
-        placeholder means the fan-out was abandoned. Returns whether it dispatched.
+        One ``spawn`` guarded by *markers* (``fanout_markers``): the collector's id, so a
+        fan-out whose collector has a record was dispatched (by this or another attempt
+        of the same post-processing) and nothing is written, and a per-item router's id,
+        under which a placeholder means the fan-out was abandoned. Otherwise the whole
+        fan-out is written in one transaction. Returns whether it dispatched.
 
         The arms are registered in their scopes by ``init_fanout``, so ``spawn`` does not
         register them. In a run being cancelled the fan-out is still recorded, but its arms
@@ -1337,7 +1341,7 @@ class StateManager:
         spawned = await self.spawn(
             arms,
             register=False,
-            markers=[collector.id, *markers],
+            markers=markers,
             fan_ins=fan_ins,
             fan_in_ttl=ttl,
             extra=record_fanout,
@@ -1887,21 +1891,9 @@ class StateManager:
         run = await self.get_dag_run(dag_run_id)
         if run is None:
             if fallback_task is not None:
-                cfg = registry.get_task_config(fallback_task.name, fallback_task.version)
-                if cfg and cfg.cleanup_on and fallback_task.status in cfg.cleanup_on:
-                    await self.delete_task(fallback_task)
+                await self.delete_tasks_in_cleanup_on([fallback_task.id])
             return
-
-        sibling_tasks = await self.task_state.get_tasks_bulk(run.task_ids)
-        to_delete: list[Task] = []
-        for sibling in sibling_tasks:
-            if sibling is None:
-                continue
-            cfg = registry.get_task_config(sibling.name, sibling.version)
-            if cfg and cfg.cleanup_on and sibling.status in cfg.cleanup_on:
-                to_delete.append(sibling)
-        if to_delete:
-            await asyncio.gather(*(self.delete_task(t) for t in to_delete))
+        await self.delete_tasks_in_cleanup_on(run.task_ids)
 
     async def _finish_dag_run_if_terminal(self, task: Task, remaining: int) -> None:
         """
@@ -1921,9 +1913,20 @@ class StateManager:
             return
         await self.sweep_dag_run(task.dag_run_id, fallback_task=task)
 
-    async def delete_task(self, task: Task) -> None:
-        """Delete a task record and remove it from all indexes."""
-        await self.task_state.delete_task(task)
+    async def delete_tasks_in_cleanup_on(self, task_ids: Sequence[ULID]) -> list[Task]:
+        """
+        Delete each task whose stored status is in its task config's ``cleanup_on``; return those deleted.
+
+        Judged on the stored record under the delete's own guard (``delete_tasks_if``), so
+        a task that moved on since its caller looked (requeued by a resume or a DLQ
+        resubmit) is kept.
+        """
+
+        def deletable(stored: Task) -> bool:
+            cfg = registry.get_task_config(stored.name, stored.version)
+            return bool(cfg and cfg.cleanup_on and stored.status in cfg.cleanup_on)
+
+        return await self.task_state.delete_tasks_if(task_ids, deletable)
 
     async def refresh_task_heartbeat(self, task: Task) -> None:
         """Refresh a running task's heartbeat lease to now; a no-op once the lease is gone."""

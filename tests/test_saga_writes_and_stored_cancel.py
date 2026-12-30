@@ -40,7 +40,7 @@ from jobbers.adapters.sql import (
     SQLTaskSubmit,
 )
 from jobbers.cancellation import CancelReason
-from jobbers.cleaner import Cleaner, CleanerOptions
+from jobbers.cleaner import Cleaner, CleanerError, CleanerOptions
 from jobbers.models.saga import SagaWrite
 from jobbers.models.task import Task, TaskStatus
 from jobbers.models.task_config import DeadLetterPolicy
@@ -218,7 +218,7 @@ async def test_a_lost_dlq_add_is_redone_by_the_cleaner(sm, monkeypatch):
     await sm.task_state.update_task_heartbeat(task)
     _fail_once(monkeypatch, sm.dead_queue, "add_to_dlq")
 
-    with pytest.raises(ConnectionError):
+    with pytest.raises(CleanerError):
         await Cleaner(sm).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
     assert (await _stored(sm, task.id)).status == TaskStatus.STALLED
     assert await sm.dead_queue.get_by_ids([str(task.id)]) == []
@@ -376,3 +376,28 @@ async def test_a_worker_that_missed_the_broadcast_cancels_its_task(sm):
 
     assert (await _stored(sm, task.id)).status == TaskStatus.CANCELLED
     assert await sm.task_state.get_cancel_requests([task.id], []) == (set(), set())
+
+
+@pytest.mark.asyncio
+async def test_a_poll_counts_only_the_cancels_it_newly_signals(sm):
+    """
+    Two tasks of one cancelling run: one already signalled (its own request), one not.
+
+    Before, the run's cancel re-signalled the first and counted it again, so
+    ``stored_cancels_found`` overcounted.
+    """
+    dag_run_id, (root,) = await sm.submit_dag(
+        *parse_mermaid_dag('flowchart TD\n    A["work"] --> B["next"]'), name="t"
+    )
+    popped = await sm.task_submit.get_next_task({"default"})
+    popped.set_status(TaskStatus.STARTED)
+    assert await sm.claim_task(popped)
+    other = ULID()
+    with sm.cancels.cancel_event(popped.id, dag_run_id), sm.cancels.cancel_event(other, dag_run_id):
+        assert sm.cancels.signal_cancel(other)  # already signalled, e.g. by the broadcast
+        await sm.request_dag_cancellation(dag_run_id)
+
+        assert await sm.cancels.poll_stored_cancellations() == 1
+
+        assert sm.cancels._handles[popped.id].event.is_set()
+        assert sm.cancels.signal_cancel_dag(dag_run_id) == 0  # nothing left to signal

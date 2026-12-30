@@ -2,11 +2,12 @@ import asyncio
 import datetime as dt
 import os
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import pytest
 import pytest_asyncio
 from redis.exceptions import ResponseError
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from ulid import ULID
 
@@ -302,9 +303,12 @@ class DummyTaskState:
         self._store[task.id] = task
         return task
 
-    async def delete_task(self, task: Task) -> None:
-        self._store.pop(task.id, None)
-        self._heartbeats.pop(task.id, None)
+    async def delete_tasks_if(self, task_ids: list[ULID], deletable: Callable[[Task], bool]) -> list[Task]:
+        deleted = [t for t in (self._store.get(i) for i in task_ids) if t is not None and deletable(t)]
+        for task in deleted:
+            self._store.pop(task.id, None)
+            self._heartbeats.pop(task.id, None)
+        return deleted
 
     def __getattr__(self, name: str) -> object:
         raise NotImplementedError(f"DummyTaskState.{name} is not implemented")
@@ -942,8 +946,40 @@ def _sqlite_schema_template(tmp_path_factory):
     return path
 
 
+# Empties every table in one round trip, children first. DELETE, not TRUNCATE: a test
+# leaves a few rows, and TRUNCATE's per-table locks and file swaps cost about 270 ms a
+# test on Postgres against about 4 ms for this. No table has an auto-increment id to reset.
+_EMPTY_TABLES = (
+    "DO $$ BEGIN "
+    + " ".join(f'DELETE FROM "{t.name}";' for t in reversed(sql_schema.metadata.sorted_tables))
+    + " END $$"
+)
+
+
+@pytest.fixture(scope="session")
+def _test_sql_schema():
+    """
+    Rebuild the schema of ``JOBBERS_TEST_SQL_URL``'s database once per session; None without it.
+
+    Each test then empties the tables (``session_factory``) instead of dropping and
+    re-creating them, which cost tens of DDL statements a test on Postgres.
+    """
+    if not _TEST_SQL_URL:
+        return None
+
+    async def _build() -> None:
+        engine = create_sql_engine(_TEST_SQL_URL)
+        async with engine.begin() as conn:
+            await conn.run_sync(sql_schema.metadata.drop_all)
+        await run_migrations(engine)
+        await engine.dispose()
+
+    asyncio.run(_build())
+    return _TEST_SQL_URL
+
+
 @pytest_asyncio.fixture
-async def session_factory(tmp_path, _sqlite_schema_template):
+async def session_factory(tmp_path, _sqlite_schema_template, _test_sql_schema):
     """
     SQLite async_sessionmaker with schema applied, on a file of its own.
 
@@ -956,14 +992,13 @@ async def session_factory(tmp_path, _sqlite_schema_template):
     Set ``JOBBERS_TEST_SQL_URL`` to run every SQL test on another database instead, such as
     Postgres, whose row locks (``FOR UPDATE``) SQLite does not have: e.g.
     ``postgresql+asyncpg://jobbers:jobbers@localhost:5432/jobbers_test``. Every table in it
-    is dropped before each test.
+    is emptied before each test; the schema is built once per session (``_test_sql_schema``).
     """
-    if _TEST_SQL_URL:
-        # A database of its own (never a deployment's): rebuilt empty for each test.
-        engine = create_sql_engine(_TEST_SQL_URL)
+    if _test_sql_schema:
+        # A database of its own (never a deployment's): emptied for each test.
+        engine = create_sql_engine(_test_sql_schema)
         async with engine.begin() as conn:
-            await conn.run_sync(sql_schema.metadata.drop_all)
-        await run_migrations(engine)
+            await conn.execute(text(_EMPTY_TABLES))
     else:
         # A copy of the session's template, so each test still has a file of its own.
         db_file = tmp_path / "jobbers.db"

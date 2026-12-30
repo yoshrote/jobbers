@@ -6,6 +6,7 @@ bump_refresh_tag(), and poll_refresh_signal() including the lazy subscription ca
 """
 
 import asyncio
+import random
 
 import pytest
 import pytest_asyncio
@@ -203,3 +204,30 @@ async def test_poll_refresh_signal_creates_separate_subscriptions_per_role(redis
     await notif.poll_refresh_signal("role_a")
     await notif.poll_refresh_signal("role_b")
     assert notif._pubsubs["role_a"] is not notif._pubsubs["role_b"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_landing_in_the_drain_is_not_lost(redis):
+    """
+    A cancel while poll_refresh_signal drains its channel reaches the caller.
+
+    The drain's reads are polled (it must not block), and on Python 3.11 a
+    cancel landing inside a polled read can come back as its expired timeout,
+    which redis-py reports as "no message". The loop below does nothing but
+    poll, so a lost cancel would keep it running.
+    """
+    rng = random.Random(0)
+    notifications = RedisRoutingNotifications(redis)
+    await notifications.poll_refresh_signal("default")  # subscribe first
+
+    async def poll_forever() -> None:
+        while True:
+            await notifications.poll_refresh_signal("default")
+
+    for attempt in range(60):
+        poller = asyncio.create_task(poll_forever())
+        await asyncio.sleep(rng.uniform(0.0, 0.03))
+        poller.cancel()
+        done, _ = await asyncio.wait({poller}, timeout=2.0)
+        assert done, f"cancel {attempt} was lost: the poller kept running"
+        assert poller.cancelled()

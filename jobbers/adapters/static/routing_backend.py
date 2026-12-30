@@ -26,15 +26,23 @@ def _load_file(path: str) -> dict[str, Any]:
 
 
 def _parse_queues(raw: list[dict[str, Any]]) -> list[QueueConfig]:
+    """
+    Read the config file's queues as stored configs: a name or rate limit the current rules reject warns, not fails.
+
+    A file written before a rule (a hyphenated name, a partial rate limit) would otherwise
+    stop every runner at startup; see ``QueueConfig.from_stored``.
+    """
     return [
-        QueueConfig(
-            name=q["name"],
-            max_concurrent=q.get("max_concurrent"),
-            rate_numerator=q.get("rate_numerator"),
-            rate_denominator=q.get("rate_denominator"),
-            rate_period=RatePeriod(q["rate_period"]) if q.get("rate_period") else None,
-            paused=bool(q.get("paused", False)),
-            priority=int(q.get("priority", 0)),
+        QueueConfig.from_stored(
+            {
+                "name": q["name"],
+                "max_concurrent": q.get("max_concurrent"),
+                "rate_numerator": q.get("rate_numerator"),
+                "rate_denominator": q.get("rate_denominator"),
+                "rate_period": RatePeriod(q["rate_period"]) if q.get("rate_period") else None,
+                "paused": bool(q.get("paused", False)),
+                "priority": int(q.get("priority", 0)),
+            }
         )
         for q in raw
     ]

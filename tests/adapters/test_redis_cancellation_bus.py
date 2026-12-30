@@ -8,6 +8,7 @@ payloads being logged and skipped rather than raised.
 
 import asyncio
 import contextlib
+import random
 
 import pytest
 from ulid import ULID
@@ -137,3 +138,25 @@ async def test_listen_cancellations_can_be_cancelled_cleanly(redis):
     listener.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await listener
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_listener_always_stops(redis):
+    """
+    A cancel at any moment stops the listener; none is lost.
+
+    The listener once polled with a zero-timeout read, and on Python 3.11 a
+    cancel landing inside that read could come back as its expired timeout,
+    which redis-py reports as "no message": about one cancel in twenty was
+    lost and the listener polled on forever. Each try cancels at a random
+    point and fails if the listener has not stopped within two seconds.
+    """
+    rng = random.Random(0)
+    bus = RedisCancellationBus(redis)
+    for attempt in range(60):
+        listener = asyncio.create_task(_next_message(bus))
+        await asyncio.sleep(rng.uniform(0.0, 0.03))
+        listener.cancel()
+        done, _ = await asyncio.wait({listener}, timeout=2.0)
+        assert done, f"cancel {attempt} was lost: the listener kept running"
+        assert listener.cancelled()

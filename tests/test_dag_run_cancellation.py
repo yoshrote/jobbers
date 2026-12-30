@@ -24,8 +24,10 @@ from typing import Any
 import pytest
 from ulid import ULID
 
+from jobbers.context import get_current_task
 from jobbers.models.dag import DAGNode, DagRunStatus
 from jobbers.models.task import Task, TaskStatus
+from jobbers.registry import register_task
 from jobbers.task_processor import TaskProcessor
 from jobbers.utils.mermaid_dag import parse_mermaid_dag
 from tests._dag_harness import (
@@ -472,3 +474,124 @@ async def test_a_retry_outside_a_cancel_is_unchanged(sm):
     stored = await sm.task_state.get_task(task.id)
     assert stored is not None
     assert stored.status == TaskStatus.SUBMITTED
+
+
+# ── a user cancel that loses the race to the task's own outcome ─────────────────────
+
+LATE = 'flowchart TD\n    A["late"] --> B["second"]\n'
+
+
+def _register_late(sm) -> None:
+    """Register ``late``, whose cancel is signalled in the same step as it returns: too late to stop it."""
+
+    @register_task(name="late", version=0)
+    async def late(**kwargs: Any) -> dict[str, Any]:
+        sm.cancels.signal_cancel(get_current_task().id)
+        return {}  # no await after the signal: the monitor first runs with the task shielded
+
+
+@pytest.mark.asyncio
+async def test_a_user_cancel_losing_to_the_tasks_completion_cancels_its_run(sm):
+    """
+    The task stays COMPLETED and finishes its post-processing; its run is cancelled instead.
+
+    Before, a losing cancel marked the attempt's outcome lost (so post-processing was
+    skipped, leaving the task pending in its run) and cancelled the task partway through
+    it; its write also shared the task object the attempt was saving COMPLETED.
+    """
+    _register_late(sm)
+    dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(LATE), name="t")
+
+    await TaskProcessor(sm).run(await _get(sm, a.id))
+
+    stored = await _get(sm, a.id)
+    assert stored.status == TaskStatus.COMPLETED
+    assert stored.continuation_pending is False  # post-processing finished and closed it
+    (b,) = await _named(sm, dag_run_id, "second")
+    assert b.status == TaskStatus.CANCELLED  # nothing further in the run starts
+    assert CALLS.get("second", 0) == 0
+    detail = await sm.get_dag_run(dag_run_id)
+    assert detail is not None
+    assert detail.status == DagRunStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_a_user_cancel_in_the_functions_last_await_stops_it(sm):
+    """
+    A cancel the monitor sees while the function is still awaiting stops the task, however late in it.
+
+    The monitor stops the attempt in the same step it checks the shield, and the attempt
+    writes the cancel itself, so the task's own outcome can no longer win that race.
+    """
+
+    @register_task(name="late", version=0)
+    async def late(**kwargs: Any) -> dict[str, Any]:
+        sm.cancels.signal_cancel(get_current_task().id)
+        await asyncio.sleep(0)  # the monitor runs here, with the function not yet returned
+        return {}  # pragma: no cover
+
+    dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(LATE), name="t")
+    await TaskProcessor(sm).run(await _get(sm, a.id))
+
+    assert (await _get(sm, a.id)).status == TaskStatus.CANCELLED
+    assert await _named(sm, dag_run_id, "second") == []
+    assert not await sm.is_dag_run_cancelling(dag_run_id)
+
+
+@pytest.mark.asyncio
+async def test_a_user_cancel_during_post_processing_cancels_the_run(sm, monkeypatch):
+    """A cancel that reaches the worker after the function returned (shielded) cancels the run too."""
+    dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(ONE), name="t")
+    original = sm.submit_in_scope
+
+    async def _cancel_first(*args: Any, **kwargs: Any) -> Any:
+        sm.cancels.signal_cancel(a.id)  # the task's own cancel, broadcast while it post-processes
+        for _ in range(100):
+            if await sm.is_dag_run_cancelling(dag_run_id):
+                break
+            await asyncio.sleep(0.01)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(sm, "submit_in_scope", _cancel_first)
+    await TaskProcessor(sm).run(await _get(sm, a.id))
+
+    stored = await _get(sm, a.id)
+    assert stored.status == TaskStatus.COMPLETED
+    assert stored.continuation_pending is False
+    (b,) = await _named(sm, dag_run_id, "second")
+    assert b.status == TaskStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_a_user_cancel_losing_the_race_outside_a_dag_is_ignored(sm, monkeypatch):
+    """A standalone task that completed first stays COMPLETED, and nothing else is cancelled."""
+    _register_late(sm)
+    task = Task(id=ULID(), name="late", version=0, queue="default")
+    await sm.submit_task(task)
+    processor = TaskProcessor(sm)
+
+    async def _no_run_cancel(dag_run_id: ULID) -> None:
+        raise AssertionError("a task outside a DAG has no run to cancel")
+
+    monkeypatch.setattr(sm, "request_dag_cancellation", _no_run_cancel)
+    await processor.run(await _get(sm, task.id))
+
+    assert (await _get(sm, task.id)).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_user_cancel_that_wins_cancels_only_its_task(sm):
+    """Unchanged: a cancel saved while the function runs stops that task, and the run is not cancelled."""
+
+    @register_task(name="late", version=0)
+    async def late(**kwargs: Any) -> dict[str, Any]:
+        sm.cancels.signal_cancel(get_current_task().id)
+        await asyncio.sleep(10)  # still running when the cancel is written
+        return {}  # pragma: no cover
+
+    dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(LATE), name="t")
+    await TaskProcessor(sm).run(await _get(sm, a.id))
+
+    assert (await _get(sm, a.id)).status == TaskStatus.CANCELLED
+    assert await _named(sm, dag_run_id, "second") == []
+    assert not await sm.is_dag_run_cancelling(dag_run_id)

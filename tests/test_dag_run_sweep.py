@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from jobbers.adapters.sql.task_state import SQLTaskState
 from jobbers.cleaner import Cleaner, CleanerOptions
 from jobbers.models.task import TaskStatus
 from jobbers.registry import register_task
@@ -20,6 +21,7 @@ from jobbers.utils.mermaid_dag import parse_mermaid_dag
 from tests._dag_harness import (
     FANOUT,
     FIRST_CALL,
+    ONE,
     RESULTS,
     _by_name,
     _get,
@@ -85,3 +87,43 @@ async def test_the_in_progress_sweep_removes_a_deleted_scheduled_tasks_scheduler
     assert "default" not in await sm.task_scheduler.scheduled_queues(), (
         "the scheduler entry outlived its task"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_resume_landing_after_the_sweeps_read_keeps_the_run(sm, monkeypatch):
+    """
+    The sweep decides again under its guard: a run resumed after it was judged stale is kept.
+
+    Before, the Redis sweep deleted from a read taken outside any WATCH, and the SQL one
+    read statuses without locking them, so the resume's requeued tasks were deleted with
+    the run while the resume reported them resumed.
+    """
+    FIRST_CALL["first"] = "fail"
+    dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(ONE), name="t")
+    assert (await _run(sm, a.id)).status == TaskStatus.FAILED
+    later = dt.datetime.now(dt.UTC) + dt.timedelta(days=1)
+    resumed: list[Any] = []
+
+    if isinstance(sm.task_state, SQLTaskState):
+        # One transaction reads and deletes; the resume is serialised before it here,
+        # and the row locks (test_sql_lock_order) keep Postgres from interleaving them.
+        resumed.extend((await sm.resume_dag_run(dag_run_id)).resumed_task_ids)
+    else:
+        real = sm.task_state.read_many_for_watch
+
+        async def _resume_after_the_read(pipe: Any, task_ids: Any) -> Any:
+            read = await real(pipe, task_ids)
+            if not resumed:
+                resumed.extend((await sm.resume_dag_run(dag_run_id)).resumed_task_ids)
+            return read
+
+        monkeypatch.setattr(sm.task_state, "read_many_for_watch", _resume_after_the_read)
+
+    await sm.task_state.clean_dag_runs(later, dt.timedelta(hours=1))
+
+    assert resumed == [a.id]
+    assert await sm.task_state.get_dag_run(dag_run_id) is not None
+    assert (await _get(sm, a.id)).status == TaskStatus.SUBMITTED
+    popped = await sm.task_submit.get_next_task(["default"])
+    assert popped is not None
+    assert popped.id == a.id

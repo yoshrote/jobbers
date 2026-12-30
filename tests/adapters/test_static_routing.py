@@ -171,3 +171,27 @@ async def test_from_file_yaml(tmp_path):
     assert await b.get_queue_config("yaml_q") is not None
     assert (await b.get_queue_config("yaml_q")).max_concurrent == 5
     assert await b.get_queues("yaml_role") == {"yaml_q"}
+
+
+def test_from_file_reads_a_queue_the_current_rules_reject(tmp_path, caplog):
+    """
+    A config file written before a queue rule warns instead of stopping every runner at startup.
+
+    Before, ``_parse_queues`` built each queue with the strict ``QueueConfig`` validators.
+    """
+    data = {
+        "queues": [
+            {"name": "legacy-queue", "max_concurrent": 2},
+            {"name": "half_limited", "rate_numerator": 5},
+        ],
+        "roles": {"r": ["legacy-queue", "half_limited"]},
+    }
+    p = tmp_path / "config.json"
+    p.write_text(json.dumps(data))
+
+    b = StaticRoutingBackend.from_file(str(p))
+
+    assert {q.name for q in b._queues.values()} == {"legacy-queue", "half_limited"}
+    assert not b._queues["half_limited"].is_rate_limited()
+    assert "legacy-queue" in caplog.text
+    assert "half_limited" in caplog.text

@@ -244,17 +244,11 @@ _LEGACY_FANOUT_RE = re.compile(r'-->>|--"[^"]*">>')
 # Strip :::classname suffixes that remain after node-label removal.
 _CLASS_SUFFIX_RE = re.compile(r":::\w+")
 
-# Lines that carry no node or edge information.
-_SKIP_PREFIXES = (
-    "flowchart",
-    "graph ",
-    "subgraph",
-    "end",
-    "classDef",
-    "classRef",
-    "%%",
-    "style ",
-    "linkStyle ",
+# Lines that carry no node or edge information: a comment, or a statement opened by one
+# of these keywords as a whole word, so a node whose id merely starts with one
+# (``endpoint --> B``, ``styled --> B``) is still read.
+_SKIP_LINE_RE = re.compile(
+    r"%%|(?:flowchart|graph|subgraph|end|classDef|classRef|style|linkStyle)(?=[\s;]|$)"
 )
 
 # ── Status → CSS class ─────────────────────────────────────────────────────────
@@ -537,7 +531,7 @@ def _lex_mermaid(text: str) -> LexedDiagram:
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
-        if not line or any(line.startswith(p) for p in _SKIP_PREFIXES):
+        if not line or _SKIP_LINE_RE.match(line):
             continue
         # Extract task node labels first, then strip their definitions before
         # scanning for routers. A task label may legitimately carry a reserved

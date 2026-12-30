@@ -8,6 +8,8 @@ so the tests record the order the locking reads are issued in.
 
 from __future__ import annotations
 
+import datetime as dt
+
 import pytest
 from sqlalchemy import event
 
@@ -81,3 +83,15 @@ async def test_a_status_change_locks_its_task_row_before_the_run_row(state_manag
 
     assert locks[:1] == ["tasks"], locks
     assert "dag_runs" in locks
+
+
+@pytest.mark.asyncio
+async def test_the_run_sweep_locks_its_task_rows(state_manager_sql, monkeypatch):
+    """The sweep locks the aged runs' task rows before it reads their statuses, so a resume cannot slip between."""
+    sm = state_manager_sql
+    dag_run_id, _ = await sm.submit_dag(DAGNode("probe"), name="t")
+    locks = _record_locks(sm.task_state, monkeypatch)
+
+    await sm.task_state.clean_dag_runs(dt.datetime.now(dt.UTC) + dt.timedelta(days=1), dt.timedelta(hours=1))
+
+    assert locks[:1] == ["tasks"], locks

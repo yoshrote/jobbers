@@ -14,8 +14,10 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from jobbers.models.dag import DagRunStatus
 from jobbers.models.task import TaskStatus
-from jobbers.registry import register_router
+from jobbers.registry import _router_function_map, register_router
+from jobbers.task_processor import TaskProcessor
 from jobbers.utils.mermaid_dag import parse_mermaid_dag
 from tests._dag_harness import (
     RESULTS,
@@ -139,3 +141,27 @@ async def test_rerunning_a_nested_per_item_router_twice_keeps_its_fanout_as_its_
 
     (outer,) = (await _by_name(sm, dag_run_id))["first"]
     assert outer.parent_ids == [collect.id]
+
+
+@pytest.mark.asyncio
+async def test_a_redo_whose_router_fails_writes_no_placeholder_beside_its_choice(sm):
+    """
+    Another attempt already routed: a failing router in the redo leaves the submitted choice alone.
+
+    Before, the placeholder checked no candidate ids, so a redo on a worker without the
+    router registered wrote a FAILED placeholder (and DLQ entry) beside a running choice.
+    """
+    register_router(name="route_it", version=0)(lambda results: "fast")
+    dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(SIMPLE_ROUTER), name="t")
+    parent = await _run(sm, a.id)
+    (fast,) = (await _by_name(sm, dag_run_id))["fast"]
+    router_id = parent.dag_callbacks[0].router.id  # type: ignore[union-attr]
+
+    _router_function_map.pop(("route_it", 0))  # a worker without the router redoes it
+    await TaskProcessor(sm).post_process(parent)
+
+    assert await sm.task_state.get_task(router_id) is None
+    assert (await _get(sm, fast.id)).status == TaskStatus.SUBMITTED
+    detail = await sm.get_dag_run(dag_run_id)
+    assert detail is not None
+    assert detail.status == DagRunStatus.RUNNING  # no failure recorded for the router

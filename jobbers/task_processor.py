@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Annotated, Any, get_args, get_origin, get_type_hints
@@ -36,6 +36,12 @@ from jobbers.models.task import Task
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
 from jobbers.models.task_status import TaskStatus
 from jobbers.registry import get_router_config, get_task_config
+from jobbers.spawn_markers import (
+    fanout_markers,
+    fanout_placeholder_markers,
+    router_choice_markers,
+    router_placeholder_markers,
+)
 from jobbers.state_manager import StateManager
 from jobbers.utils.di import DependencyResolver
 from jobbers.utils.di import Depends as _Depends
@@ -270,7 +276,7 @@ async def submit_router_choice(
     chosen: DAGTaskSpec,
     *,
     registrant: ULID,
-    markers: Sequence[ULID] = (),
+    markers: Sequence[ULID],
 ) -> Task | None:
     """
     Submit the candidate a router picked, initialising any fan-ins inside that branch.
@@ -287,9 +293,9 @@ async def submit_router_choice(
     earlier run of the rerun task) is left alone, and so are the joins inside its branch,
     which are initialised in the same transaction as the choice and only when it is
     created: re-initialising them would reset their counts under tasks already running.
-    *markers* (the inline path passes the router's id) stop the spawn when one has a
-    record: a router a placeholder stands for is that placeholder's to retry. Returns the
-    task, or None if a marker stopped it.
+    *markers* (``router_choice_markers``) stop the spawn when one has a record: a router
+    a placeholder stands for is that placeholder's to retry. Returns the task, or None if
+    a marker stopped it.
     """
     task = parent._build_callback_task(chosen, [parent.id])
     # Fan-in sets inside the chosen branch are initialised with the choice rather than at
@@ -417,19 +423,22 @@ class TaskProcessor:
         self._attempts: dict[ULID, _Attempt] = {}
 
     async def run(self, task: Task) -> None:
+        """
+        Run one attempt of *task* beside its cancellation monitor.
+
+        Only the attempt writes the task. The monitor decides: it stops the attempt (a
+        user cancel while the function runs, or the Cleaner's STALLED), and the attempt
+        then writes what that means (``_running``); or, for a user cancel that came too
+        late, it cancels the task's DAG run in a task of its own, which the attempt's end
+        does not cut off. The monitor is cancelled when the attempt ends.
+        """
         with self.state_manager.cancels.cancel_event(task.id, task.dag_run_id):
-            try:
-                async with asyncio.TaskGroup() as tg:
-                    process_task = tg.create_task(self.process(task))
-                    monitor_task = tg.create_task(self.monitor_task_cancellation(task))
-                    monitor_task.add_done_callback(lambda t: process_task.cancel())
-                    process_task.add_done_callback(lambda t: monitor_task.cancel())
-            except ExceptionGroup as eg:
-                for exc in eg.exceptions:
-                    # Treat UserCancellationError/StaleTaskCancelledError as normal control
-                    # flow signals to exit the TaskGroup; re-raise any other exceptions.
-                    if not isinstance(exc, (UserCancellationError, StaleTaskCancelledError)):
-                        raise  # Re-raise to exit the TaskGroup in run()
+            async with asyncio.TaskGroup() as tg:
+                process_task = tg.create_task(self.process(task))
+                monitor_task = tg.create_task(
+                    self.monitor_task_cancellation(task, stop=process_task.cancel, background=tg.create_task)
+                )
+                process_task.add_done_callback(lambda t: monitor_task.cancel())
 
     @asynccontextmanager
     async def _running(
@@ -443,10 +452,12 @@ class TaskProcessor:
         - the task counts against its queue's ``max_concurrent`` (``task_in_registry``);
         - it has a heartbeat lease, which is what lets the Cleaner find it if the worker
           dies (created in the claim's own transaction: ``StateManager.claim_task``);
-        - a cancellation is handled here, once: a user cancel (the monitor already saved
-          ``CANCELLED``) and a stale cancel (the Cleaner already saved ``STALLED``) need no
-          write; any other is a shutdown, handed to *on_cancel*, and reported in
-          ``_Attempt.cancelled`` for the caller to re-raise after its own bookkeeping;
+        - a cancellation is handled here, once, and this is the only place it is written:
+          a user cancel the monitor stopped the attempt for (``stopped_for_user``) is saved
+          ``CANCELLED``, compare-and-set on ``STARTED``; a stale cancel (the Cleaner already
+          saved ``STALLED``) marks the outcome lost and writes nothing; any other is a
+          shutdown, handed to *on_cancel*, and reported in ``_Attempt.cancelled`` for the
+          caller to re-raise after its own bookkeeping;
         - the lease ends with the write that takes the task out of ``STARTED``, in that
           write's transaction (``StateManager.transition``). An attempt that ends
           ``STARTED`` (a shutdown under the CONTINUE policy) or whose outcome write
@@ -459,10 +470,11 @@ class TaskProcessor:
                 try:
                     yield attempt
                 except asyncio.CancelledError as exc:
-                    if task.status == TaskStatus.CANCELLED:
-                        pass  # user cancellation: the monitor saved CANCELLED
-                    elif self.state_manager.cancels.cancel_reason(task.id) == CancelReason.STALE:
-                        pass  # the Cleaner already marked this task STALLED; nothing to persist
+                    cancels = self.state_manager.cancels
+                    if cancels.stopped_for_user(task.id):
+                        await self.handle_user_cancelled_task(task)  # marks the attempt lost if it lost
+                    elif cancels.cancel_reason(task.id) == CancelReason.STALE:
+                        attempt.outcome_lost = True  # the Cleaner's STALLED stands; nothing to persist
                     else:
                         attempt.cancelled = exc
                         await on_cancel(task)
@@ -603,15 +615,65 @@ class TaskProcessor:
 
         return task
 
-    async def monitor_task_cancellation(self, task: Task) -> None:
-        """Monitor for task cancellation and handle it."""
+    async def monitor_task_cancellation(
+        self,
+        task: Task,
+        *,
+        stop: Callable[[], object] | None = None,
+        background: Callable[[Coroutine[Any, Any, None]], object] | None = None,
+    ) -> None:
+        """
+        Watch for a cancel of *task* while it runs, and decide what it does; never write the task.
+
+        - A user cancel while the function still runs stops the attempt: recorded with
+          ``CancelRegistry.stop_for_user`` and *stop* called in the same step, and the
+          attempt writes ``CANCELLED`` itself (``_running``).
+        - A user cancel that comes too late (the function is done: shielded) leaves the
+          task's outcome as it ran and its post-processing untouched. If the task belongs
+          to a DAG run, its run is cancelled instead, so nothing the task goes on to spawn
+          starts; outside a DAG it is ignored. That runs through *background* (a task of
+          ``run``'s group), so the attempt's end cannot cut it off, and the monitor goes
+          on watching, since a STALE cancel still applies.
+        - A STALE cancel (the Cleaner marked the task STALLED) stops the attempt, which
+          writes nothing.
+        """
+        cancels = self.state_manager.cancels
+        while True:
+            try:
+                await cancels.monitor_task_cancellation(task.id)
+                return  # nothing to watch
+            except StaleTaskCancelledError:
+                if stop is not None:
+                    stop()
+                return
+            except UserCancellationError:
+                if cancels.stop_for_user(task.id):
+                    if stop is not None:
+                        stop()
+                    return
+                late = self._cancel_lost_the_race(task)
+                if background is not None:
+                    background(late)
+                else:
+                    await late
+
+    async def _cancel_lost_the_race(self, task: Task) -> None:
+        """Handle a user cancel that came after *task*'s function finished: cancel its DAG run, if any."""
+        if task.dag_run_id is None:
+            logger.info("Task %s: ignoring a cancel that arrived after its function finished.", task.id)
+            return
+        logger.info(
+            "Task %s: a cancel arrived after its function finished; cancelling its DAG run %s instead.",
+            task.id,
+            task.dag_run_id,
+        )
         try:
-            await self.state_manager.cancels.monitor_task_cancellation(task.id)
-        except StaleTaskCancelledError:
-            raise  # nothing to persist -- the cleaner's STALLED write is already authoritative
-        except UserCancellationError:
-            await self.handle_user_cancelled_task(task)
-            raise  # Re-raise to exit the TaskGroup in run()
+            await self.state_manager.request_dag_cancellation(task.dag_run_id)
+        except Exception:
+            # Best effort: the task's own post-processing must not be stopped by this.
+            logger.exception(
+                "Could not cancel DAG run %s after a late cancel of task %s.", task.dag_run_id, task.id
+            )
 
     async def _maybe_cleanup(self, task: Task) -> None:
         """
@@ -634,7 +696,7 @@ class TaskProcessor:
         if task.task_config is None or not task.task_config.cleanup_on:
             return
         if task.status in task.task_config.cleanup_on:
-            await self.state_manager.delete_task(task)
+            await self.state_manager.delete_tasks_in_cleanup_on([task.id])
 
     async def _call_task_function(self, task: Task) -> dict[Any, Any] | TaskResult | None:
         """
@@ -866,12 +928,14 @@ class TaskProcessor:
         """
         logger.info("Task %s: redoing its post-processing; its function already succeeded.", task.id)
         fanout = _stored_to_fanout(task.pending_fanout)
+        # A redo is all post-processing: no user or DAG cancel interrupts it, as none
+        # interrupts a first attempt's (see process). Shielded before the claim, whose
+        # await would otherwise let a DAG cancel or a stored-cancel poll fire the handle
+        # (registered in run) and cancel the redo it starts.
+        self.state_manager.cancels.shield_from_user_cancel(task.id)
         self.mark_task_as_started(task)
         if not await self._claim(task):
             return task
-        # A redo is all post-processing: no user or DAG cancel interrupts it, as none
-        # interrupts a first attempt's (see process).
-        self.state_manager.cancels.shield_from_user_cancel(task.id)
         async with self._running(task, on_cancel=self._redo_shut_down) as attempt:
             try:
                 async with self._keeping_alive(task):
@@ -1023,7 +1087,12 @@ class TaskProcessor:
             return False
         try:
             submitted = await submit_router_choice(
-                self.state_manager, parent, cb.router, chosen, registrant=parent.id, markers=[cb.router.id]
+                self.state_manager,
+                parent,
+                cb.router,
+                chosen,
+                registrant=parent.id,
+                markers=router_choice_markers(cb.router),
             )
         except RouterError as exc:
             return exc
@@ -1047,11 +1116,18 @@ class TaskProcessor:
 
         It does not touch the parent's join obligations: those belong to the parent and are
         discharged when it completes, whatever the router does.
+
+        Every candidate's id is a marker: a choice keeps its candidate's id, so a candidate
+        with a record means another attempt of this post-processing routed successfully
+        (a redo whose router now fails, say on a worker without it registered), and no
+        placeholder is written beside the work that choice already started.
         """
         placeholder = build_router_placeholder(
             parent, cb.router, exc, parent_is_terminal_on_decline=parent_is_terminal_on_decline
         )
-        if await self._record_halt_placeholder(parent, placeholder):
+        if await self._record_halt_placeholder(
+            parent, placeholder, markers=router_placeholder_markers(cb.router)
+        ):
             router_failures.add(
                 1, {"router": cb.router.router, "reason": exc.reason, "mode": RouterMode.SIMPLE}
             )
@@ -1060,7 +1136,7 @@ class TaskProcessor:
             )
 
     async def _record_halt_placeholder(
-        self, parent: Task, placeholder: Task, *, markers: Sequence[ULID] = ()
+        self, parent: Task, placeholder: Task, *, markers: Sequence[ULID]
     ) -> bool:
         """
         Write a FAILED placeholder, pending in the parent's arm scope if it has one; return whether it was written.
@@ -1108,7 +1184,6 @@ class TaskProcessor:
         or abandoned (a placeholder exists under the per-item router's id, unless this is
         that placeholder re-driving it), both checked in the dispatch's own transaction.
         """
-        abandoned = [cb.arm_router.id] if cb.arm_router is not None and cb.arm_router.id != registrant else []
         items = parent.results.get(FANOUT_ITEMS_KEY)
         if not isinstance(items, list):
             logger.warning(
@@ -1155,7 +1230,12 @@ class TaskProcessor:
         # initialised, and the join never fired.
         collector_node = _spec_to_dag_node(cb.collector)
         await self._dispatch_fanout(
-            parent, arms, collector_node, cb.fan_in_ttl, registrant=registrant, markers=abandoned
+            parent,
+            arms,
+            collector_node,
+            cb.fan_in_ttl,
+            registrant=registrant,
+            markers=fanout_markers(cb.collector.id, cb.arm_router, rerunning=registrant),
         )
 
     async def _handle_per_item_router_failure(
@@ -1180,8 +1260,9 @@ class TaskProcessor:
         placeholder = build_router_placeholder(
             parent, cb.arm_router, exc, parent_is_terminal_on_decline=False, fanout_callback=cb
         )
-        # The collector's id is a marker: a fan-out another attempt dispatched is not abandoned.
-        if await self._record_halt_placeholder(parent, placeholder, markers=[cb.collector.id]):
+        if await self._record_halt_placeholder(
+            parent, placeholder, markers=fanout_placeholder_markers(cb.collector.id)
+        ):
             router_failures.add(
                 1,
                 {"router": cb.arm_router.router, "reason": exc.reason, "mode": RouterMode.PER_ITEM},
@@ -1211,6 +1292,7 @@ class TaskProcessor:
             fanout.collector,
             fanout.fan_in_ttl,
             registrant=None,
+            markers=fanout_markers(fanout.collector.id),
         )
 
     async def _dispatch_fanout(
@@ -1221,7 +1303,7 @@ class TaskProcessor:
         ttl: int | None,
         *,
         registrant: ULID | None,
-        markers: Sequence[ULID] = (),
+        markers: Sequence[ULID],
     ) -> None:
         """
         Dispatch a fan-out: one arm instance (scope) per arm, and the collector waiting on them.
@@ -1231,7 +1313,7 @@ class TaskProcessor:
         fan-out's id); ``_close_in_scope`` submits it when the last instance has no
         pending work left, with the instances' terminals as its parents. It needs no
         wiring to the arms, so whatever an arm does at runtime -- route, fan out again,
-        fail over to an error handler -- the collector waits for all of it.
+        halt on a failure -- the collector waits for all of it.
 
         For a nested fan-out (the dispatcher is itself in an arm) the collector is also
         registered pending in the dispatcher's scope, which keeps the enclosing arm open

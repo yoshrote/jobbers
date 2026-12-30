@@ -311,8 +311,9 @@ async def _register_dag_run(session: AsyncSession, task: Task) -> None:
             await sp.rollback()
             already_member = True
     if already_member:
-        # A task resubmitted after it closed -- an error handler re-fired by a second
-        # failure of its source -- is pending again, as on Redis.
+        # A task registered again after it closed is pending again, as on Redis's SADD
+        # into the pending set: registering is idempotent, and never leaves a task both
+        # pending and closed.
         await session.execute(
             update(dag_run_pending)
             .where(dag_run_pending.c.dag_run_id == dag_run_id_str, dag_run_pending.c.task_id == task_id_str)
@@ -478,9 +479,9 @@ class SQLTaskState:
         """
         Insert a fan-in's predecessors, resetting any already there to not-completed.
 
-        Re-initialising a set starts it over, as Redis's HSET does: an error handler fired a
-        second time re-initialises the joins on its path, and rows left completed by the
-        first firing would otherwise make the second one's closes no-ops.
+        Re-initialising a set starts it over, as Redis's HSET does, so the two backends
+        agree. ``StateManager.spawn`` stages a join only in the transaction that creates the
+        tasks feeding it, so no report into an existing set is lost by the reset.
         """
         async with session.begin_nested() as sp:
             try:
@@ -631,7 +632,20 @@ class SQLTaskState:
                 return None
             if unless_cancelling is not None and await self._run_cancelling_locked(pipe, unless_cancelling):
                 return None
-            self.stage_save(pipe, task)
+            if expected is None:
+                # A create: insert, never upsert. The row was absent when read, but an absent
+                # row cannot be locked, so another creator may have written it since; an
+                # upsert would then overwrite that task (one a worker may have started).
+                # Later saves of the same task in *stage_extra* (a requeue) stay upserts:
+                # by then this insert wrote the row.
+                row = _task_to_row(task)
+
+                async def _insert(s: AsyncSession) -> None:
+                    await s.execute(insert(tasks).values(**row))
+
+                pipe.add_op(_insert)
+            else:
+                self.stage_save(pipe, task)
             stage_extra(pipe)
             try:
                 return list(await pipe.execute())
@@ -1459,6 +1473,19 @@ class SQLTaskState:
                     return []
                 held: set[str] = set()
                 if not include_in_progress:
+                    if self._use_for_update:
+                        # Lock the runs' task rows (id order, as a spawn or a resume takes
+                        # them) before reading their statuses: a resume committing between
+                        # this read and the delete would otherwise have its requeued tasks
+                        # deleted with the run. One that commits first is read as in flight;
+                        # one that comes after waits, then finds its task gone. SQLite needs
+                        # no lock: BEGIN IMMEDIATE holds the write lock from the start.
+                        await session.execute(
+                            select(tasks.c.id)
+                            .where(tasks.c.dag_run_id.in_(aged_ids))
+                            .order_by(tasks.c.id)
+                            .with_for_update()
+                        )
                     # A pending member with no tasks row reads as None: a lost record, not in flight.
                     pending = await session.execute(
                         select(dag_run_pending.c.dag_run_id, tasks.c.status)
@@ -1746,11 +1773,30 @@ class SQLTaskState:
         """No-op: SQL indexes are managed by run_migrations, not versioned per-generation."""
         return []
 
-    async def delete_task(self, task: Task) -> None:
-        """Delete a single task record."""
+    async def delete_tasks_if(
+        self, task_ids: Sequence[ULID], deletable: Callable[[Task], bool]
+    ) -> list[Task]:
+        """
+        Delete each task whose row, read under its lock, satisfies *deletable* (see ``TaskStateProtocol``).
+
+        Rows are locked in id order, as every other guarded write takes them; the queue
+        row cascades with the task row, and the heartbeat and cancel request live on it.
+        """
+        ids = sorted({str(t) for t in task_ids})
+        if not ids:
+            return []
+        deleted: list[Task] = []
         async with self._sf() as session:
             async with session.begin():
-                await session.execute(delete(tasks).where(tasks.c.id == str(task.id)))
+                for chunk in _chunks(ids):
+                    stmt = select(tasks).where(tasks.c.id.in_(chunk)).order_by(tasks.c.id)
+                    if self._use_for_update:
+                        stmt = stmt.with_for_update()
+                    rows = (await session.execute(stmt)).all()
+                    deleted.extend(t for t in map(_row_to_task, rows) if deletable(t))
+                for chunk in _chunks([str(t.id) for t in deleted]):
+                    await session.execute(delete(tasks).where(tasks.c.id.in_(chunk)))
+        return deleted
 
     async def clean_terminal_tasks(self, now: dt.datetime, max_age: dt.timedelta) -> None:
         """Delete terminal tasks older than ``max_age``; DAG tasks go with their run (clean_dag_runs)."""

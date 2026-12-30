@@ -1227,3 +1227,11 @@ def test_generator_fanout_expanded_nested_no_spurious_edge() -> None:
     inner_cb2 = outer_cb2.arm_root.dag_callbacks[0]
     assert isinstance(inner_cb2, DynamicFanOutCallback)
     assert inner_cb2.collector.name == "aggregate_batch"
+
+
+@pytest.mark.parametrize("node", ["endpoint", "styled", "graphite", "subgraphs", "flowchartist"])
+def test_a_node_whose_id_starts_with_a_keyword_is_read(node):
+    """Before, any line starting with ``end``, ``style`` or ``graph`` was skipped, edge and all."""
+    (root,) = parse_mermaid_dag(f'flowchart TD\n    {node}["a"] --> B["b"]')
+    assert root._name == "a"
+    assert [s[0]._name for s in root._successors] == ["b"]

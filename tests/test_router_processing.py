@@ -614,7 +614,13 @@ async def test_resuming_the_placeholder_routes_with_the_fixed_router(state_manag
         return "fast_path"
 
     monkeypatch.setattr(db, "get_state_manager", lambda: state_manager_real_ta)
-    result = await rerun_router(**placeholder.parameters)
+    # Run as the placeholder itself, as a worker would: its id is the router's, so its own
+    # record does not stop the choice (router_choice_markers leaves it out).
+    token = _current_task.set(placeholder)
+    try:
+        result = await rerun_router(**placeholder.parameters)
+    finally:
+        _current_task.reset(token)
 
     chosen = next(c for c in cb.router.candidates if c.name == "fast_path")
     assert result["routed"] == str(chosen.id)

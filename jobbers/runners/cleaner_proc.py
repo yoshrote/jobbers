@@ -6,7 +6,7 @@ import sys
 
 from jobbers import db
 from jobbers.adapters.static import StaticRoutingBackend
-from jobbers.cleaner import Cleaner, CleanerOptions
+from jobbers.cleaner import Cleaner, CleanerError, CleanerOptions
 from jobbers.utils.asyncio_config import asyncio_debug_enabled, install_uvloop
 from jobbers.utils.otel import enable_otel, shutdown_otel
 
@@ -163,5 +163,10 @@ def run() -> None:
     loop.set_debug(asyncio_debug_enabled())
     try:
         loop.run_until_complete(cleaner(args))
+    except CleanerError as exc:
+        # Each failure was logged with its traceback as it happened; exit non-zero without
+        # printing them again.
+        logger.error("%s", exc)
+        raise SystemExit(1) from None
     finally:
         shutdown_otel()

@@ -165,7 +165,9 @@ async def test_a_resumed_placeholder_leaves_the_dlq(sm):
 async def test_a_dlq_entry_for_a_dag_task_whose_run_is_gone_is_kept(sm):
     _needs_a_dlq_that_keeps_copies(sm)
     _dag_run_id, failed = await _failed_dag_task(sm)
-    await sm.task_state.delete_task(failed)  # the run aged out under a shorter --completed-task-age
+    await sm.task_state.delete_tasks_if(
+        [failed.id], lambda t: True
+    )  # the run aged out under a shorter --completed-task-age
 
     entries = await sm.dead_queue.get_by_ids([str(failed.id)])
     assert entries
@@ -185,3 +187,48 @@ async def test_a_standalone_dlq_entry_whose_record_is_gone_is_still_resubmitted(
     assert [t.id for t in resubmitted] == [task.id]
     assert (await _get(sm, task.id)).status == TaskStatus.SUBMITTED
     assert not await sm.dead_queue.get_by_ids([str(task.id)])
+
+
+@pytest.mark.asyncio
+async def test_a_resubmit_landing_after_the_terminal_sweeps_read_keeps_the_task(sm, monkeypatch):
+    """
+    The terminal-task sweep judges each task again under its guard: one requeued after its read is kept.
+
+    Before, the Redis sweep read each old task and deleted it in a separate MULTI with no
+    WATCH, so a DLQ resubmit landing in between lost the record while its queue entry
+    stayed, and a worker popped an id with nothing behind it. (SQL's sweep is a single
+    conditional DELETE, so it is the control here.)
+    """
+    FIRST_CALL["first"] = "fail"
+    task = Task(id=ULID(), name="first", version=0, queue="default")
+    await sm.submit_task(task)
+    assert (await _run(sm, task.id)).status == TaskStatus.FAILED
+    later = dt.datetime.now(dt.UTC) + dt.timedelta(days=1)
+    resubmitted: list[Task] = []
+
+    async def _resubmit() -> None:
+        resubmitted.extend(await sm.resubmit_dead_tasks(await sm.dead_queue.get_by_ids([str(task.id)])))
+
+    if hasattr(sm.task_state, "_fetch_task_data_bulk"):
+        real = sm.task_state._fetch_task_data_bulk
+
+        fired: list[bool] = []
+
+        async def _resubmit_after_the_read(task_ids: list[ULID]) -> list[object]:
+            read = await real(task_ids)
+            if not fired:  # the first read is the sweep's; the resubmit's own reads pass through
+                fired.append(True)
+                await _resubmit()
+            return read
+
+        monkeypatch.setattr(sm.task_state, "_fetch_task_data_bulk", _resubmit_after_the_read)
+    else:
+        await _resubmit()
+
+    await sm.task_state.clean_terminal_tasks(later, dt.timedelta(hours=1))
+
+    assert [t.id for t in resubmitted] == [task.id]
+    assert (await _get(sm, task.id)).status == TaskStatus.SUBMITTED
+    popped = await sm.task_submit.get_next_task(["default"])
+    assert popped is not None
+    assert popped.id == task.id

@@ -276,7 +276,9 @@ async def test_submit_rate_limited_task_resubmit_same_id_is_idempotent(task_adap
     now = dt.datetime.now(dt.UTC)
     task = make_task(task_id=ULID1, submitted_at=now)
     assert await submit.submit_rate_limited_task(task, queue_config) is True
-    await state.delete_task(task)  # its cleanup_on deleted the record; the window entry stays
+    await state.delete_tasks_if(
+        [task.id], lambda t: True
+    )  # its cleanup_on deleted the record; the window entry stays
 
     resubmit = make_task(task_id=ULID1, submitted_at=now)
     assert await submit.submit_rate_limited_task(resubmit, queue_config) is True
@@ -318,7 +320,7 @@ async def test_submit_rate_limited_task_reused_id_after_window_expiry_respects_c
     assert await submit.submit_rate_limited_task(old_task, queue_config) is True
     # Long finished and deleted (cleanup_on): an id whose record still exists is refused
     # outright, as test_submitting_an_existing_id_rate_limited_writes_nothing shows.
-    await state.delete_task(old_task)
+    await state.delete_tasks_if([old_task.id], lambda t: True)
 
     # A different task now consumes the queue's only current capacity slot.
     now = dt.datetime.now(dt.UTC)
@@ -423,5 +425,5 @@ async def test_a_deleted_unclaimed_task_is_not_found(task_adapter):
     state, submit = task_adapter
     await submit.submit_task(_unclaimed_task(ULID1))
     await submit.get_next_task(queues={"default"})
-    await state.delete_task(await state.get_task(ULID1))
+    await state.delete_tasks_if([ULID1], lambda t: True)
     assert await _unclaimed_ids(state) == []

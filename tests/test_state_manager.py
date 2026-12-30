@@ -1344,7 +1344,9 @@ async def test_can_resume_dag_run_task_history_incomplete(state_manager_real_ta)
     """A run whose index survived but whose task blob was pruned is not resumable."""
     dag_run_id = ULID()
     task = await _make_stuck_task(state_manager_real_ta, ULID1, dag_run_id, TaskStatus.FAILED)
-    await state_manager_real_ta.task_state.delete_task(task)  # simulate clean_terminal_tasks pruning the blob
+    await state_manager_real_ta.task_state.delete_tasks_if(
+        [task.id], lambda t: True
+    )  # simulate clean_terminal_tasks pruning the blob
 
     result = await state_manager_real_ta.can_resume_dag_run(dag_run_id)
     assert result.resumable is False

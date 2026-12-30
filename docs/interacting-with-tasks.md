@@ -132,7 +132,7 @@ Cancellation is best-effort. The outcome depends on the task's current status wh
 | Status at cancel time | What happens |
 | --- | --- |
 | `submitted` | Removed from the queue; marked `cancelled` immediately. |
-| `started` | The request is stored with the task's heartbeat and a cancellation signal is sent via Redis pub/sub; the worker interrupts the coroutine at the next `await`. A worker that missed the signal finds the stored request on its next cancel poll (`--cancel-poll-interval`, default 5 seconds). A cancel interrupts only the task's function: once the function has returned or raised, its outcome stands, so a task that completed stays `completed` and runs its follow-on work in full. A task whose follow-on work is being redone (a resumed continuation) cannot be cancelled. |
+| `started` | The request is stored with the task's heartbeat and a cancellation signal is sent via Redis pub/sub; the worker interrupts the coroutine at the next `await`. A worker that missed the signal finds the stored request on its next cancel poll (`--cancel-poll-interval`, default 5 seconds). A cancel interrupts only the task's function: once the function has returned or raised, its outcome stands, so a task that completed stays `completed` and finishes its own bookkeeping. If the task belongs to a DAG run, a cancel that came too late cancels the run instead, as `POST /dags/{dag_run_id}/cancel` would, so nothing further in the run starts; outside a DAG it has no effect. A task whose follow-on work is being redone (a resumed continuation) cannot be cancelled. |
 | `scheduled` | Removed from the scheduler; marked `cancelled` immediately. |
 | anything else | Returns `409 Conflict`. |
 

@@ -300,4 +300,7 @@ The Cleaner has three jobs, and DAGs were bolted onto a design built for single 
   a crash in between leaves them behind. Rare, and it costs storage only.
 - A scheduler entry left by a saga-mode crash between a cancel's commit and its removal
   of the entry. Not reproducible otherwise, and `recover_orphans` already deletes entries
-  whose task is not `SCHEDULED`. Left as is (2026-12-29).
+  whose task is not `SCHEDULED`. Left as is (2026-12-29). Raised again by the next
+  review as "a dispatch that loses its compare-and-set leaves the hash entry, so
+  `DELETE /queues` returns 409": a lost dispatch means a cancel or another dispatch moved
+  the task, and both remove the entry, so it is the same saga-mode window. Still left as is.

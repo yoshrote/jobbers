@@ -261,3 +261,28 @@ async def test_a_stalled_redo_in_an_arm_keeps_the_registrant_mark_on_resume(sm):
     (collector,) = await _named(sm, dag_run_id, "collect")
     assert collector.status == TaskStatus.SUBMITTED
     assert collector.parent_ids == [inner_collector.id], "the leaf was counted as a terminal of its arm too"
+
+
+@pytest.mark.asyncio
+async def test_a_dag_cancel_during_a_redos_claim_does_not_cancel_the_redo(sm):
+    """
+    A DAG cancel (broadcast or poll) lands while the redo is being claimed.
+
+    Before, the redo was shielded only after its claim, so the cancel fired the handle
+    run() had registered and the monitor cancelled the redo that had just started. A redo
+    is all post-processing, which a cancel never interrupts: it finishes COMPLETED.
+    """
+    dag_run_id, a_id = await _continuation_failed(sm)
+    processor = TaskProcessor(sm)
+    real = processor._claim
+
+    async def _claim_with_a_cancel(task: Any) -> bool:
+        sm.cancels.signal_cancel_dag(dag_run_id)
+        return await real(task)
+
+    processor._claim = _claim_with_a_cancel  # type: ignore[method-assign]
+    await processor.run(await _get(sm, a_id))
+
+    assert (await _get(sm, a_id)).status == TaskStatus.COMPLETED
+    assert CALLS["first"] == 1
+    assert await _names(sm, dag_run_id) == ["first", "second"]
