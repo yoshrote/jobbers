@@ -29,6 +29,13 @@ class AppTaskInfo(BaseModel):
     version: int
 
 
+class AppRouterInfo(BaseModel):
+    """A router an app registers."""
+
+    name: str = Field(description="Registered (namespaced) router name, e.g. 'email.pick_provider'.")
+    version: int
+
+
 class AppSummary(BaseModel):
     """One loaded application, as listed by ``GET /apps``."""
 
@@ -37,6 +44,7 @@ class AppSummary(BaseModel):
     ref: str = Field(description="Where the app was loaded from: an entry point's 'module:attr' value.")
     description: str = ""
     tasks: list[AppTaskInfo]
+    routers: list[AppRouterInfo]
     schema_version_expected: int = Field(description="Highest migration id this code declares (0 if none).")
     schema_version_applied: int | None = Field(
         description="Highest migration id recorded in the ledger; null when the ledger can't be read."
@@ -131,6 +139,7 @@ def _summary_fields(la: LoadedApp, st: AppMigrationStatus) -> dict[str, Any]:
         "ref": la.ref,
         "description": app.description,
         "tasks": [AppTaskInfo(name=t.qualified_name, version=t.version) for t in app.tasks],
+        "routers": [AppRouterInfo(name=r.qualified_name, version=r.version) for r in app.routers],
         "schema_version_expected": app.schema_version,
         "schema_version_applied": None if st.errors else st.applied_version,
         "migration_status": st.status,

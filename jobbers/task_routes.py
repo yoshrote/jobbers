@@ -520,7 +520,7 @@ def _require_registered_task(name: str, version: int) -> None:
     if not registry.get_task_config(name, version):
         raise HTTPException(
             status_code=400,
-            detail=f"Unknown task '{name}@{version}'. Register it with @register_task before submitting.",
+            detail=f"Unknown task '{name}@{version}'. Register it with @register_task (or an app's @app.task) before submitting.",
         )
 
 
@@ -553,7 +553,7 @@ def _validate_router_against_registry(router: RouterSpec) -> None:
             status_code=400,
             detail=(
                 f"Unknown router '{router.router}@{router.version}'. "
-                "Register it with @register_router before submitting."
+                "Register it with @register_router (or an app's @app.router) before submitting."
             ),
         )
     for candidate in router.candidates:

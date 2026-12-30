@@ -8,7 +8,14 @@ from jobbers.apps import (
     get_installed_apps,
 )
 from jobbers.models.task_config import DeadLetterPolicy
-from jobbers.registry import TaskWrapper, get_task_config, register_task, reset_registry
+from jobbers.registry import (
+    TaskWrapper,
+    get_router_config,
+    get_task_config,
+    register_router,
+    register_task,
+    reset_registry,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -237,3 +244,120 @@ def test_all_register_task_options_accepted() -> None:
     conf = get_task_config("email.send", 1)
     assert conf.timeout == 10
     assert conf.on_shutdown == TaskShutdownPolicy.CONTINUE
+
+
+# ── Routers ─────────────────────────────────────────────────────────────────
+
+
+def _routing_app(name: str = "email") -> JobbersApp:
+    app = JobbersApp(name=name, version="1.0.0")
+
+    @app.task(name="fast", version=1)
+    async def fast() -> None:  # pragma: no cover
+        pass
+
+    @app.task(name="slow", version=1)
+    async def slow() -> None:  # pragma: no cover
+        pass
+
+    @app.router(name="pick", version=1)
+    def pick(results: dict) -> str:
+        return "email.fast" if results.get("small") else "email.slow"
+
+    return app
+
+
+def test_router_decorator_returns_the_function_and_registers_nothing() -> None:
+    app = JobbersApp(name="email", version="1.0")
+
+    def pick(results: dict) -> None:
+        return None
+
+    assert app.router(name="pick", version=1)(pick) is pick
+    assert [(r.qualified_name, r.version) for r in app.routers] == [("email.pick", 1)]
+    assert list(registry.get_routers()) == []
+
+
+def test_install_registers_namespaced_routers() -> None:
+    app = _routing_app()
+    app.install()
+    conf = get_router_config("email.pick", 1)
+    assert conf is not None
+    assert conf.function({"small": True}) == "email.fast"
+    assert get_router_config("pick", 1) is None
+
+
+def test_install_twice_registers_routers_once(caplog: pytest.LogCaptureFixture) -> None:
+    app = _routing_app()
+    app.install()
+    app.install()
+    assert list(registry.get_routers()) == [("email.pick", 1)]
+    assert "Re-registering" not in caplog.text
+
+
+def test_async_router_rejected_at_declaration() -> None:
+    app = JobbersApp(name="email", version="1.0")
+    with pytest.raises(AppDefinitionError, match="plain 'def'"):
+
+        @app.router(name="pick", version=1)
+        async def pick(results: dict) -> None:  # pragma: no cover
+            return None
+
+
+@pytest.mark.parametrize("name", ["", "1pick", "pi-ck", "pick."])
+def test_invalid_router_name_rejected(name: str) -> None:
+    with pytest.raises(AppDefinitionError, match="invalid router name"):
+        JobbersApp(name="email", version="1.0").router(name=name, version=1)
+
+
+def test_duplicate_router_declaration_rejected() -> None:
+    app = JobbersApp(name="email", version="1.0")
+    app.router(name="pick", version=1)(lambda results: None)
+    with pytest.raises(AppCollisionError, match="declared twice"):
+        app.router(name="pick", version=1)(lambda results: None)
+
+
+def test_router_collision_leaves_registry_untouched() -> None:
+    @register_router(name="email.pick", version=1)
+    def legacy(results: dict) -> None:  # pragma: no cover
+        return None
+
+    app = _routing_app()
+    with pytest.raises(AppCollisionError, match="router 'email.pick' version 1 is already registered"):
+        app.install()
+    assert not app.installed
+    assert get_task_config("email.fast", 1) is None
+    assert get_router_config("email.pick", 1).function is legacy
+
+
+def test_reset_registry_clears_app_routers() -> None:
+    _routing_app().install()
+    reset_registry()
+    assert get_router_config("email.pick", 1) is None
+    assert get_installed_apps() == {}
+
+
+def test_dag_using_an_apps_router_passes_submit_validation() -> None:
+    from jobbers.task_routes import _validate_dag_against_registry
+    from jobbers.utils.mermaid_dag import parse_mermaid_dag
+
+    app = _routing_app()
+
+    @app.task(name="classify", version=1)
+    async def classify() -> dict:  # pragma: no cover
+        return {}
+
+    app.install()
+    roots = parse_mermaid_dag(
+        """
+        flowchart TD
+            start((start)) -->|default| C[email.classify@1]
+            C --> R{email.pick@1}
+            R -->|default| F[email.fast@1]
+            R -->|default| S[email.slow@1]
+        """
+    )
+    (router_cb,) = roots[0]._router_callbacks
+    assert router_cb.router.router == "email.pick"
+    assert sorted(c.name for c in router_cb.router.candidates) == ["email.fast", "email.slow"]
+    _validate_dag_against_registry(roots)

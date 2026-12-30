@@ -69,6 +69,16 @@ class AppTask:
 
 
 @dataclass(frozen=True)
+class AppRouter:
+    """A router recorded on an app but not yet registered into the global registry."""
+
+    func: Callable[..., Any]
+    local_name: str
+    qualified_name: str
+    version: int
+
+
+@dataclass(frozen=True)
 class LifecycleHook:
     """A startup/shutdown hook, optionally limited to some process kinds."""
 
@@ -150,6 +160,7 @@ class JobbersApp:
             )
         self.migration_engine = migration_engine
         self._tasks: dict[tuple[str, int], AppTask] = {}
+        self._routers: dict[tuple[str, int], AppRouter] = {}
         self._hooks = _Hooks()
 
     def __repr__(self) -> str:
@@ -163,7 +174,7 @@ class JobbersApp:
     # ── Tasks ────────────────────────────────────────────────────────────────
 
     def qualified_name(self, task_name: str) -> str:
-        """Return the registry name for one of this app's tasks: ``<app>.<task>``."""
+        """Return the registry name for one of this app's tasks or routers: ``<app>.<name>``."""
         return f"{self.name}.{task_name}"
 
     def task(self, name: str, version: int, **options: Any) -> Callable[[Callable[..., Any]], TaskWrapper]:
@@ -205,15 +216,54 @@ class JobbersApp:
         """Tasks declared on this app, in declaration order."""
         return list(self._tasks.values())
 
+    # ── Routers ──────────────────────────────────────────────────────────────
+
+    def router(self, name: str, version: int) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """
+        Record a router on the app; registered as ``<app>.<name>`` by :meth:`install`.
+
+        Takes the same arguments as ``@register_router`` and has the same rules: a router
+        is a plain ``def`` that does no I/O, and returns one of its node's candidates, a
+        :class:`~jobbers.models.router.RouteTo` selector, or ``None``. A DAG names it by its
+        namespaced name in a rhombus node: ``R{email.pick_provider@1}``. The function is
+        returned unchanged, so it can still be called directly in tests.
+        """
+        if not isinstance(name, str) or not _TASK_NAME_RE.match(name):
+            raise AppDefinitionError(f"App {self.name!r}: invalid router name {name!r}")
+
+        def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+            if not callable(func):
+                raise AppDefinitionError(f"App {self.name!r}: router {name!r} must be callable")
+            if inspect.iscoroutinefunction(func):
+                raise AppDefinitionError(
+                    f"App {self.name!r}: router {name!r} must be a plain 'def' -- routers run "
+                    "synchronously during callback handling and must not perform I/O"
+                )
+            key = (name, version)
+            existing = self._routers.get(key)
+            if existing is not None and existing.func is not func:
+                raise AppCollisionError(
+                    f"App {self.name!r}: router {name!r} version {version} is declared twice"
+                )
+            self._routers[key] = AppRouter(func, name, self.qualified_name(name), version)
+            return func
+
+        return decorator
+
+    @property
+    def routers(self) -> list[AppRouter]:
+        """Routers declared on this app, in declaration order."""
+        return list(self._routers.values())
+
     def install(self) -> None:
         """
-        Register this app's tasks into the global registry as ``<app>.<task>``.
+        Register this app's tasks and routers into the global registry as ``<app>.<name>``.
 
         Idempotent: installing the same app object again is a no-op. Raises
         :class:`AppCollisionError` if a *different* app with the same name is already
-        installed, or if any task name/version is already registered to another function
-        (another app or a legacy ``@register_task`` module). On collision nothing is
-        registered.
+        installed, or if any task or router name/version is already registered to another
+        function (another app or a legacy ``@register_task``/``@register_router`` module).
+        On collision nothing is registered.
         """
         other = registry._installed_apps.get(self.name)
         if other is not None and other is not self:
@@ -226,10 +276,20 @@ class JobbersApp:
                     f"App {self.name!r}: task {t.qualified_name!r} version {t.version} "
                     "is already registered to another function"
                 )
+        for r in self._routers.values():
+            current_router = registry.get_router_config(r.qualified_name, r.version)
+            if current_router is not None and current_router.function is not r.func:
+                raise AppCollisionError(
+                    f"App {self.name!r}: router {r.qualified_name!r} version {r.version} "
+                    "is already registered to another function"
+                )
         for t in self._tasks.values():
             registry.register_task_function(
                 t.func, t.qualified_name, t.version, warn_on_reregister=False, **t.options
             )
+        for r in self._routers.values():
+            if registry.get_router_config(r.qualified_name, r.version) is None:
+                registry.register_router(r.qualified_name, r.version)(r.func)
         registry._installed_apps[self.name] = self
 
     @property

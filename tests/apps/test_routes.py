@@ -97,6 +97,7 @@ async def test_list_up_to_date(migrator) -> None:
             "ref": "pkg.mail:app",
             "description": "Send mail",
             "tasks": [{"name": "mail.send", "version": 1}],
+            "routers": [],
             "schema_version_expected": 1,
             "schema_version_applied": 1,
             "migration_status": "up_to_date",

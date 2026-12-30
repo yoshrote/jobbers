@@ -1938,6 +1938,13 @@
             "type": "array",
             "title": "Tasks"
           },
+          "routers": {
+            "items": {
+              "$ref": "#/components/schemas/AppRouterInfo"
+            },
+            "type": "array",
+            "title": "Routers"
+          },
           "schema_version_expected": {
             "type": "integer",
             "title": "Schema Version Expected",
@@ -2044,6 +2051,7 @@
           "version",
           "ref",
           "tasks",
+          "routers",
           "schema_version_expected",
           "schema_version_applied",
           "migration_status",
@@ -2074,7 +2082,7 @@
           "target": {
             "type": "string",
             "title": "Target",
-            "description": "sql | redis | routing"
+            "description": "sql | redis"
           },
           "state": {
             "$ref": "#/components/schemas/MigrationState",
@@ -2119,6 +2127,26 @@
         ],
         "title": "AppMigrationStatusKind",
         "description": "Overall migration status of an app."
+      },
+      "AppRouterInfo": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "Registered (namespaced) router name, e.g. 'email.pick_provider'."
+          },
+          "version": {
+            "type": "integer",
+            "title": "Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "version"
+        ],
+        "title": "AppRouterInfo",
+        "description": "A router an app registers."
       },
       "AppSettingInfo": {
         "properties": {
@@ -2196,6 +2224,13 @@
             "type": "array",
             "title": "Tasks"
           },
+          "routers": {
+            "items": {
+              "$ref": "#/components/schemas/AppRouterInfo"
+            },
+            "type": "array",
+            "title": "Routers"
+          },
           "schema_version_expected": {
             "type": "integer",
             "title": "Schema Version Expected",
@@ -2234,6 +2269,7 @@
           "version",
           "ref",
           "tasks",
+          "routers",
           "schema_version_expected",
           "schema_version_applied",
           "migration_status",
