@@ -21,6 +21,8 @@ from jobbers.adapters.redis import (
 )
 from jobbers.adapters.sql import SQLQueueConfigAdapter, SQLRoutingBackend
 from jobbers.adapters.static import StaticRoutingBackend
+from jobbers.cancellation import CancelReason, StaleTaskCancelledError, UserCancellationError
+from jobbers.cleaner import Cleaner, CleanerOptions
 from jobbers.constants import RERUN_ROUTER_TASK
 from jobbers.migrations.runner import run_migrations
 from jobbers.models.cron_dag import ConcurrencyPolicy, CronDAGEntry
@@ -30,14 +32,11 @@ from jobbers.models.task import Task, TaskPagination
 from jobbers.models.task_config import DeadLetterPolicy, TaskConfig
 from jobbers.models.task_status import TaskStatus
 from jobbers.state_manager import (
-    CancelReason,
     RateLimitedMultiRootDAGError,
-    StaleTaskCancelledError,
     StateManager,
     TaskException,
     TaskRateLimitedError,
     UnknownQueueError,
-    UserCancellationError,
 )
 from jobbers.utils.mermaid_dag import parse_mermaid_dag
 from jobbers.utils.sql_engine import create_sql_engine
@@ -191,7 +190,7 @@ async def test_clean_rate_limit_age(redis, state_manager_real_ta):
 
     with patch("datetime.datetime") as mock_datetime:
         mock_datetime.now.return_value = FROZEN_TIME
-        await state_manager.clean(rate_limit_age=dt.timedelta(hours=1))
+        await Cleaner(state_manager).run(CleanerOptions(rate_limit_age=dt.timedelta(hours=1)))
 
     queue1_tasks = await redis.zrange("rate-limiter:queue1", 0, -1)
     queue2_tasks = await redis.zrange("rate-limiter:queue2", 0, -1)
@@ -210,7 +209,7 @@ async def test_clean_dlq_age_removes_old_entries(redis, state_manager):
 
     with patch("datetime.datetime") as mock_datetime:
         mock_datetime.now.return_value = FROZEN_TIME
-        await state_manager.clean(dlq_age=dt.timedelta(days=7))
+        await Cleaner(state_manager).run(CleanerOptions(dlq_age=dt.timedelta(days=7)))
 
     assert await redis.zscore("dlq", ULID1.bytes) is None
     assert ULID1.bytes not in await redis.smembers("dlq-queue:default")
@@ -226,7 +225,7 @@ async def test_clean_dlq_age_keeps_recent_entries(redis, state_manager):
 
     with patch("datetime.datetime") as mock_datetime:
         mock_datetime.now.return_value = FROZEN_TIME
-        await state_manager.clean(dlq_age=dt.timedelta(days=7))
+        await Cleaner(state_manager).run(CleanerOptions(dlq_age=dt.timedelta(days=7)))
 
     assert await redis.zscore("dlq", ULID1.bytes) is not None
 
@@ -264,7 +263,7 @@ async def test_clean_stale_time_skips_terminal_tasks(redis, state_manager_real_t
     )
     await _attach_config(state_manager_real_ta, ULID1, stale_config)
     with _without_task_module():
-        await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
+        await Cleaner(state_manager_real_ta).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
 
     saved = await state_manager_real_ta.task_state.get_task(ULID1)
     assert saved is not None
@@ -287,7 +286,7 @@ async def test_clean_stale_time_skips_task_without_heartbeat_interval(redis, sta
     await redis.zadd("task-heartbeats:default", {ULID1.bytes: two_hours_ago.timestamp()})
     await state_manager_real_ta.routing.save_queue_config(QueueConfig(name="default"))
 
-    await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
+    await Cleaner(state_manager_real_ta).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
 
     saved = await state_manager_real_ta.task_state.get_task(ULID1)
     assert saved is not None
@@ -315,7 +314,7 @@ async def test_clean_stale_time_removes_heartbeat_on_stall(redis, state_manager_
     )
     await _attach_config(state_manager_real_ta, ULID1, stale_config)
     with _without_task_module():
-        await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
+        await Cleaner(state_manager_real_ta).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
 
     saved = await state_manager_real_ta.task_state.get_task(ULID1)
     assert saved is not None
@@ -348,9 +347,9 @@ async def test_clean_stale_time_publishes_stale_cancellation_and_counts_it(redis
         patch.object(
             state_manager_real_ta.cancellation_bus, "publish_stale_cancellation", new=AsyncMock()
         ) as mock_publish,
-        patch("jobbers.state_manager.stale_cancellations_published") as mock_counter,
+        patch("jobbers.cleaner.stale_cancellations_published") as mock_counter,
     ):
-        await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
+        await Cleaner(state_manager_real_ta).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
 
     mock_publish.assert_awaited_once_with(ULID1)
     mock_counter.add.assert_called_once_with(1, {"queue": "default", "task": "my_task", "version": 0})
@@ -385,15 +384,15 @@ async def test_clean_stale_time_signals_live_worker_via_real_cancellation_bus(re
         name="my_task", function=dummy_fn, max_heartbeat_interval=dt.timedelta(minutes=5)
     )
 
-    listener = asyncio.create_task(state_manager_real_ta.run_cancel_listener())
+    listener = asyncio.create_task(state_manager_real_ta.cancels.run_cancel_listener())
     try:
-        with state_manager_real_ta.cancel_event(ULID1):
-            monitor = asyncio.create_task(state_manager_real_ta.monitor_task_cancellation(ULID1))
+        with state_manager_real_ta.cancels.cancel_event(ULID1):
+            monitor = asyncio.create_task(state_manager_real_ta.cancels.monitor_task_cancellation(ULID1))
             await asyncio.sleep(0.05)  # let the listener subscribe
 
             await _attach_config(state_manager_real_ta, ULID1, stale_config)
             with _without_task_module():
-                await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
+                await Cleaner(state_manager_real_ta).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
 
             with pytest.raises(StaleTaskCancelledError):
                 await asyncio.wait_for(monitor, timeout=1.0)
@@ -435,7 +434,7 @@ async def test_mark_task_stale_drops_write_when_task_resolved_during_race_window
     worker_applied = await state_manager_real_ta.transition(completed, expected=TaskStatus.STARTED)
     assert worker_applied is True
 
-    applied = await state_manager_real_ta._mark_task_stale(
+    applied = await Cleaner(state_manager_real_ta)._mark_task_stale(
         snapshot, needs_dlq=True, now=dt.datetime.now(dt.UTC)
     )
 
@@ -490,7 +489,7 @@ async def test_clean_stale_time_stalled_dag_task_leaves_run_open(redis, state_ma
     )
     await _attach_config(state_manager_real_ta, ULID1, stale_config)
     with _without_task_module():
-        await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
+        await Cleaner(state_manager_real_ta).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
 
     saved = await state_manager_real_ta.task_state.get_task(ULID1)
     assert saved is not None
@@ -528,7 +527,7 @@ async def test_clean_stale_time_stalled_task_with_dlq_policy_moves_to_dlq(redis,
     )
     await _attach_config(state_manager_real_ta, ULID1, stale_config)
     with _without_task_module():
-        await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
+        await Cleaner(state_manager_real_ta).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
 
     saved = await state_manager_real_ta.task_state.get_task(ULID1)
     assert saved is not None
@@ -560,7 +559,7 @@ async def test_clean_stale_time_stalled_task_without_dlq_policy_skips_dlq(redis,
     )
     await _attach_config(state_manager_real_ta, ULID1, stale_config)
     with _without_task_module():
-        await state_manager_real_ta.clean(stale_time=dt.timedelta(minutes=30))
+        await Cleaner(state_manager_real_ta).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
 
     saved = await state_manager_real_ta.task_state.get_task(ULID1)
     assert saved is not None
@@ -592,7 +591,7 @@ async def test_clean_stale_time_stalled_task_with_dlq_policy_saga_mode(saga_stat
     )
     await _attach_config(saga_state_manager, ULID1, stale_config)
     with _without_task_module():
-        await saga_state_manager.clean(stale_time=dt.timedelta(minutes=30))
+        await Cleaner(saga_state_manager).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
 
     saved = await saga_state_manager.task_state.get_task(ULID1)
     assert saved is not None
@@ -1099,9 +1098,9 @@ async def test_cancel_started_task_publishes_message(state_manager):
     task = Task(id=ULID1, name="my_task", queue="default", status=TaskStatus.STARTED)
     await state_manager.task_state.save_task(task)
 
-    with state_manager.cancel_event(ULID1):
-        cancel_listener = asyncio.create_task(state_manager.run_cancel_listener())
-        monitor = asyncio.create_task(state_manager.monitor_task_cancellation(ULID1))
+    with state_manager.cancels.cancel_event(ULID1):
+        cancel_listener = asyncio.create_task(state_manager.cancels.run_cancel_listener())
+        monitor = asyncio.create_task(state_manager.cancels.monitor_task_cancellation(ULID1))
         await asyncio.sleep(0.05)  # let the listener subscribe
         result = await state_manager.request_task_cancellation(ULID1)
 
@@ -1256,9 +1255,9 @@ async def test_request_dag_cancellation_signals_all_started_tasks_via_one_broadc
 
     with contextlib.ExitStack() as stack:
         for tid in task_ids:
-            stack.enter_context(state_manager_real_ta.cancel_event(tid, dag_run_id))
+            stack.enter_context(state_manager_real_ta.cancels.cancel_event(tid, dag_run_id))
 
-        cancel_listener = asyncio.create_task(state_manager_real_ta.run_cancel_listener())
+        cancel_listener = asyncio.create_task(state_manager_real_ta.cancels.run_cancel_listener())
         await asyncio.sleep(0.05)  # let the listener subscribe
 
         with patch.object(
@@ -1272,7 +1271,7 @@ async def test_request_dag_cancellation_signals_all_started_tasks_via_one_broadc
         assert result is not None
         assert result.signalled_running == 5
         mock_publish.assert_awaited_once_with(dag_run_id)
-        assert all(state_manager_real_ta._cancel_events[tid].event.is_set() for tid in task_ids)
+        assert all(state_manager_real_ta.cancels._handles[tid].event.is_set() for tid in task_ids)
 
         cancel_listener.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -1571,25 +1570,25 @@ async def test_task_in_registry(state_manager):
 
 def test_cancel_event_registers_and_deregisters(state_manager):
     """cancel_event adds the event on enter and removes it on exit."""
-    assert ULID1 not in state_manager._cancel_events
+    assert ULID1 not in state_manager.cancels._handles
 
-    with state_manager.cancel_event(ULID1):
-        assert ULID1 in state_manager._cancel_events
+    with state_manager.cancels.cancel_event(ULID1):
+        assert ULID1 in state_manager.cancels._handles
 
-    assert ULID1 not in state_manager._cancel_events
+    assert ULID1 not in state_manager.cancels._handles
 
 
 def test_cancel_event_stores_dag_run_id(state_manager):
     """cancel_event registers dag_run_id alongside the event, for signal_cancel_dag to match on."""
     dag_run_id = ULID2
-    with state_manager.cancel_event(ULID1, dag_run_id):
-        assert state_manager._cancel_events[ULID1].dag_run_id == dag_run_id
+    with state_manager.cancels.cancel_event(ULID1, dag_run_id):
+        assert state_manager.cancels._handles[ULID1].dag_run_id == dag_run_id
 
 
 def test_cancel_event_defaults_dag_run_id_to_none(state_manager):
     """cancel_event's dag_run_id parameter is optional, for callers with no DAG run."""
-    with state_manager.cancel_event(ULID1):
-        assert state_manager._cancel_events[ULID1].dag_run_id is None
+    with state_manager.cancels.cancel_event(ULID1):
+        assert state_manager.cancels._handles[ULID1].dag_run_id is None
 
 
 # ── signal_cancel_dag ─────────────────────────────────────────────────────────
@@ -1600,14 +1599,14 @@ def test_signal_cancel_dag_fires_matching_events_only(state_manager):
     dag_run_id = ULID2
     other_dag_run_id = ULID()
     with (
-        state_manager.cancel_event(ULID1, dag_run_id),
-        state_manager.cancel_event(other_dag_run_id, other_dag_run_id),
+        state_manager.cancels.cancel_event(ULID1, dag_run_id),
+        state_manager.cancels.cancel_event(other_dag_run_id, other_dag_run_id),
     ):
-        count = state_manager.signal_cancel_dag(dag_run_id)
+        count = state_manager.cancels.signal_cancel_dag(dag_run_id)
 
         assert count == 1
-        assert state_manager._cancel_events[ULID1].event.is_set()
-        assert not state_manager._cancel_events[other_dag_run_id].event.is_set()
+        assert state_manager.cancels._handles[ULID1].event.is_set()
+        assert not state_manager.cancels._handles[other_dag_run_id].event.is_set()
 
 
 def test_signal_cancel_dag_fires_all_matching_events(state_manager):
@@ -1616,17 +1615,17 @@ def test_signal_cancel_dag_fires_all_matching_events(state_manager):
     task_ids = [ULID(), ULID(), ULID()]
     with contextlib.ExitStack() as stack:
         for tid in task_ids:
-            stack.enter_context(state_manager.cancel_event(tid, dag_run_id))
+            stack.enter_context(state_manager.cancels.cancel_event(tid, dag_run_id))
 
-        count = state_manager.signal_cancel_dag(dag_run_id)
+        count = state_manager.cancels.signal_cancel_dag(dag_run_id)
 
         assert count == 3
-        assert all(state_manager._cancel_events[tid].event.is_set() for tid in task_ids)
+        assert all(state_manager.cancels._handles[tid].event.is_set() for tid in task_ids)
 
 
 def test_signal_cancel_dag_returns_zero_when_no_matching_tasks(state_manager):
     """signal_cancel_dag returns 0 and is a no-op when no in-flight task belongs to the run."""
-    assert state_manager.signal_cancel_dag(ULID()) == 0
+    assert state_manager.cancels.signal_cancel_dag(ULID()) == 0
 
 
 # ── monitor_task_cancellation ──────────────────────────────────────────────────
@@ -1636,9 +1635,9 @@ def test_signal_cancel_dag_returns_zero_when_no_matching_tasks(state_manager):
 async def test_monitor_task_cancellation_raises_on_cancel_message(state_manager):
     """monitor_task_cancellation raises UserCancellationError when signal_cancel is called."""
     task_id = ULID1
-    with state_manager.cancel_event(task_id):
-        monitor = asyncio.create_task(state_manager.monitor_task_cancellation(task_id))
-        state_manager.signal_cancel(task_id)
+    with state_manager.cancels.cancel_event(task_id):
+        monitor = asyncio.create_task(state_manager.cancels.monitor_task_cancellation(task_id))
+        state_manager.cancels.signal_cancel(task_id)
         with pytest.raises(UserCancellationError):
             await monitor
 
@@ -1647,8 +1646,8 @@ async def test_monitor_task_cancellation_raises_on_cancel_message(state_manager)
 async def test_monitor_task_cancellation_does_not_exit_without_message(state_manager):
     """monitor_task_cancellation keeps running when no cancel signal is sent."""
     task_id = ULID1
-    with state_manager.cancel_event(task_id):
-        monitor = asyncio.create_task(state_manager.monitor_task_cancellation(task_id))
+    with state_manager.cancels.cancel_event(task_id):
+        monitor = asyncio.create_task(state_manager.cancels.monitor_task_cancellation(task_id))
         await asyncio.sleep(0.1)
         assert not monitor.done(), "monitor should still be running when no cancel signal is sent"
         monitor.cancel()
@@ -1660,9 +1659,9 @@ async def test_monitor_task_cancellation_does_not_exit_without_message(state_man
 async def test_monitor_task_cancellation_raises_stale_error_on_stale_signal(state_manager):
     """monitor_task_cancellation raises StaleTaskCancelledError (not UserCancellationError) for a stale-reason signal."""
     task_id = ULID1
-    with state_manager.cancel_event(task_id):
-        monitor = asyncio.create_task(state_manager.monitor_task_cancellation(task_id))
-        state_manager.signal_cancel(task_id, reason=CancelReason.STALE)
+    with state_manager.cancels.cancel_event(task_id):
+        monitor = asyncio.create_task(state_manager.cancels.monitor_task_cancellation(task_id))
+        state_manager.cancels.signal_cancel(task_id, reason=CancelReason.STALE)
         with pytest.raises(StaleTaskCancelledError):
             await monitor
 
@@ -1672,20 +1671,20 @@ async def test_monitor_task_cancellation_raises_stale_error_on_stale_signal(stat
 
 def test_cancel_reason_returns_none_when_no_handle_registered(state_manager):
     """cancel_reason returns None for a task with no in-flight cancel handle."""
-    assert state_manager.cancel_reason(ULID1) is None
+    assert state_manager.cancels.cancel_reason(ULID1) is None
 
 
 def test_cancel_reason_defaults_to_user(state_manager):
     """cancel_reason defaults to CancelReason.USER for a freshly registered handle."""
-    with state_manager.cancel_event(ULID1):
-        assert state_manager.cancel_reason(ULID1) == CancelReason.USER
+    with state_manager.cancels.cancel_event(ULID1):
+        assert state_manager.cancels.cancel_reason(ULID1) == CancelReason.USER
 
 
 def test_cancel_reason_reflects_stale_signal(state_manager):
     """cancel_reason reports CancelReason.STALE after a stale-reason signal_cancel call."""
-    with state_manager.cancel_event(ULID1):
-        state_manager.signal_cancel(ULID1, reason=CancelReason.STALE)
-        assert state_manager.cancel_reason(ULID1) == CancelReason.STALE
+    with state_manager.cancels.cancel_event(ULID1):
+        state_manager.cancels.signal_cancel(ULID1, reason=CancelReason.STALE)
+        assert state_manager.cancels.cancel_reason(ULID1) == CancelReason.STALE
 
 
 # ── schedule_new_task ─────────────────────────────────────────────────────────
@@ -2391,7 +2390,7 @@ async def test_clean_stale_task_saga_mode(saga_state_manager):
     )
     await _attach_config(saga_state_manager, ULID1, stale_config)
     with _without_task_module():
-        await saga_state_manager.clean(stale_time=dt.timedelta(minutes=30))
+        await Cleaner(saga_state_manager).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
 
     saved = await saga_state_manager.task_state.get_task(ULID1)
     assert saved is not None
@@ -2418,7 +2417,7 @@ async def test_mark_task_stale_saga_mode_skips_when_already_resolved(saga_state_
     stale_snapshot.heartbeat_at = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)
     stale_snapshot.set_status(TaskStatus.STALLED)
 
-    applied = await sm._mark_task_stale(stale_snapshot, needs_dlq=False, now=dt.datetime.now(dt.UTC))
+    applied = await Cleaner(sm)._mark_task_stale(stale_snapshot, needs_dlq=False, now=dt.datetime.now(dt.UTC))
 
     assert applied is False
     saved = await sm.task_state.get_task(ULID1)
@@ -2543,7 +2542,7 @@ async def test_clean_recover_orphan_skipped_when_flag_false(redis, state_manager
 
     with patch("datetime.datetime") as mock_dt:
         mock_dt.now.return_value = FROZEN_TIME
-        await state_manager.clean()
+        await Cleaner(state_manager).run(CleanerOptions())
 
     score = await redis.zscore(state_manager.task_scheduler.SCHEDULE_QUEUE(queue="default"), bytes(ULID1))
     assert score is None
@@ -2560,7 +2559,7 @@ async def test_clean_drop_stale_indexes_skipped_when_flag_false(state_manager):
         patch.object(state_manager.task_state, "drop_stale_indexes", AsyncMock(return_value=[])) as task_drop,
         patch.object(state_manager.dead_queue, "drop_stale_indexes", AsyncMock(return_value=[])) as dlq_drop,
     ):
-        await state_manager.clean()
+        await Cleaner(state_manager).run(CleanerOptions())
 
     routing_drop.assert_not_called()
     task_drop.assert_not_called()
@@ -2581,7 +2580,7 @@ async def test_clean_drop_stale_indexes_calls_all_three_adapters(state_manager):
             state_manager.dead_queue, "drop_stale_indexes", AsyncMock(return_value=["dlq-idx-v1"])
         ) as dlq_drop,
     ):
-        await state_manager.clean(drop_stale_indexes=True)
+        await Cleaner(state_manager).run(CleanerOptions(drop_stale_indexes=True))
 
     routing_drop.assert_called_once()
     task_drop.assert_called_once()
@@ -2597,7 +2596,7 @@ async def test_clean_orphaned_dlq_skipped_when_flag_false(state_manager):
     with patch.object(
         state_manager.dead_queue, "clean_orphaned_entries", AsyncMock(return_value=0)
     ) as dlq_clean:
-        await state_manager.clean()
+        await Cleaner(state_manager).run(CleanerOptions())
 
     dlq_clean.assert_not_called()
 
@@ -2608,7 +2607,7 @@ async def test_clean_orphaned_dlq_calls_dead_queue(state_manager):
     with patch.object(
         state_manager.dead_queue, "clean_orphaned_entries", AsyncMock(return_value=2)
     ) as dlq_clean:
-        await state_manager.clean(clean_orphaned_dlq=True)
+        await Cleaner(state_manager).run(CleanerOptions(clean_orphaned_dlq=True))
 
     dlq_clean.assert_called_once()
 
@@ -3002,7 +3001,7 @@ async def test_delete_queue_does_not_leave_a_concurrently_recached_config(
     )
 
 
-# ── record_terminal_task: one transaction ─────────────────────────────────────
+# ── a placeholder spawned stuck: one transaction ──────────────────────────────
 
 
 def _placeholder_task(dag_run_id: ULID, status: TaskStatus = TaskStatus.FAILED) -> Task:
@@ -3014,9 +3013,9 @@ def _placeholder_task(dag_run_id: ULID, status: TaskStatus = TaskStatus.FAILED) 
 
 
 @pytest.mark.asyncio
-async def test_record_terminal_task_writes_everything_in_one_transaction(state_manager_real_ta):
+async def test_a_stuck_placeholder_is_written_in_one_transaction(state_manager_real_ta):
     """
-    Blob, DLQ entry, run membership and terminal counters all land from one call.
+    Blob, DLQ entry, run membership and terminal counters all land from one spawn.
 
     Real-backend test: the point is the actual writes, not that four adapter methods were
     invoked. A stub would show the calls and tell us nothing about what is in the store.
@@ -3027,7 +3026,7 @@ async def test_record_terminal_task_writes_everything_in_one_transaction(state_m
     await state_manager_real_ta.submit_tasks_batch([anchor])
 
     placeholder = _placeholder_task(dag_run_id)
-    await state_manager_real_ta.record_terminal_task(placeholder)
+    await state_manager_real_ta.spawn([placeholder])
 
     saved = await state_manager_real_ta.task_state.get_task(placeholder.id)
     assert saved is not None
@@ -3043,14 +3042,13 @@ async def test_record_terminal_task_writes_everything_in_one_transaction(state_m
 
 
 @pytest.mark.asyncio
-async def test_record_terminal_task_writes_nothing_when_the_transaction_fails(state_manager_real_ta):
+async def test_a_stuck_placeholder_writes_nothing_when_the_transaction_fails(state_manager_real_ta):
     """
     A failed commit leaves no partial placeholder behind.
 
     This is what folding the four writes into one pipeline buys. Sequentially, a failure
-    after the blob save left a task invisible to can_resume_dag_run -- precisely the state
-    record_terminal_task exists to prevent -- or a run reporting `running` with a stuck
-    task in it.
+    after the blob save left a task invisible to can_resume_dag_run, or a run reporting
+    `running` with a stuck task in it.
 
     Real-backend test by nature: it asserts on store contents after a rolled-back
     MULTI/EXEC.
@@ -3060,7 +3058,7 @@ async def test_record_terminal_task_writes_nothing_when_the_transaction_fails(st
     anchor.dag_run_id = dag_run_id
     await state_manager_real_ta.submit_tasks_batch([anchor])
 
-    real_pipeline = state_manager_real_ta.task_state.pipeline
+    real_pipeline = state_manager_real_ta.task_state.data_store.pipeline
 
     def failing_pipeline(transaction: bool = True):
         pipe = real_pipeline(transaction=transaction)
@@ -3072,9 +3070,9 @@ async def test_record_terminal_task_writes_nothing_when_the_transaction_fails(st
         return pipe
 
     placeholder = _placeholder_task(dag_run_id)
-    with patch.object(state_manager_real_ta.task_state, "pipeline", failing_pipeline):
+    with patch.object(state_manager_real_ta.task_state.data_store, "pipeline", failing_pipeline):
         with pytest.raises(RuntimeError, match="commit failed"):
-            await state_manager_real_ta.record_terminal_task(placeholder)
+            await state_manager_real_ta.spawn([placeholder])
 
     assert await state_manager_real_ta.task_state.get_task(placeholder.id) is None
     detail = await state_manager_real_ta.task_state.get_dag_run(dag_run_id)
@@ -3085,12 +3083,12 @@ async def test_record_terminal_task_writes_nothing_when_the_transaction_fails(st
 
 
 @pytest.mark.asyncio
-async def test_record_terminal_task_saga_mode_still_records_everything(saga_state_manager):
+async def test_a_stuck_placeholder_in_saga_mode_still_records_everything(saga_state_manager):
     """Without an atomic adapter the same four writes happen sequentially, blob first."""
     dag_run_id = ULID1
     placeholder = _placeholder_task(dag_run_id)
 
-    await saga_state_manager.record_terminal_task(placeholder)
+    await saga_state_manager.spawn([placeholder])
 
     assert await saga_state_manager.task_state.get_task(placeholder.id) is not None
     assert saga_state_manager.task_state.registered_dag_run_tasks == [(dag_run_id, placeholder.id, False)]
@@ -3134,7 +3132,7 @@ async def test_cancel_queued_tasks_empties_queues_and_records_dag_runs(reset_sm)
         task.set_status(TaskStatus.SUBMITTED)
         await sm.task_submit.submit_task(task)
 
-    assert await sm.cancel_queued_tasks({"default", "other"}) == 2
+    assert await Cleaner(sm).cancel_queued_tasks({"default", "other"}) == 2
 
     for task_id in (plain.id, in_dag.id):
         saved = await sm.task_state.get_task(task_id)
@@ -3154,8 +3152,8 @@ async def test_cancel_queued_tasks_empties_queues_and_records_dag_runs(reset_sm)
 @pytest.mark.asyncio
 async def test_cancel_queued_tasks_with_nothing_queued(reset_sm):
     """An empty queue set or empty queues cancel nothing."""
-    assert await reset_sm.cancel_queued_tasks(set()) == 0
-    assert await reset_sm.cancel_queued_tasks({"default"}) == 0
+    assert await Cleaner(reset_sm).cancel_queued_tasks(set()) == 0
+    assert await Cleaner(reset_sm).cancel_queued_tasks({"default"}) == 0
 
 
 @pytest.mark.asyncio
@@ -3167,7 +3165,7 @@ async def test_clean_cancel_queued_tasks_uses_every_known_queue(state_manager_re
     task.set_status(TaskStatus.SUBMITTED)
     await sm.task_submit.submit_task(task)
 
-    await sm.clean(cancel_queued_tasks=True)
+    await Cleaner(sm).run(CleanerOptions(cancel_queued_tasks=True))
 
     saved = await sm.task_state.get_task(task.id)
     assert saved is not None
@@ -3201,7 +3199,7 @@ async def test_clear_scheduled_and_dlq_cancels_scheduled_and_empties_dlq(reset_s
     await sm.task_state.save_task(failed)
     await sm.dead_queue.add_to_dlq(failed, dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1))
 
-    assert await sm.clear_scheduled_and_dlq({"default"}, dt.datetime.now(dt.UTC)) == 1
+    assert await Cleaner(sm).clear_scheduled_and_dlq({"default"}, dt.datetime.now(dt.UTC)) == 1
 
     saved = await sm.task_state.get_task(retry.id)
     assert saved is not None
@@ -3362,13 +3360,13 @@ async def test_a_deleted_queue_with_scheduled_tasks_is_reported_stranded(real_sm
     await real_sm.routing.save_queue_config(QueueConfig(name="retired"))
     await _put(real_sm, "retired", TaskStatus.SCHEDULED)
     await _put(real_sm, "default", TaskStatus.SCHEDULED)
-    assert await real_sm.stranded_scheduled_queues() == set()
+    assert await Cleaner(real_sm).stranded_scheduled_queues() == set()
 
     await real_sm.routing.delete_queue("retired")
 
-    assert await real_sm.stranded_scheduled_queues() == {"retired"}
+    assert await Cleaner(real_sm).stranded_scheduled_queues() == {"retired"}
     with caplog.at_level(logging.WARNING, logger="jobbers.state_manager"):
-        await real_sm.clean(report_stranded_scheduled=True)
+        await Cleaner(real_sm).run(CleanerOptions(report_stranded_scheduled=True))
     assert "Queue 'retired' was deleted but still holds scheduled tasks" in caplog.text
 
 

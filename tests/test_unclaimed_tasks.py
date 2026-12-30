@@ -3,7 +3,7 @@ A task a worker popped but never claimed, and the Cleaner check that puts it bac
 
 A pop takes the task off its queue; the worker's claim (``SUBMITTED -> STARTED``) is a later
 write. A worker killed in between leaves the task stored ``SUBMITTED`` in no queue, which
-nothing would ever run. ``StateManager.clean(unclaimed_task_age=...)`` finds such tasks
+nothing would ever run. ``CleanerOptions(unclaimed_task_age=...)`` finds such tasks
 (``get_unqueued_submitted_tasks``) and puts them back with a new ``submitted_at``.
 
 A task popped just before the Cleaner's scan looks the same, so the put-back races a live
@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 from ulid import ULID
 
+from jobbers.cleaner import Cleaner, CleanerOptions
 from jobbers.models.dag import DagRunStatus
 from jobbers.models.task import Task, TaskStatus
 from jobbers.registry import register_task, reset_registry
@@ -86,7 +87,7 @@ async def test_a_task_popped_by_a_worker_that_died_is_put_back_and_runs_once(sm)
     assert (await _pop(sm)) is not None  # the worker dies here, before its claim
     assert await _unclaimed(sm) == [task.id]
 
-    await sm.clean(unclaimed_task_age=NOW)
+    await Cleaner(sm).run(CleanerOptions(unclaimed_task_age=NOW))
 
     assert await _unclaimed(sm) == []
     await _drain(sm)
@@ -100,7 +101,7 @@ async def test_a_queued_task_is_left_alone(sm):
     await sm.submit_task(task)
     before = (await _stored(sm, task.id)).submitted_at
 
-    await sm.clean(unclaimed_task_age=NOW)
+    await Cleaner(sm).run(CleanerOptions(unclaimed_task_age=NOW))
 
     assert (await _stored(sm, task.id)).submitted_at == before
     await _drain(sm)
@@ -113,7 +114,7 @@ async def test_a_task_younger_than_the_age_is_left_alone(sm):
     await sm.submit_task(task)
     assert (await _pop(sm)) is not None
 
-    await sm.clean(unclaimed_task_age=dt.timedelta(hours=1))
+    await Cleaner(sm).run(CleanerOptions(unclaimed_task_age=dt.timedelta(hours=1)))
 
     assert await _unclaimed(sm) == [task.id]
 
@@ -133,7 +134,7 @@ async def test_a_claim_that_lands_between_the_scan_and_the_put_back_wins(sm, mon
         return found
 
     monkeypatch.setattr(sm.task_state, "get_unqueued_submitted_tasks", _then_claim)
-    assert await sm._requeue_unclaimed_tasks({"default"}, dt.datetime.now(dt.UTC)) == 0
+    assert await Cleaner(sm)._requeue_unclaimed_tasks({"default"}, dt.datetime.now(dt.UTC)) == 0
 
     assert (await _stored(sm, task.id)).status == TaskStatus.COMPLETED
     assert await _pop(sm) is None
@@ -153,7 +154,7 @@ async def test_a_put_back_that_lands_before_a_live_claim_wins(sm):
     popped = await _pop(sm)
     assert popped is not None
 
-    assert await sm._requeue_unclaimed_tasks({"default"}, dt.datetime.now(dt.UTC)) == 1
+    assert await Cleaner(sm)._requeue_unclaimed_tasks({"default"}, dt.datetime.now(dt.UTC)) == 1
     await TaskProcessor(sm).process(popped)  # the live worker's claim loses
 
     assert CALLS == {}
@@ -170,7 +171,7 @@ async def test_a_lost_dag_task_no_longer_holds_its_run_forever(sm):
     )
     assert (await _pop(sm)) is not None  # A is lost
 
-    await sm.clean(unclaimed_task_age=NOW)
+    await Cleaner(sm).run(CleanerOptions(unclaimed_task_age=NOW))
     await _drain(sm)
 
     run = await sm.get_dag_run(dag_run_id)

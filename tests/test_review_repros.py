@@ -31,6 +31,7 @@ from jobbers.adapters.redis import (
     RedisTaskSubmit,
 )
 from jobbers.adapters.sql import SQLDeadQueue, SQLTaskState, SQLTaskSubmit
+from jobbers.cleaner import Cleaner, CleanerOptions
 from jobbers.context import get_current_task
 from jobbers.migrations.runner import run_migrations
 from jobbers.models.dag import DagRunStatus
@@ -57,7 +58,7 @@ async def _cleaner_stalls(sm, task_id: ULID) -> None:
     (stored,) = await sm.task_state.get_tasks_bulk([task_id])
     assert stored is not None
     stored.set_status(TaskStatus.STALLED)
-    assert await sm._mark_task_stale(stored, needs_dlq=False, now=dt.datetime.now(dt.UTC))
+    assert await Cleaner(sm)._mark_task_stale(stored, needs_dlq=False, now=dt.datetime.now(dt.UTC))
     # The stall's transition records the run outcome in the same transaction.
 
 
@@ -83,7 +84,7 @@ def _registry():
                 if behaviour == "stall_then_expected":
                     raise ValueError("expected, after the stall")
                 if behaviour == "stall_then_cancel":
-                    sm.signal_cancel(me.id)
+                    sm.cancels.signal_cancel(me.id)
                     await asyncio.sleep(10)
             return dict(RESULTS.get(task_name, {}))
 
@@ -455,7 +456,7 @@ async def test_a_sigterm_during_post_processing_leaves_the_run_resumable(sm):
         del sm.submit_in_scope
 
     assert "second" not in await _by_name(sm, dag_run_id)  # the follow-on work was lost
-    await sm.clean(frozen_continuation_age=dt.timedelta(microseconds=1))
+    await Cleaner(sm).run(CleanerOptions(frozen_continuation_age=dt.timedelta(microseconds=1)))
     stored = await _get(sm, a.id)
     assert stored.status in TaskStatus.stuck_statuses(), f"stored {stored.status}: nothing can resume it"
     assert (await sm.can_resume_dag_run(dag_run_id)).resumable
@@ -542,7 +543,7 @@ async def test_the_cleaner_stalls_a_task_into_a_dlq_on_another_backend(mixed_sm)
     await mixed_sm.task_state.update_task_heartbeat(task)
     await mixed_sm.routing.save_queue_config(QueueConfig(name="default"))
 
-    await mixed_sm.clean(stale_time=dt.timedelta(minutes=30))
+    await Cleaner(mixed_sm).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
 
     assert (await mixed_sm.task_state.get_task(task.id)).status == TaskStatus.STALLED
     assert [t.id for t in await mixed_sm.dead_queue.get_by_ids([str(task.id)])] == [task.id]

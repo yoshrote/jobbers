@@ -224,7 +224,7 @@ class DummyTaskState:
         raise NotImplementedError("DummyTaskState.close_dag_run_task")
 
     async def register_dag_run_task(self, dag_run_id: ULID, task_id: ULID, *, closed: bool) -> None:
-        """Record direct run membership so record_terminal_task's bookkeeping is assertable."""
+        """Record direct run membership so _stage_terminal_record's bookkeeping is assertable."""
         self.registered_dag_run_tasks.append((dag_run_id, task_id, closed))
 
     async def record_dag_run_task_terminal(self, dag_run_id: ULID, task_id: ULID, outcome: object) -> None:

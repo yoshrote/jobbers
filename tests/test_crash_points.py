@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from jobbers import db
+from jobbers.cleaner import Cleaner, CleanerOptions
 from jobbers.context import get_current_task
 from jobbers.models.dag import DagRunStatus
 from jobbers.models.task import Task, TaskStatus
@@ -218,7 +219,7 @@ async def _recover(sm, dag_run_id: ULID, rounds: int = 12) -> None:
             pass
         if await _status(sm, dag_run_id) == DagRunStatus.COMPLETE:
             return
-        await sm.clean(stale_time=TINY, frozen_continuation_age=TINY)
+        await Cleaner(sm).run(CleanerOptions(stale_time=TINY, frozen_continuation_age=TINY))
         if (await sm.can_resume_dag_run(dag_run_id)).resumable:
             await sm.resume_dag_run(dag_run_id)
 

@@ -935,7 +935,7 @@ async def test_stage_remove_heartbeat_removes_from_stale_detection(task_adapter)
 
 
 # ── atomic_save_if_status ────────────────────────────────────────────────────
-# This is what the Cleaner's stale-task sweep (StateManager._mark_task_stale)
+# This is what the Cleaner's stale-task sweep (Cleaner._mark_task_stale)
 # calls to CAS-guard a STALLED write -- plus an optional DLQ add -- against a
 # live worker's own CAS-guarded write landing first. No common contract test
 # exercised it before, on any backend.
@@ -1888,7 +1888,7 @@ async def test_register_dag_run_task_adds_a_never_submitted_task_to_the_run(task
 
     Run membership is otherwise a side effect of enqueueing, which such a task never does,
     and a task missing from the run index is invisible to can_resume_dag_run. Mirrors what
-    ``StateManager.record_terminal_task`` does, hence the ``save_task`` first -- the SQL
+    ``StateManager._stage_terminal_record`` does, hence the ``save_task`` first -- the SQL
     backend derives ``task_ids`` from the tasks table while the Redis backends derive it
     from the pending/closed sets, so only the pair satisfies both.
     """
@@ -1930,7 +1930,7 @@ async def test_register_dag_run_task_closed_does_not_hold_the_run_open(task_adap
 
 # ── staged DAG-run membership and terminal counters ───────────────────────────
 #
-# These back StateManager.record_terminal_task, which has to get a never-submitted
+# These back StateManager._stage_terminal_record, which has to get a never-submitted
 # terminal task's blob, run membership and terminal outcome into one transaction.
 
 
@@ -2019,7 +2019,7 @@ async def test_stage_record_dag_run_task_terminal_matches_the_unstaged_call(task
 @pytest.mark.asyncio
 async def test_membership_and_terminal_counters_commit_together(task_adapter):
     """
-    Both staged writes land from one transaction — the shape record_terminal_task needs.
+    Both staged writes land from one transaction — the shape _stage_terminal_record needs.
 
     Registered-but-no-outcome leaves a run reporting `running` with a stuck task in it;
     outcome-but-no-membership leaves the task invisible to can_resume_dag_run.

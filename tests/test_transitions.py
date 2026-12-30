@@ -70,7 +70,7 @@ async def test_transition_is_a_compare_and_set(state_manager_real_ta):
 
 # ── enforcement: no task record is written outside transition, except these ─────────
 
-# ``commit`` is ``_UnitOfWork.commit``: the staged writes with no status guard.
+# ``commit`` is ``UnitOfWork.commit``: the staged writes with no status guard.
 WRITERS = {
     "save_task",
     "stage_save",
@@ -88,8 +88,7 @@ ALLOWED_WRITERS = {
     ("state_manager.py", "dispatch_fanout"): "a fan-out's pre-saved collector, in the dispatch's spawn",
     ("state_manager.py", "record_fanout"): "the same write: dispatch_fanout's staging function for spawn",
     ("state_manager.py", "_dispatch_cron_dag_locked"): "a cron run's new root task",
-    ("state_manager.py", "record_terminal_task"): "a task terminal before it exists (a router placeholder)",
-    ("state_manager.py", "save_record"): "_UnitOfWork's staging: its commit or transition is what is checked",
+    ("unit_of_work.py", "save_record"): "UnitOfWork's staging: its commit or transition is what is checked",
     ("sql_transaction.py", "execute"): "SQLTransactionBatch.execute: commits what the adapters staged",
 }
 

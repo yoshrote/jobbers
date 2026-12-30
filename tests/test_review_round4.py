@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from ulid import ULID
 
+from jobbers.cleaner import Cleaner, CleanerOptions
 from jobbers.models.cron_dag import CronDAGEntry
 from jobbers.models.dag import DAGNode, DynamicFanOut, TaskResult
 from jobbers.models.queue_config import QueueConfig, RatePeriod
@@ -162,7 +163,8 @@ async def test_a_heartbeat_between_the_cleaners_read_and_write_keeps_the_task(sm
     await sm.submit_task(task)
     await _start_with_a_stale_heartbeat(sm)
 
-    original = sm._mark_task_stale
+    cleaner = Cleaner(sm)
+    original = cleaner._mark_task_stale
 
     async def _beat_first(stale: Task, needs_dlq: bool, now: dt.datetime) -> bool:
         live = await _get(sm, stale.id)
@@ -171,9 +173,9 @@ async def test_a_heartbeat_between_the_cleaners_read_and_write_keeps_the_task(sm
         await sm.task_state.update_task_heartbeat(live)  # the worker heartbeats after the Cleaner's read
         return await original(stale, needs_dlq, now)
 
-    monkeypatch.setattr(sm, "_mark_task_stale", _beat_first)
+    monkeypatch.setattr(cleaner, "_mark_task_stale", _beat_first)
 
-    marked = await sm._mark_stalled_tasks(
+    marked = await cleaner._mark_stalled_tasks(
         {"default"}, dt.timedelta(milliseconds=100), dt.datetime.now(dt.UTC)
     )
 
@@ -188,7 +190,7 @@ async def test_a_stale_heartbeat_is_still_marked_stalled(sm):
     await sm.submit_task(task)
     await _start_with_a_stale_heartbeat(sm)
 
-    marked = await sm._mark_stalled_tasks(
+    marked = await Cleaner(sm)._mark_stalled_tasks(
         {"default"}, dt.timedelta(milliseconds=100), dt.datetime.now(dt.UTC)
     )
 
@@ -266,7 +268,7 @@ async def test_a_task_put_back_after_its_worker_died_keeps_no_heartbeat(sm):
     assert await _pop(sm) is not None  # ... and the worker dies here, before its claim
 
     assert (await _get(sm, task.id)).heartbeat_at is None
-    await sm.clean(unclaimed_task_age=NOW)
+    await Cleaner(sm).run(CleanerOptions(unclaimed_task_age=NOW))
 
     stored = await _get(sm, task.id)
     assert stored.status == TaskStatus.SUBMITTED

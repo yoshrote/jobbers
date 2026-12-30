@@ -7,15 +7,14 @@ import os
 import time
 from collections import defaultdict
 from contextlib import contextmanager
-from dataclasses import dataclass
-from enum import StrEnum
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from croniter import croniter
 from opentelemetry import metrics
 from ulid import ULID
 
 from jobbers import registry
+from jobbers.cancellation import CancelRegistry
 from jobbers.constants import DEFAULT_QUEUE, DEFAULT_ROLE
 from jobbers.models.cron_dag import ConcurrencyPolicy
 from jobbers.models.dag import (
@@ -29,18 +28,17 @@ from jobbers.models.dag import (
     collect_queues,
 )
 from jobbers.models.queue_config import QueueConfig
-from jobbers.models.saga import PendingSagaWrite, SagaWrite
 from jobbers.models.task import Task, TaskAlreadyExistsError, TaskPagination
 from jobbers.models.task_config import DeadLetterPolicy
 from jobbers.models.task_status import ALLOWED_TRANSITIONS, TaskStatus
-from jobbers.protocols import CancellationKind, RoutingBackendReadOnlyError
+from jobbers.protocols import RoutingBackendReadOnlyError
+from jobbers.unit_of_work import UnitOfWork
 
 if TYPE_CHECKING:
     from collections.abc import (
         Awaitable,
         Callable,
         Collection,
-        Coroutine,
         Iterable,
         Iterator,
         Mapping,
@@ -58,6 +56,7 @@ if TYPE_CHECKING:
         FanoutInit,
         ScopeCloseResult,
     )
+    from jobbers.models.saga import PendingSagaWrite
     from jobbers.protocols import (
         AtomicCronDAGSchedulerProtocol,
         AtomicDagRunProtocol,
@@ -79,12 +78,7 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 meter = metrics.get_meter(__name__)
 tasks_dead_lettered = meter.create_counter("tasks_dead_lettered", unit="1")
-stale_cancellations_published = meter.create_counter("stale_cancellations_published", unit="1")
 tasks_completed_after_stale = meter.create_counter("tasks_completed_after_stale", unit="1")
-frozen_continuations_marked = meter.create_counter("frozen_continuations_marked", unit="1")
-unclaimed_tasks_requeued = meter.create_counter("unclaimed_tasks_requeued", unit="1")
-saga_writes_redone = meter.create_counter("saga_writes_redone", unit="1")
-stored_cancels_found = meter.create_counter("stored_cancels_found", unit="1")
 config_refreshes = meter.create_counter("config_refreshes", unit="1")
 
 # How often a process re-checks the shared config version before trusting its cached
@@ -104,225 +98,9 @@ _UNSTARTED_STATUSES = frozenset({TaskStatus.SCHEDULED, TaskStatus.SUBMITTED})
 _CANCEL_ATTEMPTS = 4
 
 
-class _UnitOfWork:
-    """
-    The writes that accompany one change to task state: the one place each is routed.
-
-    The task state's own writes (records, run membership and outcomes, scopes) are always
-    staged into its transaction. A write to another store -- the queue, scheduler, DLQ,
-    cron scheduler -- is staged there too when that store shares the task state's
-    datastore connection (the ``_atomic_*`` attributes and ``_queue_shared``, decided by
-    ``backend_key``), and otherwise runs after the commit, in the order added. Either way
-    it happens only if the transaction commits (for ``transition``, only if the
-    compare-and-set applied). That order is the one every write path relies on: the task
-    record first, then the stores that point at it, so a crash in between leaves a record
-    a resume or the Cleaner can act on.
-    """
-
-    def __init__(self, sm: StateManager) -> None:
-        self._sm = sm
-        self._staged: list[Callable[[TransactionHandle], None]] = []
-        self._after: list[Callable[[], Awaitable[None]]] = []
-
-    def _add(
-        self,
-        stage: Callable[[TransactionHandle], None] | None,
-        after: Callable[[], Awaitable[None]],
-        recorded: PendingSagaWrite | None = None,
-    ) -> _UnitOfWork:
-        """
-        Stage *stage*, or run *after* once the transaction commits.
-
-        A *recorded* write is one whose loss would strand its task (``SagaWrite``): when
-        it runs after the commit, its record is staged into the transaction, and cleared
-        once it ran. A crash or store error in between leaves the record, and the
-        Cleaner redoes the write (``clean(saga_write_age=...)``).
-        """
-        if stage is not None:
-            self._staged.append(stage)
-            return self
-        if recorded is None:
-            self._after.append(after)
-            return self
-        state = self._sm._atomic_state
-        self._staged.append(lambda pipe: state.stage_record_saga_write(pipe, recorded))
-
-        async def _run_and_clear() -> None:
-            await after()
-            await self._sm._clear_saga_write(recorded)
-
-        self._after.append(_run_and_clear)
-        return self
-
-    def dlq_add(self, task: Task, now: dt.datetime) -> _UnitOfWork:
-        dlq = self._sm._atomic_dlq
-        return self._add(
-            (lambda pipe: dlq.stage_add(pipe, task, now)) if dlq is not None else None,
-            lambda: self._sm.dead_queue.add_to_dlq(task, now),
-            PendingSagaWrite.new(SagaWrite.DLQ_ADD, task.id, now),
-        )
-
-    def dlq_remove(self, task: Task) -> _UnitOfWork:
-        dlq = self._sm._atomic_dlq
-        return self._add(
-            (lambda pipe: dlq.stage_remove(pipe, task.id, task.queue, task.name))
-            if dlq is not None
-            else None,
-            lambda: self._sm.dead_queue.remove_from_dlq(task.id, task.queue, task.name),
-        )
-
-    def scheduler_add(self, task: Task, run_at: dt.datetime) -> _UnitOfWork:
-        scheduler = self._sm._atomic_scheduler
-        return self._add(
-            (lambda pipe: scheduler.stage_add(pipe, task, run_at)) if scheduler is not None else None,
-            lambda: self._sm.task_scheduler.add(task, run_at),
-            PendingSagaWrite.new(SagaWrite.SCHEDULER_ADD, task.id, run_at),
-        )
-
-    def scheduler_remove(self, task: Task) -> _UnitOfWork:
-        scheduler = self._sm._atomic_scheduler
-        return self._add(
-            (lambda pipe: scheduler.stage_remove(pipe, task.id, task.queue))
-            if scheduler is not None
-            else None,
-            lambda: self._sm.task_scheduler.remove(task.id, task.queue),
-        )
-
-    def state(self, op: Callable[[TransactionHandle], None]) -> _UnitOfWork:
-        """Stage a task-state write: always in the transaction."""
-        self._staged.append(op)
-        return self
-
-    def save_record(self, task: Task) -> _UnitOfWork:
-        state = self._sm._atomic_state
-        return self.state(lambda pipe: state.stage_save(pipe, task))
-
-    def submit(self, task: Task) -> _UnitOfWork:
-        """
-        Submit the task (already set ``SUBMITTED``): its record, run membership and queue entry.
-
-        With a separate queue the record and its run membership are committed first,
-        ``SUBMITTED`` in no queue, and the entry follows: a crash in between is a task the
-        Cleaner's unclaimed-task check puts back. Membership is never left to follow the
-        commit: a DAG cancel marks the run, then lists its tasks, and must find every task
-        whose record committed before the mark.
-        """
-        state = self._sm._atomic_state
-        if self._sm._queue_shared:
-            return self.state(lambda pipe: state.stage_submit_task(pipe, task))
-        self.save_record(task)
-        self.state(lambda pipe: state.stage_register_dag_run(pipe, task))
-        self._after.append(lambda: self._sm.task_submit.enqueue(task))
-        return self
-
-    def remove_from_queue(self, task: Task) -> _UnitOfWork:
-        """
-        Take the task's queue entry away, if the queue shares the transaction.
-
-        Otherwise it is left: a queue entry left behind is harmless, because the worker
-        that pops it fails its claim, a compare-and-set from ``SUBMITTED``, and drops it.
-        """
-        state = self._sm._atomic_state
-        if self._sm._queue_shared:
-            self.state(lambda pipe: state.stage_remove_from_queue(pipe, task))
-        return self
-
-    def heartbeat(self, task: Task) -> _UnitOfWork:
-        """Create the task's heartbeat lease (``task.heartbeat_at``): the claim's."""
-        state = self._sm._atomic_state
-        return self.state(lambda pipe: state.stage_set_heartbeat(pipe, task))
-
-    def remove_heartbeat(self, task: Task) -> _UnitOfWork:
-        state = self._sm._atomic_state
-        return self.state(lambda pipe: state.stage_remove_heartbeat(pipe, task))
-
-    def requeue(self, task: Task, *, reopen_scope: bool = False) -> _UnitOfWork:
-        """
-        Put the task (already set ``SUBMITTED``) back on its queue, forgetting its run outcome.
-
-        *reopen_scope* also clears the task's registrant mark in its fan-out arm scope. The
-        reopen, the record and the outcome forget are one transaction; a separate queue's
-        entry follows the commit, so no worker can pop the task before its reopen landed.
-        """
-        state = self._sm._atomic_state
-        dag_run_id, scope_id = task.dag_run_id, task.scope_id
-        if reopen_scope and dag_run_id is not None and scope_id is not None:
-            self.state(lambda pipe: state.stage_reopen_scope_task(pipe, dag_run_id, scope_id, task.id))
-        if self._sm._queue_shared:
-            return self.state(lambda pipe: state.stage_requeue(pipe, task))
-        self.save_record(task)
-        if dag_run_id is not None:
-            self.state(lambda pipe: state.stage_forget_dag_run_task_outcomes(pipe, dag_run_id, [task.id]))
-        self._after.append(lambda: self._sm.task_submit.enqueue(task))
-        return self
-
-    def cron_dispatched(
-        self, cron_id: ULID, next_run_at: dt.datetime, active_task_id: ULID | None
-    ) -> _UnitOfWork:
-        """
-        Reschedule a cron entry and, for SKIP_IF_RUNNING (*active_task_id* set), mark its new run active.
-
-        After the commit (a cron scheduler on another datastore), the two still commit
-        together when that scheduler has transactions of its own.
-        """
-        from jobbers.protocols import AtomicCronDAGSchedulerProtocol
-
-        cron = self._sm._atomic_cron
-        scheduler = self._sm.cron_dag_scheduler
-
-        def stage(pipe: TransactionHandle, target: AtomicCronDAGSchedulerProtocol) -> None:
-            target.stage_reschedule(pipe, cron_id, next_run_at)
-            if active_task_id is not None:
-                target.stage_set_active_run(pipe, cron_id, active_task_id, nx=False)
-
-        async def after() -> None:
-            if isinstance(scheduler, AtomicCronDAGSchedulerProtocol):
-                pipe = scheduler.pipeline(transaction=True)
-                stage(pipe, scheduler)
-                await pipe.execute()
-                return
-            await scheduler.reschedule(cron_id, next_run_at)
-            if active_task_id is not None:
-                await scheduler.set_active_run(cron_id, active_task_id, nx=False)
-
-        return self._add((lambda pipe: stage(pipe, cron)) if cron is not None else None, after)
-
-    def cron_clear_active_run(self, cron_id: ULID) -> _UnitOfWork:
-        cron = self._sm._atomic_cron
-        return self._add(
-            (lambda pipe: cron.stage_clear_active_run(pipe, cron_id)) if cron is not None else None,
-            lambda: self._sm.cron_dag_scheduler.clear_active_run(cron_id),
-        )
-
-    def stage(self, pipe: TransactionHandle) -> None:
-        for op in self._staged:
-            op(pipe)
-
-    async def run_after(self) -> None:
-        for op in self._after:
-            await op()
-
-    async def commit(self) -> None:
-        """Commit the staged writes in one transaction, then run the rest (no status guard)."""
-        pipe = self._sm._atomic_state.pipeline(transaction=True)
-        self.stage(pipe)
-        await pipe.execute()
-        await self.run_after()
-
-
 def _run_outcome(task: Task) -> DagRunOutcome:
     """Return the outcome a terminal DAG task counts as in its run: failed for a stuck status."""
     return "failed" if task.status in TaskStatus.stuck_statuses() else "completed"
-
-
-def _same_submission(read: Task) -> Callable[[Task], bool]:
-    """Guard a write on the stored task still carrying the ``submitted_at`` of *read*."""
-    seen = read.submitted_at
-
-    def _check(stored: Task) -> bool:
-        return stored.submitted_at == seen
-
-    return _check
 
 
 # A write that takes a DAG task from one of these statuses into a queue or the scheduler
@@ -379,40 +157,8 @@ def _dag_run_uses_fan_in(tasks: list[Task]) -> bool:
     return False
 
 
-class CancelReason(StrEnum):
-    """Why a _CancelHandle's event was set: a user-initiated cancel, or the Cleaner marking the task STALLED."""
-
-    USER = "user"
-    STALE = "stale"
-
-
-@dataclass
-class _CancelHandle:
-    """Per-in-flight-task cancel wait state, registered for the duration of TaskProcessor.run()."""
-
-    event: asyncio.Event
-    dag_run_id: ULID | None
-    reason: CancelReason = CancelReason.USER
-    # Set once the task's function is done (or, for a continuation redo, from the start):
-    # from then on a user or DAG cancel is ignored, so post-processing always runs in
-    # full. A STALE cancel (the Cleaner marked the task STALLED) still gets through.
-    shielded: bool = False
-
-
 class TaskException(Exception):
     "Top-level exception for stuff gone wrong."
-
-    pass
-
-
-class UserCancellationError(Exception):
-    """Exception raised when a task is cancelled by user request."""
-
-    pass
-
-
-class StaleTaskCancelledError(Exception):
-    """Raised when a worker is told to abort a task the Cleaner already marked STALLED."""
 
     pass
 
@@ -476,7 +222,7 @@ class StateManager:
         self._config_checked_at: float | None = None
         self.submission_limiter = SubmissionRateLimiter(self.get_queue_config)
         self.current_tasks_by_queue: dict[str, set[ULID]] = defaultdict(set)
-        self._cancel_events: dict[ULID, _CancelHandle] = {}
+        self._cancels = CancelRegistry(task_state, cancellation_bus)
         self.dead_queue: DeadQueueProtocol = dead_queue
         self.task_scheduler = task_scheduler
         self.cron_dag_scheduler = cron_dag_scheduler
@@ -533,6 +279,11 @@ class StateManager:
         )
 
     @property
+    def cancels(self) -> CancelRegistry:
+        """This worker's cancel handles for its running tasks (jobbers.cancellation)."""
+        return self._cancels
+
+    @property
     def active_tasks_per_queue(self) -> dict[str, int]:
         return {q: len(ids) for q, ids in self.current_tasks_by_queue.items()}
 
@@ -545,86 +296,16 @@ class StateManager:
         finally:
             self.current_tasks_by_queue[task.queue].remove(task.id)
 
-    @contextmanager
-    def cancel_event(self, task_id: ULID, dag_run_id: ULID | None = None) -> Iterator[None]:
-        self._cancel_events[task_id] = _CancelHandle(asyncio.Event(), dag_run_id)
-        try:
-            yield
-        finally:
-            self._cancel_events.pop(task_id, None)
-
-    def signal_cancel(self, task_id: ULID, reason: CancelReason = CancelReason.USER) -> bool:
-        handle = self._cancel_events.get(task_id)
-        if handle is None or (handle.shielded and reason == CancelReason.USER):
-            return False
-        handle.reason = reason
-        handle.event.set()
-        return True
-
-    def signal_cancel_dag(self, dag_run_id: ULID) -> int:
-        """Fire the cancel event for every in-flight, unshielded task on this worker in dag_run_id."""
-        n = 0
-        for handle in self._cancel_events.values():
-            if handle.dag_run_id == dag_run_id and not handle.shielded:
-                handle.event.set()
-                n += 1
-        return n
-
-    def shield_from_user_cancel(self, task_id: ULID) -> None:
-        """
-        Stop a user or DAG cancel from interrupting this task: its function is done.
-
-        Called by the worker the moment a task's function returns or raises, and at the
-        start of a continuation redo. What follows is the framework's own work (writing
-        the outcome, post-processing), and a cancel that arrives during it does not
-        rewrite the outcome: a task that completed stays COMPLETED and runs its
-        post-processing in full, and a cancelling run cancels what it spawns instead.
-        """
-        handle = self._cancel_events.get(task_id)
-        if handle is not None:
-            handle.shielded = True
-
-    def cancel_reason(self, task_id: ULID) -> CancelReason | None:
-        """Return the reason the last-fired cancel signal was raised for this task, if any."""
-        handle = self._cancel_events.get(task_id)
-        return handle.reason if handle is not None else None
-
-    async def _mark_task_stale(self, task: Task, needs_dlq: bool, now: dt.datetime) -> bool:
-        """
-        CAS-guard the Cleaner's STALLED write against the task's currently stored status.
-
-        ``task`` is a snapshot captured earlier in clean()'s stale scan -- a live worker
-        may have legitimately completed/failed/cancelled it in the meantime via its own
-        CAS-guarded write. Only applies the write (and only adds a DLQ entry) if the
-        *stored* status is still STARTED; otherwise the worker's outcome wins and this
-        is a no-op. Returns whether the write was applied.
-
-        It is also guarded on the stored heartbeat still being the one the Cleaner judged
-        stale (``task.heartbeat_at``): a worker that heartbeats between the read and this
-        write is alive, and keeps its task.
-        """
-        judged = task.heartbeat_at
-
-        def _same_heartbeat(stored: Task) -> bool:
-            return stored.heartbeat_at == judged
-
-        uow = self._unit_of_work()
-        if needs_dlq:
-            uow.dlq_add(task, now)
-        return await self.transition(
-            task, expected=TaskStatus.STARTED, uow=uow, require=_same_heartbeat, with_heartbeat=True
-        )
-
-    def _unit_of_work(self) -> _UnitOfWork:
+    def _unit_of_work(self) -> UnitOfWork:
         """Start collecting the writes that accompany one status change (see ``transition``)."""
-        return _UnitOfWork(self)
+        return UnitOfWork(self)
 
     async def transition(
         self,
         task: Task,
         *,
         expected: TaskStatus,
-        uow: _UnitOfWork | None = None,
+        uow: UnitOfWork | None = None,
         require: Callable[[Task], bool] | None = None,
         with_heartbeat: bool = False,
     ) -> bool:
@@ -637,7 +318,7 @@ class StateManager:
         DAG task's outcome is recorded in the same transaction, and a write that loses
         records nothing, so a task the Cleaner marked STALLED is never counted again by its
         worker's late outcome. *uow* carries the writes to other stores that go with the change (see
-        ``_UnitOfWork``); they happen only if the write applies. *require*, if given, must
+        ``UnitOfWork``); they happen only if the write applies. *require*, if given, must
         also accept the stored task; *with_heartbeat* gives it the stored heartbeat (see
         ``AtomicTaskStateProtocol.atomic_save_if_status``). Returns whether the write applied.
 
@@ -709,7 +390,7 @@ class StateManager:
             logger.info("Task %s cancelled instead of %s: its DAG run is being cancelled.", task.id, was)
         return applied
 
-    async def create_task(self, task: Task, *, uow: _UnitOfWork | None = None) -> bool:
+    async def create_task(self, task: Task, *, uow: UnitOfWork | None = None) -> bool:
         """
         Save a brand-new task, compare-and-set on its absence: creating a task never overwrites one.
 
@@ -738,304 +419,6 @@ class StateManager:
                 pipe, task.dag_run_id, task.id, _run_outcome(task)
             )
 
-    async def clean(
-        self,
-        rate_limit_age: dt.timedelta | None = None,
-        stale_time: dt.timedelta | None = None,
-        dlq_age: dt.timedelta | None = None,
-        completed_task_age: dt.timedelta | None = None,
-        recover_orphaned_scheduled: bool = False,
-        drop_stale_indexes: bool = False,
-        clean_orphaned_dlq: bool = False,
-        sweep_in_progress_dag_runs: bool = False,
-        cancel_queued_tasks: bool = False,
-        clear_scheduled_and_dlq: bool = False,
-        report_stranded_scheduled: bool = False,
-        frozen_continuation_age: dt.timedelta | None = None,
-        unclaimed_task_age: dt.timedelta | None = None,
-        saga_write_age: dt.timedelta | None = None,
-    ) -> None:
-        """
-        Clean up the state manager.
-
-        ``saga_write_age`` redoes every scheduler or DLQ add recorded more than that long
-        ago that never finished (``_redo_saga_writes``): with a store on another datastore
-        than the task state, its write follows the commit, and a crash in between would
-        leave a task ``SCHEDULED`` that is never dispatched, or failed and out of the DLQ.
-
-        ``unclaimed_task_age`` puts back in its queue every task stored SUBMITTED, submitted
-        more than that long ago, that is in no queue (``_requeue_unclaimed_tasks``): a
-        worker popped it and died before claiming it.
-
-        ``frozen_continuation_age`` marks CONTINUATION_FAILED every DAG task whose function
-        completed more than that long ago but whose post-processing never finished
-        (``_mark_frozen_continuations``): the stall check's counterpart for the part of a
-        task's lifetime after its function returns.
-
-        ``sweep_in_progress_dag_runs`` lets ``completed_task_age`` also delete DAG runs
-        that still have a task in flight. Meant for developer environments: a swept run's
-        remaining joins and collectors never fire.
-
-        ``cancel_queued_tasks`` empties every queue through ``cancel_queued_tasks``, for
-        developer environments. It runs before the other operations, so a later
-        ``completed_task_age`` sweep in the same call sees the cancellations.
-        ``clear_scheduled_and_dlq`` does the same for scheduled tasks, through
-        ``clear_scheduled_and_dlq``, and also empties the dead letter queue.
-
-        ``report_stranded_scheduled`` changes nothing: it logs a warning for every queue
-        that holds scheduled tasks but no longer exists (``stranded_scheduled_queues``).
-        """
-        now = dt.datetime.now(dt.UTC)
-        queues = set(await self.get_all_queues())
-
-        if report_stranded_scheduled:
-            for stranded in sorted(await self.stranded_scheduled_queues()):
-                logger.warning(
-                    "Queue %r was deleted but still holds scheduled tasks, which will never be "
-                    "dispatched; recreate the queue and add it to a role to release them.",
-                    stranded,
-                )
-        if cancel_queued_tasks:
-            await self.cancel_queued_tasks(queues)
-        if clear_scheduled_and_dlq:
-            await self.clear_scheduled_and_dlq(queues, now)
-
-        clean_ops: list[Coroutine[Any, Any, object]] = []
-
-        if drop_stale_indexes:
-            clean_ops.append(self._drop_stale_indexes())
-        if clean_orphaned_dlq:
-            clean_ops.append(self._clean_orphaned_dlq())
-        if rate_limit_age:
-            clean_ops.append(self.task_submit.clean_rate_limiter(queues, now, rate_limit_age))
-
-        if dlq_age:
-            clean_ops.append(self.dead_queue.clean(now - dlq_age))
-
-        if completed_task_age:
-            clean_ops.append(self.task_state.clean_terminal_tasks(now, completed_task_age))
-            clean_ops.append(self._clean_dag_runs(now, completed_task_age, sweep_in_progress_dag_runs))
-
-        if recover_orphaned_scheduled:
-            clean_ops.append(self.task_scheduler.recover_orphans(now))
-
-        if frozen_continuation_age:
-            clean_ops.append(self._mark_frozen_continuations(now - frozen_continuation_age))
-
-        if unclaimed_task_age:
-            clean_ops.append(self._requeue_unclaimed_tasks(queues, now - unclaimed_task_age))
-
-        if saga_write_age:
-            clean_ops.append(self._redo_saga_writes(now - saga_write_age))
-
-        if stale_time:
-            clean_ops.append(self._mark_stalled_tasks(queues, stale_time, now))
-
-        await asyncio.gather(*clean_ops)
-
-    # ── Cleaner checks ──────────────────────────────────────────────────────
-    # Each finds tasks something should have moved on and nothing will, and moves each
-    # with a guarded ``transition``: a live worker whose own write lands first wins, and
-    # the check leaves that task alone.
-
-    @staticmethod
-    async def _repair_each(found: Iterable[_T], repair: Callable[[_T], Awaitable[_T | None]]) -> list[_T]:
-        """
-        Apply *repair* to each item a Cleaner check found, concurrently; return the ones written.
-
-        *repair* makes the guarded write for one stored task (or recorded write) and returns
-        it as written, or None if its guard lost (something else moved the task on first,
-        and that stands).
-        """
-        written = await asyncio.gather(*(repair(t) for t in found))
-        return [t for t in written if t is not None]
-
-    async def _mark_stalled_tasks(self, queues: set[str], stale_time: dt.timedelta, now: dt.datetime) -> int:
-        """
-        Mark STALLED each running task whose heartbeat is older than its interval; return how many.
-
-        The heartbeat interval and DLQ policy are read off the task itself, copied there
-        from its TaskConfig by Task.attach_config: the Cleaner never imports the task
-        module. A stalled task never closes out of its DAG run, so the run stays open and
-        resumable. Each worker still running a task marked here is told to abort it.
-        """
-        found = [
-            task
-            async for task in self.task_state.get_stale_tasks(queues, stale_time)
-            if task.status == TaskStatus.STARTED
-            and task.max_heartbeat_interval is not None
-            and task.heartbeat_at is not None
-            and now - task.heartbeat_at > task.max_heartbeat_interval
-        ]
-
-        async def _stall(stored: Task) -> Task | None:
-            task = stored.model_copy(deep=True)
-            task.set_status(TaskStatus.STALLED)
-            needs_dlq = task.dead_letter_policy == DeadLetterPolicy.SAVE
-            if not await self._mark_task_stale(task, needs_dlq, now):
-                logger.info("Task %s resolved before the Cleaner could mark it stale; skipping.", task.id)
-                return None
-            tags: dict[str, str | int] = {"queue": task.queue, "task": task.name, "version": task.version}
-            if needs_dlq:
-                logger.info("Task %s sent to dead letter queue.", task.id)
-                tasks_dead_lettered.add(1, tags)
-            await self.cancellation_bus.publish_stale_cancellation(task.id)
-            stale_cancellations_published.add(1, tags)
-            return task
-
-        return len(await self._repair_each(found, _stall))
-
-    async def _clean_dag_runs(
-        self, now: dt.datetime, max_age: dt.timedelta, include_in_progress: bool
-    ) -> None:
-        """
-        Age out DAG runs, then drop the scheduler entries of any scheduled task deleted with one.
-
-        Only the developer sweep (``include_in_progress``) deletes a run with a scheduled
-        task in it. Its scheduler entry is in another store, so it is removed after the
-        run's transaction: left behind, it would be listed by ``/scheduled-tasks`` and
-        found due by the Scheduler with no task record behind it.
-        """
-        scheduled = await self.task_state.clean_dag_runs(
-            now, max_age, include_in_progress=include_in_progress
-        )
-        for task_id, queue in scheduled:
-            await self.task_scheduler.remove(task_id, queue)
-
-    async def _requeue_unclaimed_tasks(self, queues: set[str], submitted_before: dt.datetime) -> int:
-        """
-        Put back in its queue each task a worker popped but never claimed; return how many.
-
-        A pop takes the task off its queue, and the claim (``claim_task``) is a later write,
-        so a worker killed in between leaves the task stored SUBMITTED in no queue, with no
-        heartbeat: no worker pops it, the stall check never sees it, a resume does not see
-        it (it is not stuck), and in a DAG run it keeps the run in progress forever.
-
-        The put-back is a compare-and-set on the stored task being SUBMITTED *with the
-        submitted_at the Cleaner read*, and it writes a new submitted_at. A worker that
-        popped the task just before this scan and claims it now races the put-back on the
-        same record: its claim is guarded on the submitted_at it popped (``claim_task``),
-        so whichever saves first wins and the other finds it moved on. The task runs once.
-        A put-back that wins over a live worker only sends the task to the back of its
-        queue.
-        """
-
-        async def _put_back(stored: Task) -> Task | None:
-            task = stored.model_copy(deep=True)
-            task.set_status(TaskStatus.SUBMITTED)  # a new submitted_at: the claim guard's token
-            # No heartbeat to clean up: the claim creates the lease in its own transaction,
-            # so a task whose claim never committed holds none.
-            applied = await self.transition(
-                task,
-                expected=TaskStatus.SUBMITTED,
-                uow=self._unit_of_work().requeue(task),
-                require=_same_submission(stored),
-            )
-            if not applied or task.status != TaskStatus.SUBMITTED:
-                return None  # lost to a claim, or cancelled instead: its DAG run is being cancelled
-            unclaimed_tasks_requeued.add(1, {"queue": task.queue, "task": task.name})
-            logger.warning(
-                "Task %s was stored SUBMITTED in no queue (popped by a worker that died "
-                "before claiming it); put back in queue %s.",
-                task.id,
-                task.queue,
-            )
-            return task
-
-        found = await self.task_state.get_unqueued_submitted_tasks(queues, submitted_before)
-        return len(await self._repair_each(found, _put_back))
-
-    async def _mark_frozen_continuations(self, completed_before: dt.datetime) -> int:
-        """
-        Mark CONTINUATION_FAILED each DAG task whose post-processing never finished.
-
-        A worker saves a DAG task COMPLETED with ``continuation_pending`` set, runs its
-        post-processing (successors, routers, fan-outs, joins, the scope close), then
-        closes it out of its run, clearing the flag in the same transaction. A task
-        still flagged long after it completed lost its worker in between: SIGKILL, an
-        out-of-memory kill, a lost machine, or a SIGTERM the worker could not finish
-        through. Nothing else would ever notice -- the task is not stuck, so the run
-        reports ``running`` and cannot be resumed, its successors never run, and the
-        sweep deletes the run once it is old, since a COMPLETED task is not in flight.
-
-        Marked CONTINUATION_FAILED, it is stuck like any failure: the run shows it, it
-        goes to the DLQ per its stored policy, and a resume redoes only the
-        post-processing, which is safe to redo. The write is guarded on the stored task
-        still being COMPLETED with the flag set, so a worker that was only slow and
-        closed the task in the meantime wins; one still running when this lands finds
-        its own close refused (``finalize_dag_run_task``) and leaves the task to a resume.
-        """
-
-        async def _mark(stored: Task) -> Task | None:
-            task = stored.model_copy(deep=True)
-            completed = stored.completed_at.isoformat() if stored.completed_at else "an unknown time"
-            task.errors.append(
-                f"post_process did not finish: the task completed at {completed} but was never "
-                "closed out of its run (its worker was likely killed); marked by the Cleaner"
-            )
-            task.set_status(TaskStatus.CONTINUATION_FAILED)
-            applied = await self._save_failure(
-                task,
-                TaskStatus.COMPLETED,
-                needs_dlq=task.dead_letter_policy == DeadLetterPolicy.SAVE,
-                require=lambda current: current.continuation_pending,
-                report_lost=False,
-            )
-            if not applied:
-                return None
-            logger.warning(
-                "Task %s completed at %s but its post-processing never finished; marked CONTINUATION_FAILED.",
-                task.id,
-                completed,
-            )
-            frozen_continuations_marked.add(1, {"queue": task.queue, "task": task.name})
-            return task
-
-        found = await self.task_state.get_frozen_continuations(completed_before)
-        return len(await self._repair_each(found, _mark))
-
-    async def _redo_saga_writes(self, recorded_before: dt.datetime) -> int:
-        """
-        Redo each scheduler or DLQ add recorded before the cutoff and never cleared; return how many.
-
-        Only a store on another datastore than the task state is written after the commit
-        (``_UnitOfWork``), and only those writes are recorded. Each is redone from the
-        stored task, and only while the task is still where the write left it: a scheduler
-        add while it is ``SCHEDULED``, a DLQ add while it is stuck. Both adds overwrite, so
-        redoing one that did run (its clear was lost) changes nothing. A redo racing the
-        task moving on is harmless too: a scheduler entry for a task no longer
-        ``SCHEDULED`` loses its dispatch's compare-and-set and is dropped, and a DLQ entry
-        for one no longer stuck is removed by a DLQ resubmit. A later write of the same
-        kind for the task replaces the record, so the one read here is always its latest.
-        """
-
-        async def _redo(write: PendingSagaWrite) -> PendingSagaWrite | None:
-            stored = await self.task_state.get_task(write.task_id)
-            redone = False
-            if stored is None:
-                pass  # deleted since: nothing to point at
-            elif write.kind == SagaWrite.SCHEDULER_ADD and stored.status == TaskStatus.SCHEDULED:
-                await self.task_scheduler.add(stored, write.at)
-                redone = True
-            elif write.kind == SagaWrite.DLQ_ADD and stored.status in TaskStatus.stuck_statuses():
-                await self.dead_queue.add_to_dlq(stored, write.at)
-                redone = True
-            await self.task_state.clear_saga_write(write)
-            if not redone or stored is None:
-                return None
-            saga_writes_redone.add(1, {"kind": write.kind.value, "queue": stored.queue, "task": stored.name})
-            logger.warning(
-                "Task %s: its %s never finished after its state change committed; redone.",
-                write.task_id,
-                write.kind.value,
-            )
-            return write
-
-        found = [
-            w for kind in SagaWrite for w in await self.task_state.get_saga_writes(kind, recorded_before)
-        ]
-        return len(await self._repair_each(found, _redo))
-
     async def _clear_saga_write(self, write: PendingSagaWrite) -> None:
         """Clear a saga write's record once it ran; a lost clear only makes the Cleaner redo it."""
         try:
@@ -1047,24 +430,6 @@ class StateManager:
                 write.kind.value,
                 exc_info=True,
             )
-
-    async def _drop_stale_indexes(self) -> None:
-        """Drop RediSearch indexes from older schema generations across all adapters."""
-        dropped = []
-        for names in await asyncio.gather(
-            self.routing.drop_stale_indexes(),
-            self.task_state.drop_stale_indexes(),
-            self.dead_queue.drop_stale_indexes(),
-        ):
-            dropped.extend(names)
-        if dropped:
-            logger.info("Dropped stale RediSearch indexes: %s", dropped)
-
-    async def _clean_orphaned_dlq(self) -> None:
-        """Remove DLQ index entries whose task blob no longer exists (Redis/RedisJSON only)."""
-        removed = await self.dead_queue.clean_orphaned_entries()
-        if removed:
-            logger.info("Removed %d orphaned DLQ entries", removed)
 
     async def get_next_task(self, queues: Collection[str], pop_timeout: float = 0) -> Task | None:
         """
@@ -1288,7 +653,7 @@ class StateManager:
 
         A ``transition`` from ``SCHEDULED``: a task cancelled (or otherwise moved on) since
         it was scheduled stays as it is. The scheduler removal and the queue entry go with
-        the write (see ``_UnitOfWork``).
+        the write (see ``UnitOfWork``).
 
         next_due_bulk's Lua script already removed the task from the schedule-queue sorted
         set before this is called, so the removal's ZREM is a no-op; the HDEL cleans up
@@ -1335,7 +700,7 @@ class StateManager:
         but the entry is still rescheduled.
 
         Ordering guarantee: the fan-in sets, the root task's submission and the reschedule
-        are one unit of work (``_UnitOfWork.cron_dispatched``): one transaction when the
+        are one unit of work (``UnitOfWork.cron_dispatched``): one transaction when the
         cron scheduler shares the task state's datastore, and otherwise the task state
         first and the reschedule after its commit. A crash in between fires the occurrence
         again on the next poll (a tolerable duplicate); the cron schedule is never lost.
@@ -1564,7 +929,7 @@ class StateManager:
         Cancels compare-and-set from ``SUBMITTED`` in turn (``_cancel_if_unstarted``).
 
         A ``STARTED`` claim creates the task's heartbeat lease in the same transaction
-        (``_UnitOfWork.heartbeat``): a worker killed before the commit leaves neither, so
+        (``UnitOfWork.heartbeat``): a worker killed before the commit leaves neither, so
         there is never a ``STARTED`` task the stall check cannot find, nor a heartbeat for a
         task that is not ``STARTED``, and a claim that loses has nothing to undo.
 
@@ -1584,68 +949,6 @@ class StateManager:
             task.heartbeat_at = dt.datetime.now(dt.UTC)
             uow.heartbeat(task)
         return await self.transition(task, expected=TaskStatus.SUBMITTED, uow=uow, require=_still_popped)
-
-    async def cancel_queued_tasks(self, queues: set[str]) -> int:
-        """
-        Cancel every task waiting in *queues*, for resetting queues in development.
-
-        Each queued (``SUBMITTED``) task is taken off its queue and saved ``CANCELLED``, the
-        way a cancel request would, so nothing is left half-gone: a DAG task becomes a
-        stuck task its run records, and the run stays resumable or ages out like any other.
-        Scheduled retries and running tasks are not touched. A task a worker claims
-        mid-reset is left running rather than cancelled (see ``_cancel_if_unstarted``).
-        Returns the number of tasks cancelled.
-        """
-        cancelled = 0
-        for queue in sorted(queues):
-            seen: set[ULID] = set()
-            while True:
-                page = await self.task_state.get_all_tasks(
-                    TaskPagination(queue=queue, status=TaskStatus.SUBMITTED, limit=100)
-                )
-                # A page of only ids already handled means the backend can't see past them
-                # (a saga-mode queue entry outlives its CANCELLED save); stop rather than spin.
-                fresh = [t for t in page if t.id not in seen and t.status == TaskStatus.SUBMITTED]
-                if not fresh:
-                    break
-                seen.update(t.id for t in fresh)
-                cancelled += len((await self._cancel_unstarted(fresh))[0])
-        if cancelled:
-            logger.info("Cancelled %d queued tasks across %d queues", cancelled, len(queues))
-        return cancelled
-
-    async def clear_scheduled_and_dlq(self, queues: set[str], now: dt.datetime) -> int:
-        """
-        Cancel every scheduled task in *queues* and empty the dead letter queue, for development.
-
-        Scheduled tasks (delayed retries and delayed submissions alike) are taken off the
-        scheduler and saved ``CANCELLED`` through ``_cancel_unstarted``, so a DAG run records
-        them like any other cancellation. A scheduler entry whose task is no longer
-        ``SCHEDULED`` is just removed. DLQ entries are removed without touching the tasks
-        they point at: a failed DAG task stays failed, and its run stays resumable.
-        Returns the number of scheduled tasks cancelled.
-        """
-        cancelled = 0
-        for queue in sorted(queues):
-            seen: set[ULID] = set()
-            while True:
-                page = await self.task_scheduler.get_by_filter(
-                    queue=queue, task_name=None, task_version=None, limit=100, start_after=None
-                )
-                fresh = [t for t, _ in page if t.id not in seen]
-                if not fresh:
-                    break
-                seen.update(t.id for t in fresh)
-                current = await self.task_state.get_tasks_bulk([t.id for t in fresh])
-                scheduled = [t for t in current if t is not None and t.status == TaskStatus.SCHEDULED]
-                scheduled_ids = {t.id for t in scheduled}
-                for entry in fresh:
-                    if entry.id not in scheduled_ids:
-                        await self.task_scheduler.remove(entry.id, queue)
-                cancelled += len((await self._cancel_unstarted(scheduled))[0])
-        await self.dead_queue.clean(now)
-        logger.info("Cancelled %d scheduled tasks and cleared the dead letter queue", cancelled)
-        return cancelled
 
     async def request_dag_cancellation(self, dag_run_id: ULID) -> DAGCancelResult | None:
         """
@@ -1843,70 +1146,6 @@ class StateManager:
                 logger.info("Task %s is no longer %s; another retry got to it first.", task.id, expected)
         return retried
 
-    async def monitor_task_cancellation(self, task_id: ULID) -> None:
-        """Wait for a cancel signal for this task and raise the matching error when it arrives."""
-        handle = self._cancel_events.get(task_id)
-        if handle is None:
-            return
-        while True:
-            await handle.event.wait()
-            if handle.reason == CancelReason.STALE:
-                logger.warning("Task %s aborted locally: already marked STALLED by cleaner.", task_id)
-                raise StaleTaskCancelledError(f"Task {task_id} was marked stale by the cleaner.")
-            if not handle.shielded:
-                logger.info("Received cancellation signal for task %s", task_id)
-                raise UserCancellationError(f"Task {task_id} was cancelled by user request.")
-            # Set just before the shield went up: the function is done, so the cancel is moot.
-            logger.info("Task %s: ignoring a cancel that arrived after its function finished.", task_id)
-            handle.event.clear()
-
-    async def poll_stored_cancellations(self) -> int:
-        """
-        Signal each running task on this worker that a stored cancel names; return how many.
-
-        Reads, in one round trip, the cancel requests on the leases of this worker's
-        unshielded tasks and the cancel flags of their DAG runs: what a missed broadcast
-        would have said. A request for a task whose function already finished is moot,
-        so shielded tasks are not asked about.
-        """
-        live = {task_id: h for task_id, h in self._cancel_events.items() if not h.shielded}
-        if not live:
-            return 0
-        runs = sorted({h.dag_run_id for h in live.values() if h.dag_run_id is not None})
-        requested, cancelling = await self.task_state.get_cancel_requests(sorted(live), runs)
-        signalled = 0
-        for task_id in requested:
-            if not live[task_id].event.is_set() and self.signal_cancel(task_id):
-                signalled += 1
-        for run in cancelling:
-            if any(h.dag_run_id == run and not h.event.is_set() for h in live.values()):
-                signalled += self.signal_cancel_dag(run)
-        if signalled:
-            stored_cancels_found.add(signalled)
-            logger.warning("Found %d stored cancel(s) whose broadcast this worker missed.", signalled)
-        return signalled
-
-    async def run_cancel_poller(self, interval: float) -> None:
-        """Run ``poll_stored_cancellations`` every *interval* seconds, until cancelled."""
-        while True:
-            await asyncio.sleep(interval)
-            try:
-                await self.poll_stored_cancellations()
-            except Exception:
-                logger.warning(
-                    "Could not read stored cancel requests; trying again next interval.", exc_info=True
-                )
-
-    async def run_cancel_listener(self) -> None:
-        """Subscribe to the shared cancellations channel and signal matching active tasks."""
-        async for msg in self.cancellation_bus.listen_cancellations():
-            if msg.kind == CancellationKind.TASK:
-                self.signal_cancel(msg.id)
-            elif msg.kind == CancellationKind.STALE:
-                self.signal_cancel(msg.id, reason=CancelReason.STALE)
-            else:
-                self.signal_cancel_dag(msg.id)
-
     # Proxy methods
     async def get_refresh_tag(self, role: str) -> ULID:
         return await self.routing_notifications.get_refresh_tag(role)
@@ -1992,7 +1231,7 @@ class StateManager:
         now = dt.datetime.now(dt.UTC)
         created: list[Task] = []
         stopped = False
-        uows: list[_UnitOfWork] = []
+        uows: list[UnitOfWork] = []
 
         def plan(
             stored: list[Task | None], cancelling: frozenset[ULID]
@@ -2360,15 +1599,6 @@ class StateManager:
             remaining.append("scheduled")
         return remaining
 
-    async def stranded_scheduled_queues(self) -> set[str]:
-        """
-        Return queues holding scheduled tasks that no longer exist.
-
-        Those tasks are never dispatched: the Scheduler finds work by configured queue.
-        Recreating the queue (and putting it in a role) makes them visible again.
-        """
-        return await self.task_scheduler.scheduled_queues() - set(await self.get_all_queues())
-
     async def delete_queue(self, queue_name: str) -> None:
         # Invalidate *after* the delete, not before: a concurrent `get_queue_config` on
         # this replica between a pre-delete invalidation and the delete itself would
@@ -2613,50 +1843,16 @@ class StateManager:
         close_result = cast("list[int]", results[-1])
         return int(close_result[1])
 
-    async def record_terminal_task(self, task: Task, *, dead_letter: bool = True) -> None:
+    def _stage_terminal_record(self, uow: UnitOfWork, task: Task, *, stuck: bool) -> None:
         """
-        Persist a task that was created already in a terminal status and never submitted.
+        Stage a task created already terminal: its record, run membership (pending if stuck) and run outcome.
 
-        The router placeholder is the only such task. Going through the normal submit path
-        is not an option (it is terminal before it exists), but ``save_task`` alone is not
-        enough either: DAG-run membership is a side effect of *enqueueing*, so a
-        save-only task would be absent from ``get_dag_run``'s task list and therefore
-        invisible to ``can_resume_dag_run`` -- which is exactly the mechanism it needs.
-        Hence the explicit ``register_dag_run_task``.
-
-        A stuck task stays pending (matching ``finalize_dag_run_task``, which deliberately
-        never closes one, so the run remains resumable); a non-stuck one is registered
-        already closed. Note the caller is responsible for ordering: closing a task can
-        drive the run's pending count to zero and sweep it, so anything that must already
-        be pending has to be submitted first.
-
-        **One transaction.** The record, run membership and run outcome are not
-        independent: a record without the membership write is the
-        invisible-to-``can_resume_dag_run`` task this method exists to avoid, and
-        membership without the outcome leaves the run reporting ``running`` with a stuck
-        task sitting in it. The DLQ entry joins the transaction when the DLQ shares the
-        task state's connection, and follows the commit otherwise.
+        ``spawn`` uses it for a task it records stuck (a router placeholder, or one spawned
+        into a cancelling run). Saving the record is not enough: DAG-run membership is
+        written by a submit, not by a record save, so a save-only task would be missing
+        from its run and invisible to ``can_resume_dag_run``. A stuck task stays pending,
+        so the run remains resumable; a non-stuck one is registered already closed.
         """
-        stuck = task.status in TaskStatus.stuck_statuses()
-        now = task.completed_at or dt.datetime.now(dt.UTC)
-        needs_dlq = bool(
-            dead_letter
-            and stuck
-            and task.task_config
-            and task.task_config.dead_letter_policy == DeadLetterPolicy.SAVE
-        )
-        uow = self._unit_of_work()
-        self._stage_terminal_record(uow, task, stuck=stuck)
-        if needs_dlq:
-            uow.dlq_add(task, now)
-        await uow.commit()
-
-        if needs_dlq:
-            logger.info("Task %s sent to dead letter queue.", task.id)
-            tasks_dead_lettered.add(1, {"queue": task.queue, "task": task.name, "version": task.version})
-
-    def _stage_terminal_record(self, uow: _UnitOfWork, task: Task, *, stuck: bool) -> None:
-        """Stage a terminal task's record, its run membership (pending if stuck) and its run outcome."""
         state, dag_run = self._atomic_state, self._atomic_dag_run
         uow.save_record(task)
         dag_run_id = task.dag_run_id

@@ -97,7 +97,7 @@ class SQLTaskSubmit:
 
         Writes the queue entry only. The record and the task's DAG-run membership are
         task-state data, committed before this by the caller's transaction
-        (``StateManager``'s ``_UnitOfWork.submit``), so a cancel listing the run's tasks
+        (``UnitOfWork.submit``), so a cancel listing the run's tasks
         between that commit and this entry already finds the task.
         """
         assert task.submitted_at  # noqa: S101

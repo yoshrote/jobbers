@@ -339,7 +339,7 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
         Return which of *task_ids* hold a cancel request, and which of *dag_run_ids* are being cancelled.
 
         One round trip however many ids: a worker asks this for its running tasks every
-        cancel-poll interval (``StateManager.poll_stored_cancellations``).
+        cancel-poll interval (``CancelRegistry.poll_stored_cancellations``).
         """
         ...
 
@@ -697,7 +697,7 @@ class AtomicTaskStateProtocol(TaskStateProtocol, Protocol):  # pragma: no cover
         """
         Stage recording *write*, replacing any earlier one of its kind for its task.
 
-        ``_UnitOfWork`` stages it with the task-state change a saga write follows, and
+        ``UnitOfWork`` stages it with the task-state change a saga write follows, and
         clears it once the write ran; the Cleaner redoes one still recorded
         (``StateManager.clean(saga_write_age=...)``).
         """

@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 from ulid import ULID
 
+from jobbers.cleaner import Cleaner
 from jobbers.models.dag import DagRunStatus
 from jobbers.models.task import TaskStatus
 from jobbers.registry import register_task, reset_registry
@@ -38,7 +39,7 @@ def _registry():
             t for t in await sm.task_state.get_tasks_bulk([ULID.from_str(kwargs["self_id"])]) if t is not None
         ]
         stored.set_status(TaskStatus.STALLED)
-        assert await sm._mark_task_stale(stored, needs_dlq=False, now=dt.datetime.now(dt.UTC))
+        assert await Cleaner(sm)._mark_task_stale(stored, needs_dlq=False, now=dt.datetime.now(dt.UTC))
         return {"value": 1}
 
     @register_task(name="after", version=0)

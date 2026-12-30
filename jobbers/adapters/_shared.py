@@ -1468,7 +1468,7 @@ class _SharedRedisTaskSubmitBase:
         what makes ``submit_task()`` unsafe to call for a task whose blob was just saved,
         or that was already submitted once before, e.g. a requeue). The record and the
         task's DAG-run membership are task-state data, committed before this by the
-        caller's transaction (``StateManager``'s ``_UnitOfWork.submit``), so a cancel
+        caller's transaction (``UnitOfWork.submit``), so a cancel
         listing the run's tasks in between already finds the task.
         """
         assert task.submitted_at  # noqa: S101

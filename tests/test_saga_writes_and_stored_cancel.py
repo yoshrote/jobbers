@@ -40,11 +40,13 @@ from jobbers.adapters.sql import (
     SQLTaskState,
     SQLTaskSubmit,
 )
+from jobbers.cancellation import CancelReason
+from jobbers.cleaner import Cleaner, CleanerOptions
 from jobbers.models.saga import SagaWrite
 from jobbers.models.task import Task, TaskStatus
 from jobbers.models.task_config import DeadLetterPolicy
 from jobbers.registry import register_task, reset_registry
-from jobbers.state_manager import CancelReason, StateManager
+from jobbers.state_manager import StateManager
 from jobbers.task_processor import TaskProcessor
 from jobbers.utils.mermaid_dag import parse_mermaid_dag
 
@@ -174,7 +176,7 @@ async def test_a_lost_scheduler_add_is_redone_by_the_cleaner(sm, monkeypatch):
     assert await sm.task_scheduler.get_run_at(task.id) is None
     assert await _recorded(sm, SagaWrite.SCHEDULER_ADD) == [task.id]
 
-    await sm.clean(saga_write_age=NOW)
+    await Cleaner(sm).run(CleanerOptions(saga_write_age=NOW))
 
     assert await sm.task_scheduler.get_run_at(task.id) == RUN_AT
     assert await _recorded(sm, SagaWrite.SCHEDULER_ADD) == []
@@ -200,7 +202,7 @@ async def test_a_lost_scheduled_retry_is_redone_by_the_cleaner(sm, monkeypatch):
         await sm.schedule_retry_task(retry, RUN_AT)
     assert await sm.task_scheduler.get_run_at(task.id) is None
 
-    await sm.clean(saga_write_age=NOW)
+    await Cleaner(sm).run(CleanerOptions(saga_write_age=NOW))
 
     assert await sm.task_scheduler.get_run_at(task.id) == RUN_AT
 
@@ -217,12 +219,12 @@ async def test_a_lost_dlq_add_is_redone_by_the_cleaner(sm, monkeypatch):
     _fail_once(monkeypatch, sm.dead_queue, "add_to_dlq")
 
     with pytest.raises(ConnectionError):
-        await sm.clean(stale_time=dt.timedelta(minutes=30))
+        await Cleaner(sm).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
     assert (await _stored(sm, task.id)).status == TaskStatus.STALLED
     assert await sm.dead_queue.get_by_ids([str(task.id)]) == []
     assert await _recorded(sm, SagaWrite.DLQ_ADD) == [task.id]
 
-    await sm.clean(saga_write_age=NOW)
+    await Cleaner(sm).run(CleanerOptions(saga_write_age=NOW))
 
     assert [t.id for t in await sm.dead_queue.get_by_ids([str(task.id)])] == [task.id]
     assert await _recorded(sm, SagaWrite.DLQ_ADD) == []
@@ -238,7 +240,7 @@ async def test_a_write_for_a_task_that_moved_on_is_dropped_not_redone(sm, monkey
     await sm.request_task_cancellation(task.id)
     assert (await _stored(sm, task.id)).status == TaskStatus.CANCELLED
 
-    await sm.clean(saga_write_age=NOW)
+    await Cleaner(sm).run(CleanerOptions(saga_write_age=NOW))
 
     assert await sm.task_scheduler.get_run_at(task.id) is None
     assert await _recorded(sm, SagaWrite.SCHEDULER_ADD) == []
@@ -252,7 +254,7 @@ async def test_a_write_whose_clear_was_lost_is_redone_harmlessly(sm, monkeypatch
     await sm.schedule_new_task(task, RUN_AT)  # the lost clear is logged, not raised
     assert await _recorded(sm, SagaWrite.SCHEDULER_ADD) == [task.id]
 
-    await sm.clean(saga_write_age=NOW)
+    await Cleaner(sm).run(CleanerOptions(saga_write_age=NOW))
 
     assert await sm.task_scheduler.get_run_at(task.id) == RUN_AT
     assert await _recorded(sm, SagaWrite.SCHEDULER_ADD) == []
@@ -265,7 +267,7 @@ async def test_a_recent_write_is_left_to_finish(sm, monkeypatch):
     with pytest.raises(ConnectionError):
         await sm.schedule_new_task(task, RUN_AT)
 
-    await sm.clean(saga_write_age=dt.timedelta(hours=1))
+    await Cleaner(sm).run(CleanerOptions(saga_write_age=dt.timedelta(hours=1)))
 
     assert await sm.task_scheduler.get_run_at(task.id) is None
     assert await _recorded(sm, SagaWrite.SCHEDULER_ADD) == [task.id]
@@ -299,16 +301,16 @@ async def _claimed(sm: StateManager, task: Task) -> Task:
 async def test_a_missed_cancel_broadcast_is_found_by_the_poll(sm):
     """No listener runs here, so the broadcast reaches nobody: before, the task ran to completion."""
     task = await _claimed(sm, _work())
-    with sm.cancel_event(task.id):
+    with sm.cancels.cancel_event(task.id):
         await sm.request_task_cancellation(task.id)
-        handle = sm._cancel_events[task.id]
+        handle = sm.cancels._handles[task.id]
         assert not handle.event.is_set()
 
-        assert await sm.poll_stored_cancellations() == 1
+        assert await sm.cancels.poll_stored_cancellations() == 1
 
         assert handle.event.is_set()
         assert handle.reason == CancelReason.USER
-        assert await sm.poll_stored_cancellations() == 0  # signalled once
+        assert await sm.cancels.poll_stored_cancellations() == 0  # signalled once
 
 
 @pytest.mark.asyncio
@@ -319,24 +321,24 @@ async def test_a_cancelling_run_is_found_by_the_poll(sm):
     popped = await sm.task_submit.get_next_task({"default"}, pop_timeout=1)
     popped.set_status(TaskStatus.STARTED)
     assert await sm.claim_task(popped)
-    with sm.cancel_event(popped.id, dag_run_id):
+    with sm.cancels.cancel_event(popped.id, dag_run_id):
         await sm.request_dag_cancellation(dag_run_id)
 
-        assert await sm.poll_stored_cancellations() == 1
+        assert await sm.cancels.poll_stored_cancellations() == 1
 
-        assert sm._cancel_events[popped.id].event.is_set()
+        assert sm.cancels._handles[popped.id].event.is_set()
 
 
 @pytest.mark.asyncio
 async def test_a_shielded_task_is_not_asked_about(sm):
     task = await _claimed(sm, _work())
-    with sm.cancel_event(task.id):
+    with sm.cancels.cancel_event(task.id):
         await sm.request_task_cancellation(task.id)
-        sm.shield_from_user_cancel(task.id)
+        sm.cancels.shield_from_user_cancel(task.id)
 
-        assert await sm.poll_stored_cancellations() == 0
+        assert await sm.cancels.poll_stored_cancellations() == 0
 
-        assert not sm._cancel_events[task.id].event.is_set()
+        assert not sm.cancels._handles[task.id].event.is_set()
 
 
 @pytest.mark.asyncio
@@ -359,7 +361,7 @@ async def test_a_worker_that_missed_the_broadcast_cancels_its_task(sm):
     task = Task(id=ULID(), name="slow", version=0, queue="default")
     await sm.submit_task(task)
     popped = await sm.task_submit.get_next_task({"default"}, pop_timeout=1)
-    poller = asyncio.create_task(sm.run_cancel_poller(0.05))
+    poller = asyncio.create_task(sm.cancels.run_cancel_poller(0.05))
     worker = asyncio.create_task(TaskProcessor(sm).run(popped))
     try:
         await asyncio.wait_for(STARTED.wait(), timeout=10)

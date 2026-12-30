@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from jobbers import db
+from jobbers.cleaner import Cleaner, CleanerOptions
 from jobbers.models.dag import DAGNode, DagRunStatus, DynamicFanOut, TaskResult
 from jobbers.models.task import Task, TaskStatus
 from jobbers.models.task_config import DeadLetterPolicy
@@ -125,10 +126,12 @@ async def test_a_killed_worker_leaves_a_task_the_cleaner_marks_and_a_resume_fini
     assert frozen.continuation_pending
     assert not (await sm.can_resume_dag_run(dag_run_id)).resumable  # nothing is stuck yet
 
-    await sm.clean(frozen_continuation_age=dt.timedelta(hours=1))  # too recent: left alone
+    await Cleaner(sm).run(
+        CleanerOptions(frozen_continuation_age=dt.timedelta(hours=1))
+    )  # too recent: left alone
     assert (await _get(sm, a.id)).status == TaskStatus.COMPLETED
 
-    await sm.clean(frozen_continuation_age=NOW_IS_LATER)
+    await Cleaner(sm).run(CleanerOptions(frozen_continuation_age=NOW_IS_LATER))
     marked = await _get(sm, a.id)
     assert marked.status == TaskStatus.CONTINUATION_FAILED
     assert "never closed out of its run" in marked.errors[-1]
@@ -154,7 +157,7 @@ async def test_a_returned_fanout_survives_a_killed_worker(sm):
     assert (await _get(sm, s.id)).pending_fanout is not None
     assert "leaf" not in await _by_name(sm, dag_run_id)
 
-    await sm.clean(frozen_continuation_age=NOW_IS_LATER)
+    await Cleaner(sm).run(CleanerOptions(frozen_continuation_age=NOW_IS_LATER))
     assert (await sm.resume_dag_run(dag_run_id)).resumed_task_ids == [s.id]
     done = await _run(sm, s.id)
     assert done.status == TaskStatus.COMPLETED
@@ -177,7 +180,7 @@ async def test_a_slow_worker_whose_close_is_refused_leaves_the_task_for_a_resume
     real = sm.submit_in_scope
 
     async def _cleaner_runs_first(*args: Any, **kwargs: Any) -> Any:
-        await sm.clean(frozen_continuation_age=NOW_IS_LATER)
+        await Cleaner(sm).run(CleanerOptions(frozen_continuation_age=NOW_IS_LATER))
         return await real(*args, **kwargs)
 
     sm.submit_in_scope = _cleaner_runs_first
@@ -220,7 +223,7 @@ async def test_a_worker_that_closes_before_the_cleaners_write_wins(sm, monkeypat
         return snapshot
 
     monkeypatch.setattr(sm.task_state, "get_frozen_continuations", _stale_scan)
-    await sm.clean(frozen_continuation_age=NOW_IS_LATER)
+    await Cleaner(sm).run(CleanerOptions(frozen_continuation_age=NOW_IS_LATER))
 
     closed = await _get(sm, a.id)
     assert closed.status == TaskStatus.COMPLETED
@@ -236,7 +239,7 @@ async def test_a_task_that_finished_normally_is_never_marked(sm):
     await _run(sm, a.id)
     assert not (await _get(sm, a.id)).continuation_pending
 
-    await sm.clean(frozen_continuation_age=NOW_IS_LATER)
+    await Cleaner(sm).run(CleanerOptions(frozen_continuation_age=NOW_IS_LATER))
 
     assert (await _get(sm, a.id)).status == TaskStatus.COMPLETED
     assert await _status(sm, dag_run_id) == DagRunStatus.RUNNING  # B is still queued

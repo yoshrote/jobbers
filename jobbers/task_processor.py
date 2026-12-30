@@ -10,6 +10,7 @@ from typing import Annotated, Any, get_args, get_origin, get_type_hints
 from opentelemetry import metrics
 from ulid import ULID
 
+from jobbers.cancellation import CancelReason, StaleTaskCancelledError, UserCancellationError
 from jobbers.constants import RERUN_ROUTER_TASK
 from jobbers.context import _current_task as _current_task_cv
 from jobbers.models.dag import (
@@ -35,12 +36,7 @@ from jobbers.models.task import Task
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
 from jobbers.models.task_status import TaskStatus
 from jobbers.registry import get_router_config, get_task_config
-from jobbers.state_manager import (
-    CancelReason,
-    StaleTaskCancelledError,
-    StateManager,
-    UserCancellationError,
-)
+from jobbers.state_manager import StateManager
 from jobbers.utils.di import DependencyResolver
 from jobbers.utils.di import Depends as _Depends
 
@@ -421,7 +417,7 @@ class TaskProcessor:
         self._attempts: dict[ULID, _Attempt] = {}
 
     async def run(self, task: Task) -> None:
-        with self.state_manager.cancel_event(task.id, task.dag_run_id):
+        with self.state_manager.cancels.cancel_event(task.id, task.dag_run_id):
             try:
                 async with asyncio.TaskGroup() as tg:
                     process_task = tg.create_task(self.process(task))
@@ -465,7 +461,7 @@ class TaskProcessor:
                 except asyncio.CancelledError as exc:
                     if task.status == TaskStatus.CANCELLED:
                         pass  # user cancellation: the monitor saved CANCELLED
-                    elif self.state_manager.cancel_reason(task.id) == CancelReason.STALE:
+                    elif self.state_manager.cancels.cancel_reason(task.id) == CancelReason.STALE:
                         pass  # the Cleaner already marked this task STALLED; nothing to persist
                     else:
                         attempt.cancelled = exc
@@ -509,7 +505,7 @@ class TaskProcessor:
                     finally:
                         # The function is done: from here on a user or DAG cancel does not
                         # rewrite its outcome or interrupt its post-processing.
-                        self.state_manager.shield_from_user_cancel(task.id)
+                        self.state_manager.cancels.shield_from_user_cancel(task.id)
                     if isinstance(raw_result, TaskResult):
                         task.results = raw_result.results
                         dynamic_fanout = raw_result.fanout
@@ -601,7 +597,7 @@ class TaskProcessor:
     async def monitor_task_cancellation(self, task: Task) -> None:
         """Monitor for task cancellation and handle it."""
         try:
-            await self.state_manager.monitor_task_cancellation(task.id)
+            await self.state_manager.cancels.monitor_task_cancellation(task.id)
         except StaleTaskCancelledError:
             raise  # nothing to persist -- the cleaner's STALLED write is already authoritative
         except UserCancellationError:
@@ -866,7 +862,7 @@ class TaskProcessor:
             return task
         # A redo is all post-processing: no user or DAG cancel interrupts it, as none
         # interrupts a first attempt's (see process).
-        self.state_manager.shield_from_user_cancel(task.id)
+        self.state_manager.cancels.shield_from_user_cancel(task.id)
         async with self._running(task, on_cancel=self._redo_shut_down) as attempt:
             try:
                 async with self._keeping_alive(task):

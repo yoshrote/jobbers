@@ -7,6 +7,7 @@ import pytest
 from ulid import ULID
 
 from jobbers.adapters.redis import RedisTaskScheduler
+from jobbers.cancellation import CancelReason, StaleTaskCancelledError, UserCancellationError
 from jobbers.models.dag import (
     DAGNode,
     DAGTaskSpec,
@@ -21,12 +22,7 @@ from jobbers.models.task import Task, TaskStatus
 from jobbers.models.task_config import BackoffStrategy, DeadLetterPolicy
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
 from jobbers.registry import TaskConfig, register_task, reset_registry
-from jobbers.state_manager import (
-    CancelReason,
-    StaleTaskCancelledError,
-    StateManager,
-    UserCancellationError,
-)
+from jobbers.state_manager import StateManager
 from jobbers.task_processor import TaskProcessor, _spec_to_dag_node
 from jobbers.utils.mermaid_dag import parse_mermaid_dag
 
@@ -869,7 +865,7 @@ async def test_run_cancels_monitor_when_process_succeeds():
             monitor_cancelled.set()
             raise
 
-    state_manager.monitor_task_cancellation.side_effect = slow_monitor
+    state_manager.cancels.monitor_task_cancellation.side_effect = slow_monitor
 
     task_function = AsyncMock(return_value=None)
     task_config = TaskConfig(name="test_task", version=1, function=task_function, timeout=10)
@@ -902,7 +898,7 @@ async def test_run_cancels_monitor_when_process_fails():
             monitor_cancelled.set()
             raise
 
-    state_manager.monitor_task_cancellation.side_effect = slow_monitor
+    state_manager.cancels.monitor_task_cancellation.side_effect = slow_monitor
 
     task_function = AsyncMock(side_effect=RuntimeError("boom"))
     task_config = TaskConfig(name="test_task", version=1, function=task_function, timeout=10, max_retries=0)
@@ -953,7 +949,7 @@ async def test_task_processor_run_exits_early_on_cancel_signal():
         await task_started.wait()
         raise UserCancellationError(str(_task_id))
 
-    state_manager.monitor_task_cancellation.side_effect = event_monitor
+    state_manager.cancels.monitor_task_cancellation.side_effect = event_monitor
 
     with patch("jobbers.task_processor.get_task_config", return_value=task_config):
         processor = TaskProcessor(state_manager)
@@ -1019,7 +1015,7 @@ async def test_process_skips_system_cancel_when_cancel_reason_is_stale():
         queue="test_queue",
     )
     state_manager = _make_state_manager()
-    state_manager.cancel_reason = MagicMock(return_value=CancelReason.STALE)
+    state_manager.cancels.cancel_reason = MagicMock(return_value=CancelReason.STALE)
 
     async def cancel_immediately() -> dict[str, object]:
         raise asyncio.CancelledError()
@@ -1467,7 +1463,7 @@ async def test_monitor_task_cancellation_calls_handle_user_cancelled_task():
         queue="test_queue",
     )
     state_manager = _make_state_manager()
-    state_manager.monitor_task_cancellation.side_effect = UserCancellationError("cancelled")
+    state_manager.cancels.monitor_task_cancellation.side_effect = UserCancellationError("cancelled")
 
     processor = TaskProcessor(state_manager)
     with patch.object(processor, "handle_user_cancelled_task", new_callable=AsyncMock) as mock_handle:
@@ -1494,7 +1490,7 @@ async def test_monitor_task_cancellation_reraises_stale_error_without_handling()
         queue="test_queue",
     )
     state_manager = _make_state_manager()
-    state_manager.monitor_task_cancellation.side_effect = StaleTaskCancelledError("stale")
+    state_manager.cancels.monitor_task_cancellation.side_effect = StaleTaskCancelledError("stale")
 
     processor = TaskProcessor(state_manager)
     with (

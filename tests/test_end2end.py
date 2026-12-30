@@ -367,7 +367,7 @@ async def test_cancel_running_task(sm: StateManager) -> None:
     _, submitted = await sm.submit_dag(*roots, name="test-run")
     task_id = submitted[0].id
 
-    cancel_listener = asyncio.create_task(sm.run_cancel_listener())
+    cancel_listener = asyncio.create_task(sm.cancels.run_cancel_listener())
     drain_bg = asyncio.create_task(drain(sm))
     await _wait_for_started(sm, task_id)
     await asyncio.sleep(0.05)  # let the cancel listener subscribe
@@ -397,7 +397,7 @@ async def test_cancel_dag_root_leaves_downstream_unsubmitted(sm: StateManager) -
     a_node = roots[0]
     b_node = a_node._successors[0][0]
 
-    cancel_listener = asyncio.create_task(sm.run_cancel_listener())
+    cancel_listener = asyncio.create_task(sm.cancels.run_cancel_listener())
     drain_bg = asyncio.create_task(drain(sm))
     await _wait_for_started(sm, a_node.id)
     await asyncio.sleep(0.05)  # let the cancel listener subscribe

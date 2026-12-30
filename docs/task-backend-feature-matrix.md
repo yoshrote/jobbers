@@ -123,7 +123,7 @@ The task state's transaction commits first; the separate store's write runs afte
 
 ### Cron atomic sub-mode
 
-Cron DAG dispatch follows the same per-store rule. The cron scheduler is folded into the *same* transaction as task-state ops only when both share a datastore connection, detected via `backend_key` equality; its writes are `_UnitOfWork.cron_dispatched`:
+Cron DAG dispatch follows the same per-store rule. The cron scheduler is folded into the *same* transaction as task-state ops only when both share a datastore connection, detected via `backend_key` equality; its writes are `UnitOfWork.cron_dispatched`:
 
 | Cron scheduler | Task-state adapter | Cron sub-mode |
 | --- | --- | --- |

@@ -25,6 +25,7 @@ from httpx import ASGITransport, AsyncClient
 from ulid import ULID
 
 from jobbers import db
+from jobbers.cleaner import Cleaner, CleanerOptions
 from jobbers.models.dag import DAGNode, DagRunStatus, DynamicFanOut, TaskResult
 from jobbers.models.queue_config import QueueConfig
 from jobbers.models.task import Task, TaskStatus
@@ -111,7 +112,7 @@ async def test_a_dag_cancel_does_not_interrupt_a_completed_tasks_post_processing
         # The cancel lands while A's post-processing runs. Another task of the run is
         # STARTED somewhere, so the cancel is broadcast to every worker holding the run.
         await sm.request_dag_cancellation(dag_run_id)
-        sm.signal_cancel_dag(dag_run_id)
+        sm.cancels.signal_cancel_dag(dag_run_id)
         await asyncio.sleep(0.05)
         return await original(*args, **kwargs)
 
@@ -148,7 +149,9 @@ async def test_a_slow_continuation_redo_keeps_its_heartbeat(sm, monkeypatch):
     monkeypatch.setattr(sm, "submit_in_scope", _slow)
     redo = asyncio.create_task(TaskProcessor(sm).run(await _get(sm, a.id)))
     await asyncio.sleep(HEARTBEAT.total_seconds() * 2)
-    marked = await sm._mark_stalled_tasks({"default"}, dt.timedelta(milliseconds=50), dt.datetime.now(dt.UTC))
+    marked = await Cleaner(sm)._mark_stalled_tasks(
+        {"default"}, dt.timedelta(milliseconds=50), dt.datetime.now(dt.UTC)
+    )
     await redo
 
     assert marked == 0
@@ -190,7 +193,7 @@ async def test_resubmitting_a_finished_tasks_id_leaves_it_alone(sm):
     assert (await _get(sm, task.id)).status == TaskStatus.COMPLETED
     assert stored is not None
     assert stored.status == TaskStatus.COMPLETED
-    await sm.clean(unclaimed_task_age=NOW_IS_LATER)
+    await Cleaner(sm).run(CleanerOptions(unclaimed_task_age=NOW_IS_LATER))
     assert (await _get(sm, task.id)).status == TaskStatus.COMPLETED
     assert CALLS == {"second": 1}
 

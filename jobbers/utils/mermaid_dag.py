@@ -136,6 +136,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ulid import ULID
@@ -805,6 +806,11 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
     The returned nodes are fully wired (``then`` / ``merge``) and ready for
     :meth:`~jobbers.state_manager.StateManager.submit_dag`.
 
+    Each step below is one phase over the diagram's structure (``_Diagram``): read the
+    edges and labels, build the nodes, find the fan-out arms and check their boundaries,
+    decide which joins are fan-ins, wire the chain edges, then attach the router and
+    fan-out callbacks bottom-up.
+
     :param text: Raw mermaid ``flowchart TD`` text.
     :returns: Root ``DAGNode`` instances — nodes with no incoming ``-->`` edges.
     :raises MermaidParseError: If the text contains invalid node labels, an edge it does
@@ -812,72 +818,125 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
     """
     lexed = _lex_mermaid(text)
     root_queues = _take_start_edges(lexed)
-    node_labels = lexed.node_labels
-    router_labels = lexed.router_labels
-    success_edges = lexed.success_edges
-    fanout_edges = lexed.fanout_edges
-    fanin_edges = lexed.fanin_edges
-
-    all_edge_count = len(success_edges) + len(fanout_edges) + len(fanin_edges)
-    if not node_labels and not router_labels and not all_edge_count:
+    if not (
+        lexed.node_labels
+        or lexed.router_labels
+        or lexed.success_edges
+        or lexed.fanout_edges
+        or lexed.fanin_edges
+    ):
         raise MermaidParseError("No nodes found in the mermaid text.")
+    router_ids = set(lexed.router_labels)
+    _validate_router_edges(router_ids, lexed.success_edges, lexed.fanout_edges, lexed.fanin_edges)
 
-    router_ids = set(router_labels)
-    _validate_router_edges(router_ids, success_edges, fanout_edges, fanin_edges)
+    diagram = _build_diagram(lexed, root_queues, router_ids)
+    _find_arms(diagram)
+    _check_arm_boundaries(diagram, lexed)
+    _tag_router_branches(diagram)
+    _wire_chain_edges(diagram, _fan_in_collectors(diagram))
+    _attach_snapshot_callbacks(diagram)
+    return _roots(diagram)
 
-    # Validate fanout/fanin pairings up-front.
-    # Each dispatcher may have at most one ==> edge; each --o target identifies one collector.
+
+@dataclass
+class _Diagram:
+    """
+    The structure ``parse_mermaid_dag`` builds a diagram's nodes from, filled in phase by phase.
+
+    Ids are the diagram's node identifiers. ``all_ids`` is insertion-ordered (a dict used
+    as an ordered set): the returned root list is built by iterating it, and a set made
+    root order depend on string hashing, which is randomised per process. Declaration
+    order is the one order a diagram's author can predict.
+    """
+
+    router_ids: set[str]
+    all_ids: dict[str, None]
+    dag_nodes: dict[str, DAGNode]
+    parsed_routers: dict[str, ParsedLabel]
+    # dispatcher -> its '==>' edge; arm terminal -> its '--o' edge (at most one each)
+    fanout_dispatchers: dict[str, FanOutEdge]
+    fanin_map: dict[str, FanInEdge]
+    # A router's candidates (its outgoing '-->' edges: selection edges, not chain edges)
+    # and each parent's routers in declaration order.
+    router_candidates: dict[str, list[str]]
+    router_children: dict[str, list[str]]
+    # The task nodes a node's own '-->' edges point at (never through a router).
+    chain_successors: dict[str, list[str]]
+    predecessors: dict[str, list[str]]
+    arms: dict[str, _Arm] = field(default_factory=dict)
+    # task node -> the dispatcher whose arm it is in (innermost); absent = top level
+    scope: dict[str, str] = field(default_factory=dict)
+    # node -> the (router, candidate) branches it is on; see _tag_router_branches
+    branch_tags: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
+
+    def where(self, nid: str) -> str:
+        return f"the arm of '{self.scope[nid]}'" if nid in self.scope else "the top level"
+
+
+def _index_fan_edges(lexed: LexedDiagram) -> tuple[dict[str, FanOutEdge], dict[str, FanInEdge]]:
+    """Index the '==>' edges by dispatcher and the '--o' edges by arm terminal, at most one each."""
     fanout_dispatchers: dict[str, FanOutEdge] = {}
-    for fo in fanout_edges:
+    for fo in lexed.fanout_edges:
         if fo.src in fanout_dispatchers:
             raise MermaidParseError(
                 f"Node '{fo.src}' has multiple '==>'' fan-out edges; at most one is allowed."
             )
         fanout_dispatchers[fo.src] = fo
-
-    fanin_map: dict[str, FanInEdge] = {}  # arm_terminal → FanInEdge
-    for fi in fanin_edges:
+    fanin_map: dict[str, FanInEdge] = {}
+    for fi in lexed.fanin_edges:
         if fi.src in fanin_map:
             raise MermaidParseError(
                 f"Node '{fi.src}' has multiple '--o'' fan-in edges; at most one is allowed."
             )
         fanin_map[fi.src] = fi
+    return fanout_dispatchers, fanin_map
 
-    # Auto-register nodes that appear only in edges (no explicit label definition).
-    # Router ids are excluded: a bare identifier in an edge is a task node.
-    #
-    # Insertion-ordered (a dict used as an ordered set) rather than a plain set: the
-    # returned root list is built by iterating this, so a set made root order depend on
-    # string hashing -- which is randomised per process. Diagrams with two roots handed
-    # them back in an order that changed between runs, and anything taking `roots[0]`
-    # got a different task depending on PYTHONHASHSEED. Declaration order is the one
-    # order a diagram's author can predict.
+
+def _register_task_nodes(
+    lexed: LexedDiagram, root_queues: dict[str, str], router_ids: set[str]
+) -> dict[str, None]:
+    """
+    Return every task node id in declaration order, adding to ``lexed.node_labels`` those named only in an edge.
+
+    A node with no label definition is labelled by its identifier. Router ids are left
+    out: a bare identifier in an edge is a task node.
+    """
+    node_labels = lexed.node_labels
     all_ids: dict[str, None] = dict.fromkeys(node_labels)
     for nid in root_queues:
         if nid not in all_ids:
             node_labels[nid] = nid
             all_ids[nid] = None
     for edge in (
-        list(success_edges)
-        + [Edge(fo.src, fo.dst) for fo in fanout_edges]
-        + [Edge(fi.src, fi.dst) for fi in fanin_edges]
+        list(lexed.success_edges)
+        + [Edge(fo.src, fo.dst) for fo in lexed.fanout_edges]
+        + [Edge(fi.src, fi.dst) for fi in lexed.fanin_edges]
     ):
         for nid in (edge.src, edge.dst):
             if nid not in all_ids and nid not in router_ids:
-                node_labels[nid] = nid  # label defaults to the node identifier
+                node_labels[nid] = nid
                 all_ids[nid] = None
+    return all_ids
 
-    # Parse each label → ParsedLabel(name, version, queue, params).
+
+def _parse_task_labels(node_labels: dict[str, str]) -> dict[str, ParsedLabel]:
     parsed: dict[str, ParsedLabel] = {}
     for nid, label in node_labels.items():
         try:
             parsed[nid] = _parse_label(label)
         except MermaidParseError as exc:
             raise MermaidParseError(f"Node '{nid}': {exc}") from exc
+    return parsed
 
-    # Router labels share the task grammar. A router has no queue, so the task-label hint
-    # (label the edge into the node) would be wrong here: it gets its own message.
-    parsed_routers: dict[str, ParsedLabel] = {}
+
+def _parse_router_labels(router_labels: dict[str, str]) -> dict[str, ParsedLabel]:
+    """
+    Parse router labels, which share the task grammar but take no queue.
+
+    The task-label hint (label the edge into the node) would be wrong for a router, so a
+    queue gets a message of its own.
+    """
+    parsed: dict[str, ParsedLabel] = {}
     for rid, label in router_labels.items():
         m = _LABEL_RE.match(_STATUS_SUFFIX_RE.sub("", label).strip())
         if m and m.group("queue") is not None:
@@ -886,67 +945,88 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
                 f"queue; label the edges to its candidates instead: '{rid} -->|{m.group('queue')}| C'."
             )
         try:
-            parsed_routers[rid] = _parse_label(label)
+            parsed[rid] = _parse_label(label)
         except MermaidParseError as exc:
             raise MermaidParseError(f"Router '{rid}': {exc}") from exc
+    return parsed
 
+
+def _build_diagram(lexed: LexedDiagram, root_queues: dict[str, str], router_ids: set[str]) -> _Diagram:
+    """
+    Parse the labels, build each task's DAGNode with a pre-assigned id, and index the edges.
+
+    Whether the queues exist is checked by StateManager.check_dag_queues at submit: this
+    module is synchronous and holds no StateManager.
+    """
+    fanout_dispatchers, fanin_map = _index_fan_edges(lexed)
+    all_ids = _register_task_nodes(lexed, root_queues, router_ids)
+    parsed = _parse_task_labels(lexed.node_labels)
+    parsed_routers = _parse_router_labels(lexed.router_labels)
     queues = _resolve_queues(lexed, parsed, root_queues)
-
-    # Whether these queues exist is checked by StateManager.check_dag_queues at submit:
-    # this function is synchronous and holds no StateManager.
-
-    # Build DAGNode objects with pre-assigned ULIDs.
-    dag_nodes: dict[str, DAGNode] = {
+    dag_nodes = {
         nid: DAGNode(pl.name, version=pl.version, queue=queues[nid], parameters=pl.params, task_id=ULID())
         for nid, pl in parsed.items()
     }
 
-    # ── Router nodes ──────────────────────────────────────────────────────────
-    # A router's outgoing '-->' edges name its candidates. They are selection
-    # edges, not chain edges, so they are kept out of the ordinary wiring below.
     router_candidates: dict[str, list[str]] = {rid: [] for rid in router_ids}
-    for edge in success_edges:
+    for edge in lexed.success_edges:
         if edge.src in router_ids:
             router_candidates[edge.src].append(edge.dst)
     for rid, cand_ids in router_candidates.items():
         _check_candidate_uniqueness(rid, [dag_nodes[c] for c in cand_ids])
 
-    # Each router's parent, and each parent's routers in declaration order. A '-->' into a
-    # rhombus is simple mode (a router takes exactly one incoming edge, see
-    # _validate_router_edges); a per-item router is reached by '==>' instead and becomes
-    # its fan-out's arm router.
-    router_parents: dict[str, str] = {e.dst: e.src for e in success_edges if e.dst in router_ids}
+    # A '-->' into a rhombus is simple mode (a router takes exactly one incoming edge, see
+    # _validate_router_edges); a per-item router is reached by '==>' and becomes its
+    # fan-out's arm router.
     router_children: dict[str, list[str]] = {}
-    for rid, parent_id in router_parents.items():
-        router_children.setdefault(parent_id, []).append(rid)
+    for edge in lexed.success_edges:
+        if edge.dst in router_ids:
+            router_children.setdefault(edge.src, []).append(edge.dst)
 
-    # Chain successors: the task nodes a node's own '-->' edges point at. Selection edges
-    # into a router are not chain edges -- the router's candidates are reached through it.
     chain_successors: dict[str, list[str]] = {nid: [] for nid in all_ids}
-    for edge in success_edges:
+    predecessors: dict[str, list[str]] = {nid: [] for nid in all_ids}
+    for edge in lexed.success_edges:
         if edge.src not in router_ids and edge.dst not in router_ids:
             chain_successors[edge.src].append(edge.dst)
+    for src, succs in chain_successors.items():
+        for dst in succs:
+            predecessors[dst].append(src)
 
-    # ── Fan-out arms ──────────────────────────────────────────────────────────
-    # Everything between a '==>' and its '--o' is the arm: a subgraph instantiated once
-    # per item at runtime. Each arm is a scope of its own, and the rules about what may
-    # cross its boundary are checked against scopes below rather than shape by shape.
-    #
-    # An arm is found by walking from its entry -- the '==>' target, or a per-item
-    # router's candidates -- through '-->' edges. A nested dispatcher inside
-    # the arm is one compound node: its own arm is a separate (inner) scope, and the walk
-    # resumes at its collector, which belongs to this arm. '--o' edges are the exits.
-    arms: dict[str, _Arm] = {}
-    arms_in_progress: set[str] = set()
+    return _Diagram(
+        router_ids=router_ids,
+        all_ids=all_ids,
+        dag_nodes=dag_nodes,
+        parsed_routers=parsed_routers,
+        fanout_dispatchers=fanout_dispatchers,
+        fanin_map=fanin_map,
+        router_candidates=router_candidates,
+        router_children=router_children,
+        chain_successors=chain_successors,
+        predecessors=predecessors,
+    )
+
+
+def _find_arms(d: _Diagram) -> None:
+    """
+    Find each fan-out's arm, and the arm (scope) every task node in one belongs to.
+
+    Everything between a '==>' and its '--o' is the arm: a subgraph instantiated once per
+    item at runtime, and a scope of its own. An arm is found by walking from its entry --
+    the '==>' target, or a per-item router's candidates -- through '-->' edges. A nested
+    dispatcher inside the arm is one compound node: its own arm is a separate (inner)
+    scope, and the walk resumes at its collector, which belongs to this arm. '--o' edges
+    are the exits.
+    """
+    in_progress: set[str] = set()
 
     def _arm(dispatcher_id: str) -> _Arm:
-        if dispatcher_id in arms:
-            return arms[dispatcher_id]
-        if dispatcher_id in arms_in_progress:
+        if dispatcher_id in d.arms:
+            return d.arms[dispatcher_id]
+        if dispatcher_id in in_progress:
             raise MermaidParseError(f"Fan-out from '{dispatcher_id}' feeds back into its own arm.")
-        arms_in_progress.add(dispatcher_id)
-        fo = fanout_dispatchers[dispatcher_id]
-        entries = router_candidates[fo.dst] if fo.dst in router_ids else [fo.dst]
+        in_progress.add(dispatcher_id)
+        fo = d.fanout_dispatchers[dispatcher_id]
+        entries = d.router_candidates[fo.dst] if fo.dst in d.router_ids else [fo.dst]
         members: dict[str, None] = {}
         collectors: set[str] = set()
         for entry in entries:
@@ -954,24 +1034,21 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
             frontier = [entry]
             while frontier:
                 nid = frontier.pop()
-                if nid in fanin_map:
-                    entry_collectors.add(fanin_map[nid].dst)
+                if nid in d.fanin_map:
+                    entry_collectors.add(d.fanin_map[nid].dst)
                 if nid in members:
                     continue
                 members[nid] = None
-                frontier.extend(chain_successors[nid])
-                # A router inside the arm is part of the arm: its candidates run in the
-                # same arm instance. At runtime the chosen
-                # candidate is registered in the instance's scope before the router's
-                # parent closes, so the collector waits for the routed branch too.
-                for rid in router_children.get(nid, []):
-                    frontier.extend(router_candidates[rid])
-                # A nested fan-out is one compound step of this arm: its own arm is a
-                # separate scope, and its collector belongs to this one, so the walk
-                # resumes there. Its collector is pending in this arm's instance until it
-                # has run, which keeps the arm open; work after the dispatcher or after
-                # the collector is ordinary work in this arm.
-                if nid in fanout_dispatchers:
+                frontier.extend(d.chain_successors[nid])
+                # A router inside the arm is part of the arm: its chosen candidate is
+                # registered in the instance's scope before the router's parent closes,
+                # so the collector waits for the routed branch too.
+                for rid in d.router_children.get(nid, []):
+                    frontier.extend(d.router_candidates[rid])
+                # A nested fan-out is one compound step of this arm: its collector is
+                # pending in this arm's instance until it has run, which keeps the arm
+                # open; work after the dispatcher or the collector is this arm's work.
+                if nid in d.fanout_dispatchers:
                     frontier.append(_arm(nid).collector)
             if not entry_collectors:
                 raise MermaidParseError(
@@ -992,133 +1069,142 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
                 f"Collector '{collector_id}' is reached by a '-->' edge from inside the arm of "
                 f"'{dispatcher_id}'. Arm nodes reach their collector only through '--o'."
             )
-        arms_in_progress.discard(dispatcher_id)
-        arms[dispatcher_id] = _Arm(entries, collector_id, set(members))
-        return arms[dispatcher_id]
+        in_progress.discard(dispatcher_id)
+        d.arms[dispatcher_id] = _Arm(entries, collector_id, set(members))
+        return d.arms[dispatcher_id]
 
-    # scope: task node -> the dispatcher whose arm it is in (innermost); absent = top level.
-    scope: dict[str, str] = {}
-    for dispatcher_id in fanout_dispatchers:
+    for dispatcher_id in d.fanout_dispatchers:
         for nid in _arm(dispatcher_id).members:
-            owner = scope.setdefault(nid, dispatcher_id)
+            owner = d.scope.setdefault(nid, dispatcher_id)
             if owner != dispatcher_id:
                 raise MermaidParseError(
                     f"Node '{nid}' is in the arms of both '{owner}' and '{dispatcher_id}'. "
                     "Each fan-out needs its own arm nodes."
                 )
 
-    def _where(nid: str) -> str:
-        return f"the arm of '{scope[nid]}'" if nid in scope else "the top level"
 
-    # The only ways into an arm are its '==>' and out of it its '--o'. Any other edge
-    # across the boundary has no meaning -- an arm is cloned per item, so an edge between
-    # it and a node outside would join one node to N copies -- and was silently dropped.
-    for e in success_edges:
+def _check_arm_boundaries(d: _Diagram, lexed: LexedDiagram) -> None:
+    """
+    Reject any edge across an arm boundary but its '==>' in and its '--o' out.
+
+    An arm is cloned per item, so an edge between it and a node outside would join one
+    node to N copies; such an edge was once silently dropped.
+    """
+    for e in lexed.success_edges:
         src, dst = e.src, e.dst
-        if src in router_ids or dst in router_ids:
+        if src in d.router_ids or dst in d.router_ids:
             continue
-        if scope.get(src) != scope.get(dst):
+        if d.scope.get(src) != d.scope.get(dst):
             raise MermaidParseError(
                 f"Edge '{src} --> {dst}' crosses a fan-out arm boundary ('{src}' is in "
-                f"{_where(src)}, '{dst}' in {_where(dst)}). An arm is entered only by "
+                f"{d.where(src)}, '{dst}' in {d.where(dst)}). An arm is entered only by "
                 "'==>' and left only by '--o'."
             )
-    for fi in fanin_edges:
-        if fi.src not in scope:
+    for fi in lexed.fanin_edges:
+        if fi.src not in d.scope:
             raise MermaidParseError(
                 f"'{fi.src} --o {fi.dst}' is not inside a fan-out arm. '--o' closes an arm started by '==>'."
             )
 
-    # ── Fan-in classification ─────────────────────────────────────────────────
-    # Tag every node on a *conditional* path -- a router branch, which runs only if its
-    # router picks it -- with the (router, candidate) it belongs to. Two nodes tagged with
-    # different candidates of the same router are mutually exclusive -- only one of them
-    # ever runs -- which is what lets converging branches skip fan-in promotion below.
-    #
-    # A dispatcher is followed through to its collector: the fan-out runs only if its
-    # branch does.
-    branch_tags: dict[str, set[tuple[str, str]]] = {}
 
-    def _tag_branch(decision: str, branch: str) -> None:
-        seen: set[str] = set()
-        frontier = [branch]
-        while frontier:
-            nid = frontier.pop()
-            if nid in seen:
-                continue
-            seen.add(nid)
-            branch_tags.setdefault(nid, set()).add((decision, branch))
-            frontier.extend(chain_successors[nid])
-            if nid in fanout_dispatchers:
-                frontier.append(arms[nid].collector)
+def _tag_router_branches(d: _Diagram) -> None:
+    """
+    Tag every node on a router branch with the (router, candidate) it belongs to.
 
-    for rid, cand_ids in router_candidates.items():
-        for cid in cand_ids:
-            _tag_branch(rid, cid)
+    A branch runs only if its router picks it, so two nodes tagged with different
+    candidates of the same router are mutually exclusive: only one of them ever runs,
+    which is what lets converging branches skip fan-in promotion. A dispatcher is
+    followed through to its collector: the fan-out runs only if its branch does.
+    """
+    for rid, cand_ids in d.router_candidates.items():
+        for branch in cand_ids:
+            seen: set[str] = set()
+            frontier = [branch]
+            while frontier:
+                nid = frontier.pop()
+                if nid in seen:
+                    continue
+                seen.add(nid)
+                d.branch_tags.setdefault(nid, set()).add((rid, branch))
+                frontier.extend(d.chain_successors[nid])
+                if nid in d.fanout_dispatchers:
+                    frontier.append(d.arms[nid].collector)
 
-    # Predecessors over chain edges. Every chain edge joins two nodes in one scope (checked
-    # above), so this one map and one classification cover the top level and every arm.
-    predecessors: dict[str, list[str]] = {nid: [] for nid in all_ids}
-    for src, succs in chain_successors.items():
-        for dst in succs:
-            predecessors[dst].append(src)
 
-    # Fan-in collectors: destinations with ≥ 2 predecessors -- except where every
-    # predecessor is a distinct branch of the same router. Those are mutually exclusive:
-    # exactly one runs, so promoting them to a fan-in would leave the collector waiting on
-    # branches that never execute. Inside an arm, that is converging per-item branches.
-    fan_in_collectors: set[str] = set()
-    for dst, srcs in predecessors.items():
+def _fan_in_collectors(d: _Diagram) -> set[str]:
+    """
+    Return the nodes that are fan-in joins: two or more chain predecessors, not all alternatives.
+
+    Every chain edge joins two nodes in one scope (``_check_arm_boundaries``), so one
+    classification covers the top level and every arm. Predecessors that are each a
+    distinct branch of the same router are mutually exclusive: exactly one runs, so
+    promoting them to a fan-in would leave the join waiting on branches that never run.
+    """
+    collectors: set[str] = set()
+    for dst, srcs in d.predecessors.items():
         if len(srcs) < 2:
             continue
-        verdict = _classify_predecessors(srcs, branch_tags)
+        verdict = _classify_predecessors(srcs, d.branch_tags)
         if verdict == "alternatives":
             continue
         if verdict == "mixed":
-            conditional = sorted(src for src in srcs if src in branch_tags)
+            conditional = sorted(src for src in srcs if src in d.branch_tags)
             other = sorted(set(srcs) - set(conditional))
             raise MermaidParseError(
                 f"Node '{dst}' mixes conditional predecessor(s) {conditional} -- on a router "
                 f"branch -- with {other or 'other conditional branches'}. A "
                 "fan-in set cannot be sized when its predecessors are not all guaranteed to run."
             )
-        fan_in_collectors.add(dst)
+        collectors.add(dst)
+    return collectors
 
-    # ── Wiring ────────────────────────────────────────────────────────────────
-    # Chain edges are live references (`.then()` / `merge()`), so their order is free.
-    # Wired per edge, in declaration order, so each node's callbacks keep the order its
-    # edges were written in; merge() then sees one predecessor at a time, so the full
-    # group's cardinality is checked here.
+
+def _wire_chain_edges(d: _Diagram, fan_in_collectors: set[str]) -> None:
+    """
+    Wire the '-->' edges between task nodes, in declaration order.
+
+    Chain edges are live references (``then()`` / ``merge()``), so this can run before the
+    snapshot callbacks. Wired per edge, so each node's callbacks keep the order its edges
+    were written in; ``merge()`` sees one predecessor at a time, so the whole group's
+    cardinality is checked first.
+    """
     for dst in fan_in_collectors:
-        validate_fan_in_cardinality(tuple(dag_nodes[src] for src in predecessors[dst]), dag_nodes[dst])
-    for src, succs in chain_successors.items():
+        validate_fan_in_cardinality(tuple(d.dag_nodes[src] for src in d.predecessors[dst]), d.dag_nodes[dst])
+    for src, succs in d.chain_successors.items():
         for dst in succs:
             if dst in fan_in_collectors:
-                DAGNode.merge(dag_nodes[src], into=dag_nodes[dst])
+                DAGNode.merge(d.dag_nodes[src], into=d.dag_nodes[dst])
             else:
-                dag_nodes[src].then(dag_nodes[dst])
+                d.dag_nodes[src].then(d.dag_nodes[dst])
+
+
+def _attach_snapshot_callbacks(d: _Diagram) -> None:
+    """
+    Attach the fan-out and router callbacks, bottom-up.
+
+    These are not live: each *snapshots* the nodes it carries with ``to_spec()``. So a
+    node's callbacks are attached only once everything downstream of it is finished
+    (a memoised post-order walk), and a snapshot cannot miss a callback attached later,
+    whatever order the diagram declares its edges in. Do not replace this with an
+    ordering rule: an earlier series of them each missed a case.
+    """
 
     def _router_spec(rid: str) -> RouterSpec:
-        """Serialise a router node and its candidate subtrees."""
-        pl = parsed_routers[rid]
+        pl = d.parsed_routers[rid]
         return RouterSpec(
             router=pl.name,
             version=pl.version,
             parameters=pl.params,
-            candidates=[dag_nodes[cid].to_spec() for cid in router_candidates[rid]],
+            candidates=[d.dag_nodes[cid].to_spec() for cid in d.router_candidates[rid]],
         )
 
-    # Fan-out and router callbacks are not live: each *snapshots* the nodes it carries with
-    # `to_spec()`. So they are attached bottom-up -- a node's callbacks only once
-    # everything downstream of it is finished -- and a snapshot cannot miss a callback
-    # attached later, whatever order the diagram declares its edges in.
     def _downstream(nid: str) -> list[str]:
-        out = list(chain_successors[nid])
-        if nid in fanout_dispatchers:
-            arm = arms[nid]
+        out = list(d.chain_successors[nid])
+        if nid in d.fanout_dispatchers:
+            arm = d.arms[nid]
             out += [*arm.entries, arm.collector]
-        for rid in router_children.get(nid, []):
-            out += router_candidates[rid]
+        for rid in d.router_children.get(nid, []):
+            out += d.router_candidates[rid]
         return out
 
     finished: set[str] = set()
@@ -1132,36 +1218,39 @@ def parse_mermaid_dag(text: str) -> list[DAGNode]:
         finishing.add(nid)
         for child in _downstream(nid):
             _finish(child)
-        if nid in fanout_dispatchers:
-            fo = fanout_dispatchers[nid]
-            dag_nodes[nid].add_fanout_callback(
+        node = d.dag_nodes[nid]
+        if nid in d.fanout_dispatchers:
+            target = d.fanout_dispatchers[nid].dst
+            per_item = target in d.router_ids
+            node.add_fanout_callback(
                 DynamicFanOutCallback(
-                    arm_root=None if fo.dst in router_ids else dag_nodes[fo.dst].to_spec(),
-                    arm_router=_router_spec(fo.dst) if fo.dst in router_ids else None,
-                    collector=dag_nodes[arms[nid].collector].to_spec(),
+                    arm_root=None if per_item else d.dag_nodes[target].to_spec(),
+                    arm_router=_router_spec(target) if per_item else None,
+                    collector=d.dag_nodes[d.arms[nid].collector].to_spec(),
                 )
             )
-        for rid in router_children.get(nid, []):
-            dag_nodes[nid].add_router_callback(RouterCallback(router=_router_spec(rid)))
+        for rid in d.router_children.get(nid, []):
+            node.add_router_callback(RouterCallback(router=_router_spec(rid)))
         finishing.discard(nid)
         finished.add(nid)
 
-    for nid in all_ids:
+    for nid in d.all_ids:
         _finish(nid)
 
-    # Roots: top-level nodes with no predecessors that are not a collector or inside a
-    # router branch -- a branch is submitted by its router at runtime, a collector by its
-    # fan-out.
-    collector_ids = {arm.collector for arm in arms.values()}
-    excluded = collector_ids | set(branch_tags) | set(scope)
-    roots = [dag_nodes[nid] for nid in all_ids if not predecessors[nid] and nid not in excluded]
 
+def _roots(d: _Diagram) -> list[DAGNode]:
+    """
+    Return the roots: top-level nodes with no predecessor that are not a collector or on a router branch.
+
+    A branch is submitted by its router at runtime, a collector by its fan-out.
+    """
+    excluded = {arm.collector for arm in d.arms.values()} | set(d.branch_tags) | set(d.scope)
+    roots = [d.dag_nodes[nid] for nid in d.all_ids if not d.predecessors[nid] and nid not in excluded]
     if not roots:
         raise MermaidParseError(
             "No root nodes found — the graph may contain a cycle or all nodes "
             "are reachable from another node."
         )
-
     return roots
 
 
@@ -1225,95 +1314,55 @@ def dag_spec_to_mermaid(
     :returns: Mermaid text including a ``classDef`` block (always present for
         frontend rendering convenience, even when no statuses are supplied).
     """
-    node_lines: dict[str, str] = {}
-    edge_lines: list[str] = []
-    edge_seen: set[tuple[str, str, str]] = set()
-    visited: set[str] = set()
-    queues = _spec_queues(spec, {})
+    return _MermaidWriter(spec, task_statuses or {}).write()
 
-    def _node_line(s: DAGTaskSpec) -> str:
-        sid = str(s.id)
-        status = task_statuses.get(sid) if task_statuses else None
-        label = _spec_label(s, status)
-        class_sfx = f":::{_STATUS_CLASS[status]}" if status else ""
-        return f'    {sid}["{label}"]{class_sfx}'
 
-    def _add_edge(src: str, dst: str, arrow: str) -> None:
+class _MermaidWriter:
+    """One diagram being written: its node lines, edge lines, and the nodes already drawn."""
+
+    def __init__(self, spec: DAGTaskSpec, statuses: dict[str, TaskStatus]) -> None:
+        self.spec = spec
+        self.statuses = statuses
+        self.queues = _spec_queues(spec, {})
+        self.node_lines: dict[str, str] = {}
+        self.edge_lines: list[str] = []
+        self.edge_seen: set[tuple[str, str, str]] = set()
+        self.visited: set[str] = set()
+
+    def write(self) -> str:
+        if self.spec.queue != "default":
+            self.node_lines[_START_ID] = f"    {_START_ID}((start))"
+            self.add_edge(_START_ID, str(self.spec.id), "-->")
+        self.walk(self.spec)
+        lines = ["flowchart TD", "", *self.node_lines.values(), "", *self.edge_lines, "", _CLASS_DEFS]
+        return "\n".join(lines)
+
+    # ── lines ────────────────────────────────────────────────────────────────
+
+    def add_edge(self, src: str, dst: str, arrow: str) -> None:
         # Every edge into a task carries its queue, so the edges into a join or a
         # collector agree, as the parser requires. Router ids are not in `queues`.
-        queue = queues.get(dst, "default")
+        queue = self.queues.get(dst, "default")
         label = f"|{queue}|" if queue != "default" else ""
         key = (src, dst, arrow)
-        if key not in edge_seen:
-            edge_seen.add(key)
-            edge_lines.append(f"    {src} {arrow}{label} {dst}")
+        if key not in self.edge_seen:
+            self.edge_seen.add(key)
+            self.edge_lines.append(f"    {src} {arrow}{label} {dst}")
 
-    if spec.queue != "default":
-        node_lines[_START_ID] = f"    {_START_ID}((start))"
-        _add_edge(_START_ID, str(spec.id), "-->")
-
-    def _walk_arm(s: DAGTaskSpec, collector: DAGTaskSpec) -> None:
-        """
-        Walk an arm spec tree in expanded mode.
-
-        Nodes with no ``SimpleCallback``/``FanInCallback`` successors *and* no nested
-        ``DynamicFanOutCallback`` are true leaf nodes; they connect to *collector* via
-        ``--o``.  Intermediate nodes emit ``-->`` to their successors.  A node that is
-        itself a dispatcher (has a nested ``DynamicFanOutCallback``) is never a leaf of
-        *this* arm — dynamic fan-outs are generated automatically from a predictable
-        shape, so that shape is checked up front rather than inferred from the absence
-        of ordinary successors. Its inner arm is expanded recursively, and the inner
-        collector continues *this* arm's chain (walked via ``_walk_arm``, not ``_walk``)
-        so the eventual leaf — the inner collector itself, or whatever follows it — is
-        the one that connects to the outer *collector*, not the dispatcher.
-
-        Note this function does *not* call ``_walk(collector)`` itself: a *collector*
-        passed in here may be an inner collector that still needs ``_walk_arm`` treatment
-        (see the nested-fanout branch below), so walking it as a plain node is the
-        caller's responsibility once this function returns — mirrors how the top-level
-        ``_walk`` already does this for the outermost ``DynamicFanOutCallback``.
-        """
+    def visit(self, s: DAGTaskSpec) -> bool:
+        """Draw *s*'s node the first time it is reached; return whether this was the first time."""
         sid = str(s.id)
-        if sid in visited:
-            return
-        visited.add(sid)
-        node_lines[sid] = _node_line(s)
+        if sid in self.visited:
+            return False
+        self.visited.add(sid)
+        status = self.statuses.get(sid)
+        class_sfx = f":::{_STATUS_CLASS[status]}" if status else ""
+        self.node_lines[sid] = f'    {sid}["{_spec_label(s, status)}"]{class_sfx}'
+        return True
 
-        arm_successors = [cb for cb in s.dag_callbacks if isinstance(cb, (SimpleCallback, FanInCallback))]
-        nested_fanouts = [cb for cb in s.dag_callbacks if isinstance(cb, DynamicFanOutCallback)]
-        routers = [cb for cb in s.dag_callbacks if isinstance(cb, RouterCallback)]
-
-        if not arm_successors and not nested_fanouts and not routers:
-            # Leaf: arm ends here — connect to the outer collector.
-            _add_edge(sid, str(collector.id), "--o")
-            return
-
-        # A router inside the arm: its candidates are arm paths that end at this arm's
-        # collector, exactly like chain successors.
-        for router_cb in routers:
-            _emit_router(sid, router_cb.router, "-->")
-            for candidate in router_cb.router.candidates:
-                _walk_arm(candidate, collector)
-
-        for arm_cb in arm_successors:
-            child_id = str(arm_cb.task.id)
-            _add_edge(sid, child_id, "-->")
-            _walk_arm(arm_cb.task, collector)
-
-        for dag_cb in nested_fanouts:
-            if dag_cb.arm_router is not None:
-                _emit_router(sid, dag_cb.arm_router, "==>")
-                for candidate in dag_cb.arm_router.candidates:
-                    _walk_arm(candidate, dag_cb.collector)
-            else:
-                assert dag_cb.arm_root is not None  # noqa: S101 -- model validator guarantees it
-                _add_edge(sid, str(dag_cb.arm_root.id), "==>")
-                _walk_arm(dag_cb.arm_root, dag_cb.collector)
-            # The inner collector continues this (outer) arm's chain rather than being
-            # walked as a plain node -- see the docstring note above.
-            _walk_arm(dag_cb.collector, collector)
-
-    def _router_line(r: RouterSpec) -> str:
+    def emit_router(self, src_id: str, r: RouterSpec, arrow: str) -> None:
+        """Draw the router node, the edge into it, and one selection edge per candidate."""
+        rid = str(r.id)
         label = r.router
         if r.version != 0:
             label += f"@{r.version}"
@@ -1323,60 +1372,75 @@ def dag_spec_to_mermaid(
         # A failed router's placeholder task carries the router node's own id, so a status
         # keyed by that id *is* this node's state. The {STATUS} suffix slot in a router
         # label is already reserved and stripped on parse, so this still round-trips.
-        status = task_statuses.get(str(r.id)) if task_statuses else None
+        status = self.statuses.get(rid)
         cls = "router" if status is None else _ROUTER_STATUS_CLASS.get(status, "router")
         if status is not None:
             label += f"{{{status.value}}}"
-        return f'    {r.id}{{"{label}"}}:::{cls}'
-
-    def _emit_router(src_id: str, r: RouterSpec, arrow: str) -> None:
-        """Emit the router node, the edge into it, and one selection edge per candidate."""
-        rid = str(r.id)
-        node_lines[rid] = _router_line(r)
-        _add_edge(src_id, rid, arrow)
+        self.node_lines[rid] = f'    {rid}{{"{label}"}}:::{cls}'
+        self.add_edge(src_id, rid, arrow)
         for candidate in r.candidates:
-            _add_edge(rid, str(candidate.id), "-->")
+            self.add_edge(rid, str(candidate.id), "-->")
 
-    def _walk(s: DAGTaskSpec) -> None:
-        sid = str(s.id)
-        if sid in visited:
+    def emit_fanout(self, src_id: str, cb: DynamicFanOutCallback) -> None:
+        """Draw a fan-out's '==>' (into its per-item router, or its arm root) and its arm, ending at its collector."""
+        if cb.arm_router is not None:
+            # Per-item routing: the rhombus sits between dispatcher and arms.
+            self.emit_router(src_id, cb.arm_router, "==>")
+            for candidate in cb.arm_router.candidates:
+                self.walk_arm(candidate, cb.collector)
             return
-        visited.add(sid)
-        node_lines[sid] = _node_line(s)
+        assert cb.arm_root is not None  # noqa: S101 -- model validator guarantees it
+        self.add_edge(src_id, str(cb.arm_root.id), "==>")
+        self.walk_arm(cb.arm_root, cb.collector)
 
+    # ── walks ────────────────────────────────────────────────────────────────
+
+    def walk(self, s: DAGTaskSpec) -> None:
+        """Draw a node outside any arm and everything after it, callbacks in order."""
+        if not self.visit(s):
+            return
+        sid = str(s.id)
         for cb in s.dag_callbacks:
             if isinstance(cb, RouterCallback):
-                _emit_router(sid, cb.router, "-->")
+                self.emit_router(sid, cb.router, "-->")
                 for candidate in cb.router.candidates:
-                    _walk(candidate)
-                continue
+                    self.walk(candidate)
+            elif isinstance(cb, DynamicFanOutCallback):
+                self.emit_fanout(sid, cb)
+                self.walk(cb.collector)
+            elif isinstance(cb, (SimpleCallback, FanInCallback)):
+                self.add_edge(sid, str(cb.task.id), "-->")
+                self.walk(cb.task)
 
-            if isinstance(cb, DynamicFanOutCallback):
-                if cb.arm_router is not None:
-                    # Per-item routing: the rhombus sits between dispatcher and arms.
-                    _emit_router(sid, cb.arm_router, "==>")
-                    for candidate in cb.arm_router.candidates:
-                        _walk_arm(candidate, cb.collector)
-                    _walk(cb.collector)
-                    continue
-                assert cb.arm_root is not None  # noqa: S101 -- model validator guarantees it
-                _add_edge(sid, str(cb.arm_root.id), "==>")
-                _walk_arm(cb.arm_root, cb.collector)
-                _walk(cb.collector)
-                continue
+    def walk_arm(self, s: DAGTaskSpec, collector: DAGTaskSpec) -> None:
+        """
+        Draw a node inside an arm and the rest of the arm after it, ending at *collector*.
 
-            if not isinstance(cb, (SimpleCallback, FanInCallback)):
-                continue
-            child_id = str(cb.task.id)
-            _add_edge(sid, child_id, "-->")
-            _walk(cb.task)
-
-    _walk(spec)
-
-    lines = ["flowchart TD", ""]
-    lines.extend(node_lines.values())
-    lines.append("")
-    lines.extend(edge_lines)
-    lines.append("")
-    lines.append(_CLASS_DEFS)
-    return "\n".join(lines)
+        A node with no chain successor, router or nested fan-out is a leaf of the arm and
+        joins *collector* with ``--o``. A nested dispatcher is never a leaf of *this* arm:
+        its inner arm is drawn, and its inner collector continues this arm's chain (walked
+        with ``walk_arm``, not ``walk``), so whatever ends that chain is what joins
+        *collector*. This does not draw *collector* itself: it may be an inner collector
+        that still needs ``walk_arm``, so walking it is the caller's job.
+        """
+        if not self.visit(s):
+            return
+        sid = str(s.id)
+        successors = [cb for cb in s.dag_callbacks if isinstance(cb, (SimpleCallback, FanInCallback))]
+        nested_fanouts = [cb for cb in s.dag_callbacks if isinstance(cb, DynamicFanOutCallback)]
+        routers = [cb for cb in s.dag_callbacks if isinstance(cb, RouterCallback)]
+        if not successors and not nested_fanouts and not routers:
+            self.add_edge(sid, str(collector.id), "--o")
+            return
+        # A router inside the arm: its candidates are arm paths that end at this arm's
+        # collector, exactly like chain successors.
+        for router_cb in routers:
+            self.emit_router(sid, router_cb.router, "-->")
+            for candidate in router_cb.router.candidates:
+                self.walk_arm(candidate, collector)
+        for cb in successors:
+            self.add_edge(sid, str(cb.task.id), "-->")
+            self.walk_arm(cb.task, collector)
+        for fanout in nested_fanouts:
+            self.emit_fanout(sid, fanout)
+            self.walk_arm(fanout.collector, collector)

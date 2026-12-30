@@ -6,6 +6,7 @@ import sys
 
 from jobbers import db
 from jobbers.adapters.static import StaticRoutingBackend
+from jobbers.cleaner import Cleaner, CleanerOptions
 from jobbers.utils.asyncio_config import asyncio_debug_enabled, install_uvloop
 from jobbers.utils.otel import enable_otel, shutdown_otel
 
@@ -143,22 +144,7 @@ async def cleaner(args: argparse.Namespace) -> None:
         db.register_routing_backend(StaticRoutingBackend.from_file(args.static_config))
 
     state_manager = await db.init_state_manager()
-    await state_manager.clean(
-        rate_limit_age=args.rate_limit_age,
-        stale_time=args.stale_time,
-        dlq_age=args.dlq_age,
-        completed_task_age=args.completed_task_age,
-        recover_orphaned_scheduled=args.recover_orphaned_scheduled,
-        drop_stale_indexes=args.drop_stale_indexes,
-        clean_orphaned_dlq=args.clean_orphaned_dlq,
-        sweep_in_progress_dag_runs=args.sweep_in_progress_dag_runs,
-        cancel_queued_tasks=args.cancel_queued_tasks,
-        clear_scheduled_and_dlq=args.clear_scheduled_and_dlq,
-        report_stranded_scheduled=args.report_stranded_scheduled,
-        frozen_continuation_age=args.frozen_continuation_age,
-        unclaimed_task_age=args.unclaimed_task_age,
-        saga_write_age=args.saga_write_age,
-    )
+    await Cleaner(state_manager).run(CleanerOptions.from_args(args))
 
 
 def run() -> None:

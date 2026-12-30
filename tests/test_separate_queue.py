@@ -3,7 +3,7 @@ A queue that does not share the task state's transaction (``force_saga``, or ano
 
 The task state's own writes are always one transaction. The queue joins it only when the
 queue store shares the task state's datastore connection; otherwise StateManager commits the
-records first and writes the queue entries after (``_UnitOfWork.submit``/``requeue``). These
+records first and writes the queue entries after (``UnitOfWork.submit``/``requeue``). These
 run every path that writes a queue entry with the queue split off, against the real adapters:
 a crash between the commit and the enqueue leaves a task ``SUBMITTED`` in no queue, which the
 Cleaner's unclaimed-task check puts back, and a queue entry a cancel could not remove is
@@ -36,6 +36,7 @@ from jobbers.adapters.sql import (
     SQLTaskState,
     SQLTaskSubmit,
 )
+from jobbers.cleaner import Cleaner, CleanerOptions
 from jobbers.models.cron_dag import ConcurrencyPolicy, CronDAGEntry
 from jobbers.models.dag import DagRunStatus, DAGTaskSpec
 from jobbers.models.task import Task, TaskStatus
@@ -216,7 +217,7 @@ async def test_a_crash_between_the_commit_and_the_enqueue_is_recovered(sm, monke
     assert (await _stored(sm, task.id)).status == TaskStatus.SUBMITTED
     assert await _pop(sm) is None
 
-    await sm.clean(unclaimed_task_age=NOW)
+    await Cleaner(sm).run(CleanerOptions(unclaimed_task_age=NOW))
     await _drain(sm)
 
     assert (await _stored(sm, task.id)).status == TaskStatus.COMPLETED
@@ -290,7 +291,7 @@ async def test_the_cleaner_dead_letters_a_stalled_task_once(sm):
         return await original(t, *args, **kwargs)
 
     sm.dead_queue.add_to_dlq = add_to_dlq
-    await sm.clean(stale_time=dt.timedelta(minutes=30))
+    await Cleaner(sm).run(CleanerOptions(stale_time=dt.timedelta(minutes=30)))
 
     assert (await sm.task_state.get_task(task.id)).status == TaskStatus.STALLED
     assert adds == Counter({task.id: 1})

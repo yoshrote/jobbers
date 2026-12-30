@@ -45,7 +45,7 @@ async def _run_cancel_listener_supervised(state_manager: StateManager) -> None:
     """Run the cancellation listener, restarting it (with a short backoff) if it dies unexpectedly."""
     while True:
         try:
-            await state_manager.run_cancel_listener()
+            await state_manager.cancels.run_cancel_listener()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -105,7 +105,7 @@ async def main(
         active.pop(done_task, None)
 
     cancel_listener = asyncio.create_task(_run_cancel_listener_supervised(state_manager))
-    cancel_poller = asyncio.create_task(state_manager.run_cancel_poller(cancel_poll_interval))
+    cancel_poller = asyncio.create_task(state_manager.cancels.run_cancel_poller(cancel_poll_interval))
     try:
         while not shutdown_event.is_set():
             await semaphore.acquire()

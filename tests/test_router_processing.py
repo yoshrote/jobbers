@@ -746,7 +746,7 @@ async def test_per_item_router_failure_leaves_a_resumable_placeholder(state_mana
     The abandoned fan-out leaves a FAILED placeholder carrying the router node's own id.
 
     Real-backend test: run membership comes from the enqueue path, which a task written
-    directly in a terminal status never takes -- record_terminal_task has to register it
+    directly in a terminal status never takes -- _stage_terminal_record has to register it
     explicitly or can_resume_dag_run cannot see it.
     """
     _register_tasks("fetch_records", "process_record", "aggregate")

@@ -18,6 +18,7 @@ import pytest
 from ulid import ULID
 
 from jobbers import db
+from jobbers.cleaner import Cleaner, CleanerOptions
 from jobbers.context import get_current_task
 from jobbers.models.dag import DagRunStatus
 from jobbers.models.task import Task, TaskStatus
@@ -185,7 +186,7 @@ async def test_a_cron_task_finishing_after_the_cleaner_stalled_it_is_discarded(s
     await sm.task_state.save_task(task)
     stalled = task.model_copy(deep=True)
     stalled.set_status(TaskStatus.STALLED)
-    assert await sm._mark_task_stale(stalled, needs_dlq=False, now=dt.datetime.now(dt.UTC))
+    assert await Cleaner(sm)._mark_task_stale(stalled, needs_dlq=False, now=dt.datetime.now(dt.UTC))
 
     kept = await TaskProcessor(sm).handle_success(task)
 
@@ -375,7 +376,9 @@ async def test_the_in_progress_sweep_removes_a_deleted_scheduled_tasks_scheduler
     assert (await _run(sm, a.id)).status == TaskStatus.SCHEDULED
     assert "default" in await sm.task_scheduler.scheduled_queues()
 
-    await sm.clean(completed_task_age=dt.timedelta(microseconds=1), sweep_in_progress_dag_runs=True)
+    await Cleaner(sm).run(
+        CleanerOptions(completed_task_age=dt.timedelta(microseconds=1), sweep_in_progress_dag_runs=True)
+    )
 
     assert await sm.task_state.get_dag_run(dag_run_id) is None
     assert await sm.task_state.get_task(a.id) is None
