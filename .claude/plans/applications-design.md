@@ -1,6 +1,7 @@
 # Jobbers Applications — Design Proposal & Implementation Plan
 
-Status: **draft, open questions resolved (§11)** — no implementation yet.
+Status: **Phase A built** on `plan/applications`, rebuilt on `main` after decision-nodes (see
+§13). Apps package tasks and routers only; they define no queues, roles or routing.
 
 ## 1. Problem
 
@@ -17,8 +18,9 @@ gives no structure for anything that needs to travel with those tasks:
   `metadata.create_all` over Jobbers' own tables; there is no ledger of *which*
   migrations have run, so nothing can tell a worker "you are running code that expects
   schema v3 but the DB is at v2".
-- **Routing defaults** — an email task wants a rate-limited `email` queue. Today an
-  operator must create it by hand via the API.
+- **Routers** — a DAG author who wants to reuse a shared routing decision has to copy
+  the router into their own task module. (An earlier draft also had apps seed their own
+  queues and task routing; that was dropped, see §13.)
 - **Composition / sharing** — two task modules can't declare a dependency on each
   other or on a Jobbers version, and there is no packaging convention that would let a
   third party publish `pip install jobbers-email`.
@@ -40,8 +42,10 @@ gives no structure for anything that needs to travel with those tasks:
 
 **Goals**
 
-1. A first-class **Application** unit: tasks + settings schema + migrations + routing
-   defaults + lifecycle hooks + compatibility metadata, distributable as a pip package.
+1. A first-class **Application** unit: tasks + routers + settings schema + migrations
+   for the app's own state + lifecycle hooks + compatibility metadata, distributable as
+   a pip package. Its job is to make task and router functions available to DAG authors.
+   It defines no queues, roles or routing.
 2. **Startup configuration** that says which apps to load, in every process.
 3. **Versioned, per-app migrations** with a ledger, and a startup check comparing the
    app's *expected* schema version to what has been *applied*.
@@ -66,7 +70,6 @@ gives no structure for anything that needs to travel with those tasks:
 ```python
 # jobbers_email/__init__.py
 from jobbers.apps import JobbersApp, AppSettings, SecretStr
-from jobbers.apps.migrations import RoutingDefaults, QueueDefault
 
 class EmailSettings(AppSettings):
     smtp_host: str
@@ -83,11 +86,6 @@ app = JobbersApp(
     requires_jobbers=">=0.1",           # specifier checked at load
     requires_apps={},                   # {"csv": ">=1.0"}
     settings=EmailSettings,
-    migrations=[
-        RoutingDefaults(id=1, queues=[QueueDefault("email", max_concurrent=5,
-                                                   rate="60/minute")],
-                        routing={"email.send": ["email"]}),
-    ],
 )
 
 @app.task(name="send", version=1, max_retries=5, retry_delay=30,
@@ -220,7 +218,7 @@ Effective value = defaults ← config file ← env ← operational override.
 class Migration(Protocol):
     id: int            # monotonically increasing within an app, never reused
     name: str
-    target: str        # "sql" | "redis" | "routing"
+    target: str        # "sql" | "redis"
     async def up(self, ctx: MigrationContext) -> None: ...
 ```
 
@@ -230,10 +228,8 @@ Built-ins:
   target engine. Helpers for SQLAlchemy `Table` DDL so apps can write
   `create_table(widgets)`.
 - `RedisMigration(id, name, up=callable(client))` — e.g. create a RediSearch index.
-- `RoutingDefaults(id, queues=[...], routing={...})` — **"config via ops"**: seeds
-  queues/routing through the routing backend's existing write APIs. Idempotent
-  (create-if-absent; never overwrites operator edits). No-op with a warning on the
-  `static` backend.
+- (`RoutingDefaults`, a third built-in that seeded queues and task routing, was dropped:
+  see §13.)
 
 No down-migrations in v1 (forward-only, like the existing RedisJSON versioning).
 
@@ -247,7 +243,6 @@ No down-migrations in v1 (forward-only, like the existing RedisJSON versioning).
   - SQL: table `jobbers_app_migrations(app, migration_id, name, checksum, applied_at,
     app_version)`, PK `(app, migration_id)`.
   - Redis: hash `jobbers:app_migrations:{app}` → `{migration_id: json}`.
-  - Routing defaults: recorded in whichever ledger the routing backend lives in.
 - `checksum` = hash of migration `name` + `id` (+ source of `up` where available) to
   catch an edited-after-release migration (warn, not fail).
 
@@ -298,8 +293,8 @@ distributions later is a packaging-only change.
 - **Idempotency** — SMTP isn't idempotent; set `Message-ID` deterministically from the
   task id + attempt-independent hash so downstream dedupe is possible, and
   `on_shutdown=CONTINUE` (sends are short) to avoid send-then-killed-then-resent.
-- **Migrations** — one `RoutingDefaults`: queue `email` (rate-limited), routing
-  `email.send → email`.
+- **Queues** — none. The app's docs say `email.send` should run on a rate-limited queue;
+  the operator creates it, and DAG edges name it.
 - **Tests** — `aiosmtpd` in-process server (test extra) for happy path and
   refusal; DI override for settings.
 
@@ -393,7 +388,7 @@ This matters most in `warn` mode, where processes keep running anyway.
    `requires_jobbers` / `requires_apps`.
 2. **Tasks**: name@version list. Each links to `/submit` with the task preselected
    (reuses `TaskNameSelect`).
-3. **Migrations**: a table of id, name, target (`sql` / `redis` / `routing`), applied
+3. **Migrations**: a table of id, name, target (`sql` / `redis`), applied
    at, and status (applied / pending / unknown-to-code), plus a checksum-mismatch
    warning icon. When anything is pending, it shows a copyable
    `jobbers_migrate --app <name>` command. There is no run button (see non-goals).
@@ -482,9 +477,10 @@ Each ticket is sized to be one PR. Dependencies in brackets.
 - **A5. Migration model + ledger** [A2] — `Migration`, `SQLMigration`,
   `RedisMigration`, `MigrationContext` (incl. per-app engine), SQL ledger table and
   Redis ledger hash, apply-with-lock, checksum. Real-backend tests (SQLite + FakeRedis).
-- **A6. `RoutingDefaults` migration** [A5] — create-if-absent queues/routing through
-  `RoutingBackendProtocol`; static backend no-op + warning; contract test across the
-  `sql`/`redis`/`redis_json` routing fixtures.
+- **A6. ~~`RoutingDefaults` migration~~** — **dropped** (§13).
+- **A11. `@app.router`** [A2] — record routers on the app, register them as
+  `<app>.<router>` at install with the tasks' collision check, list them in `/apps`.
+  **Built.**
 - **A7. `jobbers_migrate` app support** [A3, A5] — `--app`, `--status`, `--dry-run`;
   dependency-ordered apply after core `create_all`.
 - **A8. Startup schema check** [A3, A5] — `schema_check: strict|warn|off`,
@@ -501,7 +497,7 @@ Each ticket is sized to be one PR. Dependencies in brackets.
 
 - **B1. `email` app** [A2–A6] — `jobbers/contrib/email`, `jobbers[email]` extra
   (`aiosmtplib`), `email.send` v1, settings, retry classification, deterministic
-  Message-ID, routing defaults; `aiosmtpd`-based tests.
+  Message-ID; `aiosmtpd`-based tests.
 - **B2. `csv` app: `FileStore` + export** [A2–A5] — `jobbers/contrib/csv`,
   `jobbers[csv]` extra (`fsspec`). Covers:
   - the `FileStore` wrapper, with `storage_url` / `storage_options` and relative-key
@@ -538,4 +534,32 @@ Each ticket is sized to be one PR. Dependencies in brackets.
   `MigrationStatusBadge.jsx`, `SettingsForm.jsx`, nav link, routes, client
   functions, and the Vitest coverage listed in §9.3. Can start as soon as A9 lands
   and render read-only, with editing switched on once C3 merges.
-- **C5. App-mounted routers** (optional) — mount `app.router` under `/apps/{name}/`.
+- **C5. App-mounted HTTP routes** (optional) — mount an app's FastAPI `APIRouter` under
+  `/apps/{name}/`. Needs a name other than `app.router`, which is the DAG-router decorator.
+
+## 13. Rebuilt on main after decision-nodes (2026-12)
+
+`main` (decision-nodes) removed the layer that mapped a task to its queue(s):
+`RoutingConfig`, `get_routing_config`, `save_routing_config` and the routing version are
+gone. A queue is named directly, on a DAG edge (`-->|queue|`), by `submit(queue=...)`, or
+by a router's choice. So A6's `RoutingDefaults(routing={"email.send": ["email"]})` had
+nothing to write to, and the branch was rebuilt on `main` rather than rebased:
+
+- **Apps define no queues, roles or routing.** Queues belong to the deployment. An app
+  documents the queues its tasks expect; the operator creates them, and the DAG author
+  names them on edges. Dropped with it: `RoutingDefaults`/`QueueDefault` (A6), the
+  `routing` migration target and its ledger, `MigrationContext.routing_backend`,
+  `AppMigrator(routing_backend=, routing_kind=)`, the "untracked target" path for the
+  static backend, and the routing-kind mapping (`c60b270`). A migration targets `sql` or
+  `redis` only.
+- **Apps package routers too** (A11): `@app.router(name, version)`, registered as
+  `<app>.<router>`, so a DAG uses it as `R{email.pick_provider@1}`.
+- **Sample DAGs: later.** An app could ship example diagrams showing how its tasks and
+  routers are meant to fit together, e.g. `JobbersApp(sample_dags={"name": mermaid})`,
+  checked at install to parse and to name only registered tasks and routers, shown by
+  `GET /apps/{name}`, and never submitted or scheduled automatically. Not built yet.
+- **Adjustments for main:** A1's labels keep main's rejection of the retired `:queue`
+  segment (queues go on edges); `load_apps` registers the `jobbers__` system tasks, as
+  the runners' old `_load_task_module` did; `db.build_sql_engine` (pool URL params) builds
+  on `jobbers.utils.sql_engine.create_sql_engine` (SQLite `BEGIN IMMEDIATE`, foreign
+  keys), and the SQL ledger's session lets such an engine send its own `BEGIN`.

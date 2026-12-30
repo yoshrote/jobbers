@@ -1,8 +1,8 @@
 # Jobbers applications
 
-An **application** ("app") packages a set of tasks so that DAG authors can use them: the
-tasks themselves, typed settings, versioned migrations for the app's own state, and
-startup/shutdown hooks. An app can live in your repository or be published as a pip
+An **application** ("app") packages task and router functions so that DAG authors can use
+them: the tasks and routers themselves, typed settings, versioned migrations for the app's
+own state, and startup/shutdown hooks. An app can live in your repository or be published as a pip
 package. A deployment chooses which apps to load at startup.
 
 An app defines no queues, roles or routing. Queues belong to the deployment: an operator
@@ -15,6 +15,7 @@ applying its migrations, and testing it.
 - [Minimal example](#minimal-example)
 - [The app object](#the-app-object)
 - [Tasks and namespacing](#tasks-and-namespacing)
+- [Routers](#routers)
 - [Settings](#settings)
 - [Migrations](#migrations)
 - [Lifecycle hooks](#lifecycle-hooks)
@@ -83,7 +84,7 @@ async def test_greet() -> None:
 
 ```python
 JobbersApp(
-    name="email",                 # [a-z][a-z0-9_]*, unique per deployment; the task namespace
+    name="email",                 # [a-z][a-z0-9_]*, unique per deployment; the task and router namespace
     version="1.0.0",              # the app's release version (PEP 440)
     requires_jobbers=">=0.1",     # optional version specifier, checked at load
     requires_apps={"csv": ">=1"}, # optional: other apps this one needs loaded
@@ -94,10 +95,10 @@ JobbersApp(
 )
 ```
 
-Declaring an app registers nothing. Its tasks only go into the task registry when the app
-is **installed**, which the loader does for each app the deployment configures. Importing
-an app's package therefore has no side effects. An unused app's tasks are not live, and two
-apps can't clash just by being installed in the same environment.
+Declaring an app registers nothing. Its tasks and routers only go into the registry when
+the app is **installed**, which the loader does for each app the deployment configures.
+Importing an app's package therefore has no side effects. An unused app's tasks are not
+live, and two apps can't clash just by being installed in the same environment.
 
 ## Tasks and namespacing
 
@@ -107,12 +108,53 @@ apps can't clash just by being installed in the same environment.
 The task is registered as **`<app name>.<task name>`**, for example `email.send`.
 
 - Dotted names work everywhere task names do, including [Mermaid DAG labels](mermaid-dag-spec.md):
-  `A["email.send@1:email(to=ops@example.com)"]`.
+  `start((start)) -->|email| A["email.send@1(to=ops@example.com)"]`. The queue is the edge
+  label, as for any task.
 - The decorator returns the usual `TaskWrapper`, already bound to the namespaced name, so
   `send.submit(queue="email", ...)` and `send.node(...)` work once the app is loaded.
+- An app never says which queue its tasks run on. The deployment owns its queues, and
+  whoever submits a task names one: a DAG edge, `submit(queue=...)`, or a router's choice.
+  Document the queues your tasks expect (for example, "run `send` on a rate-limited
+  queue") so operators can create them.
 - If a task name and version is already registered to a different function, by another
   app or by a legacy `@register_task` module, loading fails and registers nothing from
   that app.
+
+## Routers
+
+`@app.router(name=..., version=...)` packages a [router](mermaid-dag-spec.md#router-nodes)
+the same way: it is registered as **`<app name>.<router name>`** when the app is installed,
+and a DAG names it in a rhombus node.
+
+```python
+from jobbers.models.router import RouteTo
+
+
+@app.router(name="pick_provider", version=1)
+def pick_provider(results: dict, *, bulk_threshold: int = 100) -> str | RouteTo | None:
+    if not results["recipients"]:
+        return None                                  # end this path
+    if len(results["recipients"]) >= bulk_threshold:
+        return RouteTo("email.send_bulk", queue="email_bulk")
+    return "email.send"
+```
+
+```mermaid
+flowchart TD
+    start((start)) -->|default| P[email.prepare@1]
+    P --> R{"email.pick_provider@1(bulk_threshold=50)"}
+    R -->|email| S[email.send@1]
+    R -->|email_bulk| B[email.send_bulk@1]
+```
+
+- The rules are the ones for `@register_router`: a plain `def` that does no I/O (an
+  `async def` is rejected when the app is declared), returning one of the node's
+  candidates by name, a `RouteTo` selector over them, or `None`.
+- The router chooses among the candidates the DAG gives it; the DAG author decides which
+  queue each candidate runs on, on its edge.
+- The decorator returns the function unchanged, so a unit test can call it directly.
+- A router name and version already registered to a different function fails the load,
+  as for tasks, and registers nothing from that app.
 
 ## Settings
 
@@ -306,7 +348,7 @@ during a rollback to an older release.
 
 The Manager exposes what it loaded:
 
-- `GET /apps` returns, for each app: version, ref, tasks, expected and applied schema
+- `GET /apps` returns, for each app: version, ref, tasks, routers, expected and applied schema
   version, `migration_status` (`up_to_date`, `pending`, `ahead` or `unknown`), and whether
   it has settings.
 - `GET /apps/{name}` adds every migration with its state, `applied_at` and

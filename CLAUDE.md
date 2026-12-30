@@ -184,11 +184,11 @@ Queue names must match the identifier rule described under Queue & Role System, 
 
 ## Applications
 
-An app (`jobbers.apps.JobbersApp`) bundles tasks, `AppSettings`, migrations and lifecycle hooks; see [docs/applications.md](docs/applications.md).
+An app (`jobbers.apps.JobbersApp`) packages task and router functions for DAG authors, with `AppSettings`, migrations for its own state and lifecycle hooks; see [docs/applications.md](docs/applications.md).
 
-- `@app.task` only *records* a task; `app.install()` (called by the loader) registers it as `<app>.<task>`. `registry.reset_registry()` also clears installed apps.
+- `@app.task` and `@app.router` only *record*; `app.install()` (called by the loader) registers them as `<app>.<name>`, checking every task and router for a collision before registering any. `registry.reset_registry()` also clears installed apps.
 - `jobbers.apps.loader.load_apps(process, cli_apps, task_module)` resolves apps (`--app` > `JOBBERS_APPS` > `JOBBERS_CONFIG`; entry points in group `jobbers.apps` or `module:attr`), checks `requires_jobbers`/`requires_apps`, builds settings, installs in dependency order, and stores the process-wide `AppRuntime` (`get_current_runtime()`). `runtime.startup()` runs the schema check and then startup hooks; runners call it via `main_with_apps()` (Worker/Scheduler), the FastAPI lifespan (Manager) or around the clean pass (Cleaner). `tests/conftest.py` resets the runtime between tests.
-- Migration ledgers live in the store each migration targets (`jobbers_app_migrations` table / `jobbers:app_migrations:{app}` hash). `AppMigrator.status()` never raises for ledger errors (status `unknown`); `apply()` is locked and idempotent. `RoutingDefaults` is create-if-absent and never overwrites operator config.
+- Migration ledgers live in the store each migration targets (`jobbers_app_migrations` table / `jobbers:app_migrations:{app}` hash). `AppMigrator.status()` never raises for ledger errors (status `unknown`); `apply()` is locked and idempotent. A migration targets `sql` or `redis` only: an app defines no queues, roles or routing; queues belong to the deployment, and whoever submits a task names its queue.
 - Tests for apps live in `tests/apps/`; `tests/test_docs_applications.py` runs the minimal example from `docs/applications.md`, so keep it runnable.
 
 ## Queue & Role System
