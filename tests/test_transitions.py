@@ -90,6 +90,10 @@ ALLOWED_WRITERS = {
     ("state_manager.py", "_dispatch_cron_dag_locked"): "a cron run's new root task",
     ("unit_of_work.py", "save_record"): "UnitOfWork's staging: its commit or transition is what is checked",
     ("sql_transaction.py", "execute"): "SQLTransactionBatch.execute: commits what the adapters staged",
+    (
+        "migrations.py",
+        "session",
+    ): "an app migration ledger's own SQL transaction (conn.commit()); no task record",
 }
 
 
