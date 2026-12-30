@@ -1544,7 +1544,7 @@ async def test_post_process_runs_in_full_when_dag_run_cancelling():
     A task that completed before the cancel reached it runs its post-processing as usual.
 
     StateManager records what it spawns into a cancelling run CANCELLED instead of queueing
-    it (see test_review_round2.py); the processor does not skip anything itself.
+    it (see test_dag_run_cancellation.py); the processor does not skip anything itself.
     """
     dag_run_id = ULID()
     child_spec = DAGTaskSpec(name="child_task", queue="default")

@@ -1,7 +1,7 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from sqlalchemy import inspect
+from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from jobbers.migrations import runner
@@ -225,5 +225,27 @@ async def test_run_migrations_refuses_a_dropped_not_null_column_without_a_defaul
 
         with pytest.raises(runner.SchemaMismatchError, match=r"roles\.legacy is no longer in the schema"):
             await runner.run_migrations(engine)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_migrating_an_existing_database_adds_new_columns(tmp_path):
+    """An existing SQL database is upgraded in place: a column the schema added since is added."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'jobbers.db'}")
+    try:
+        await runner.run_migrations(engine)
+        async with engine.begin() as conn:  # the database as the previous release left it
+            for table, column in (("tasks", "scope_id"), ("queues", "priority"), ("queues", "paused")):
+                await conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {column}"))
+
+        await runner.run_migrations(engine)  # the upgrade
+
+        async with engine.connect() as conn:
+            columns = await conn.run_sync(
+                lambda c: {t: {col["name"] for col in inspect(c).get_columns(t)} for t in ("tasks", "queues")}
+            )
+        assert "scope_id" in columns["tasks"]
+        assert {"priority", "paused"} <= columns["queues"]
     finally:
         await engine.dispose()

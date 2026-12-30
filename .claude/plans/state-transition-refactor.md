@@ -160,7 +160,7 @@ need it. A `RuleBasedStateMachine` over the same invariants is a later addition.
 - [x] Phase 2 (R1, R7). `TaskProcessor._running`; a redo's shutdown follows the task's
   `on_shutdown` policy, or fails the continuation when the task's code is not loaded.
 - [x] Phase 3 (R2). Spawn-time cancel in `submit_tasks_batch`/`dispatch_fanout`; tests in
-  `tests/test_review_round2.py` (top-level successor, an arm closing, the last arm's
+  `tests/test_dag_run_cancellation.py` (top-level successor, an arm closing, the last arm's
   collector, a fan-out dispatched during the cancel), each failing on both backends with the
   old early return or without the spawn-time cancel. Found on the way and fixed: a DAG
   cancel cancelled SQL's pre-saved collector (below).
@@ -180,7 +180,7 @@ closes. SQL lists that record among the run's tasks (Redis does not), so
 `request_dag_cancellation` cancels it with the queued tasks (`UNSUBMITTED -> CANCELLED`; its
 docstring calls that case "practically unreachable"). The collector is then stuck, and a
 resume queues it at once beside the arms it should wait for, so it runs on partial results.
-`tests/test_review_round2.py` covers it.
+`tests/test_dag_run_cancellation.py` covers it.
 
 Done: the DAG cancel leaves an `UNSUBMITTED` task alone, and does not report it. Nothing is queued
 to stop, and if the collector comes due during the cancel, the spawn-time cancel records it
@@ -311,7 +311,7 @@ with `force_saga=True`.
 
 ## Third code review: findings 1-8 by root cause (done)
 
-Reproduced in `tests/test_review_round3.py` (Redis and SQL) and, for finding 5,
+Reproduced on Redis and SQL in `tests/test_dag_run_cancellation.py`, `test_continuation_lifecycle.py`, `test_create_only.py` and `test_worker_polling.py` and, for finding 5,
 `frontend/src/utils/dagViews.test.js`; every reproduction failed before its fix.
 
 - **A. Post-processing is the framework's own phase (findings 1, 6).** The worker calls
@@ -334,7 +334,7 @@ Reproduced in `tests/test_review_round3.py` (Redis and SQL) and, for finding 5,
 
 ## Fourth code review: findings 1-5 by root cause (done, except 4)
 
-Reproduced in `tests/test_review_round4.py` (Redis and SQL); every reproduction failed
+Reproduced on Redis and SQL in `tests/test_create_only.py`, `test_stall_races.py`, `test_dag_submission_rate_limits.py` and `test_heartbeat_lease.py`; every reproduction failed
 before its fix, beside control tests that pass either way.
 
 - **A. A guard covers everything its decision read (findings 2, 3).**

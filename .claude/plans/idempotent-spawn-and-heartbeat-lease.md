@@ -141,7 +141,7 @@ first, compensate on a lost claim, and re-read to see whose entry it was.
 - **`spawn(fan_ins=)`.** The joins a creation starts are a parameter, staged by
   `StateManager`, so no caller stages into the task state itself.
 
-Tests: `tests/test_review_round5.py` (Redis and SQL), and contract tests in
+Tests: `tests/test_sql_lock_order.py`, `tests/test_heartbeat_lease.py` and `tests/test_dag_run_cancellation.py` (Redis and SQL), and contract tests in
 `tests/adapters/test_task_state_common.py` (a record write never creates a heartbeat;
 the plan sees the runs being cancelled).
 
@@ -180,7 +180,7 @@ step from the write itself.
   (`atomic_save_if_status_results`, `_transact_once`). The create-only replan is capped at
   `_CREATE_CONFLICT_ATTEMPTS` (5), then raises.
 
-Tests: `tests/test_review_round6.py` (Redis and SQL), `tests/test_sql_engine.py`, and
+Tests: `tests/test_dag_run_cancellation.py` and `tests/test_create_only.py` (Redis and SQL), `tests/test_sql_engine.py`, and
 `test_a_task_spawned_just_before_a_cancel_is_in_the_run_the_cancel_lists` in
 `tests/test_separate_queue.py`.
 

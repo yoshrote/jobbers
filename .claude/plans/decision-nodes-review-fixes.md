@@ -351,7 +351,7 @@ ages out normally.
 ## Review follow-up: findings 1-6 -- done
 
 A code review of the branch found six problems, each reproduced in
-[tests/test_review_repros.py](../../tests/test_review_repros.py) on Redis and SQL. Findings 2, 3
+`tests/test_review_repros.py` on Redis and SQL (since split by topic, into `tests/test_router_reruns.py`, `test_stall_races.py`, `test_dag_run_sweep.py`, `test_dag_resume_and_dlq_resubmit.py`, `test_continuation_lifecycle.py`, `test_mixed_backends.py` and `test_migrations_runner.py`). Findings 2, 3
 and 6 had one cause: a run's `failed`/`completed` counters were incremented by whoever saw an
 outcome, separately from the status write, and decremented by hand on resume.
 
