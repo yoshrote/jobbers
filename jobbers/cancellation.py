@@ -53,6 +53,9 @@ class _CancelHandle:
     # a DAG cancel is skipped (its run is already cancelling), and a STALE cancel (the
     # Cleaner marked the task STALLED) still gets through.
     shielded: bool = False
+    # Set by the monitor when it stops the attempt for a user cancel, which the attempt
+    # then writes itself (TaskProcessor._running): only the attempt writes its task.
+    stopped_for_user: bool = False
 
 
 class UserCancellationError(Exception):
@@ -92,10 +95,24 @@ class CancelRegistry:
         handle.event.set()
         return True
 
-    def is_shielded(self, task_id: ULID) -> bool:
-        """Whether *task_id*'s function is done, so a cancel can no longer interrupt it."""
+    def stop_for_user(self, task_id: ULID) -> bool:
+        """
+        Record that a user cancel stops *task_id*'s attempt; False if its function is already done.
+
+        Checked and set in one step with no await, by the monitor, which then cancels the
+        attempt at once: the attempt is suspended in its function's await (the shield is
+        set in the same step as the function's return), so that is where it is stopped.
+        """
         handle = self._handles.get(task_id)
-        return handle is not None and handle.shielded
+        if handle is None or handle.shielded:
+            return False
+        handle.stopped_for_user = True
+        return True
+
+    def stopped_for_user(self, task_id: ULID) -> bool:
+        """Whether the monitor stopped *task_id*'s attempt for a user cancel (``stop_for_user``)."""
+        handle = self._handles.get(task_id)
+        return handle is not None and handle.stopped_for_user
 
     def signal_cancel_dag(self, dag_run_id: ULID) -> int:
         """

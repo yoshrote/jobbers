@@ -573,7 +573,20 @@ class TaskStateProtocol(Protocol):  # pragma: no cover
     # Lifecycle
     async def ensure_index(self) -> None: ...
     async def drop_stale_indexes(self) -> list[str]: ...
-    async def delete_task(self, task: Task) -> None: ...
+    async def delete_tasks_if(
+        self, task_ids: Sequence[ULID], deletable: Callable[[Task], bool]
+    ) -> list[Task]:
+        """
+        Delete each task whose *stored* record satisfies *deletable*; return the tasks deleted.
+
+        The one way a task record is deleted. *deletable* is judged on records read under
+        the delete's own guard (Redis WATCH, SQL row locks), so a write that lands after the
+        caller decided -- a resume or DLQ resubmit requeueing the task -- is seen, and the
+        task is kept. A deleted task's index entries (heartbeat, cancel request, type and
+        submitted indexes, queue entry) go in the same transaction. Missing ids are skipped.
+        """
+        ...
+
     async def clean_terminal_tasks(self, now: dt.datetime, max_age: dt.timedelta) -> None: ...
 
 

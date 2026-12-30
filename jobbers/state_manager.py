@@ -1894,21 +1894,9 @@ class StateManager:
         run = await self.get_dag_run(dag_run_id)
         if run is None:
             if fallback_task is not None:
-                cfg = registry.get_task_config(fallback_task.name, fallback_task.version)
-                if cfg and cfg.cleanup_on and fallback_task.status in cfg.cleanup_on:
-                    await self.delete_task(fallback_task)
+                await self.delete_tasks_in_cleanup_on([fallback_task.id])
             return
-
-        sibling_tasks = await self.task_state.get_tasks_bulk(run.task_ids)
-        to_delete: list[Task] = []
-        for sibling in sibling_tasks:
-            if sibling is None:
-                continue
-            cfg = registry.get_task_config(sibling.name, sibling.version)
-            if cfg and cfg.cleanup_on and sibling.status in cfg.cleanup_on:
-                to_delete.append(sibling)
-        if to_delete:
-            await asyncio.gather(*(self.delete_task(t) for t in to_delete))
+        await self.delete_tasks_in_cleanup_on(run.task_ids)
 
     async def _finish_dag_run_if_terminal(self, task: Task, remaining: int) -> None:
         """
@@ -1928,9 +1916,20 @@ class StateManager:
             return
         await self.sweep_dag_run(task.dag_run_id, fallback_task=task)
 
-    async def delete_task(self, task: Task) -> None:
-        """Delete a task record and remove it from all indexes."""
-        await self.task_state.delete_task(task)
+    async def delete_tasks_in_cleanup_on(self, task_ids: Sequence[ULID]) -> list[Task]:
+        """
+        Delete each task whose stored status is in its task config's ``cleanup_on``; return those deleted.
+
+        Judged on the stored record under the delete's own guard (``delete_tasks_if``), so
+        a task that moved on since its caller looked (requeued by a resume or a DLQ
+        resubmit) is kept.
+        """
+
+        def deletable(stored: Task) -> bool:
+            cfg = registry.get_task_config(stored.name, stored.version)
+            return bool(cfg and cfg.cleanup_on and stored.status in cfg.cleanup_on)
+
+        return await self.task_state.delete_tasks_if(task_ids, deletable)
 
     async def refresh_task_heartbeat(self, task: Task) -> None:
         """Refresh a running task's heartbeat lease to now; a no-op once the lease is gone."""

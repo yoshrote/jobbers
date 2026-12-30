@@ -2,7 +2,7 @@ import asyncio
 import datetime as dt
 import os
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import pytest
 import pytest_asyncio
@@ -303,9 +303,12 @@ class DummyTaskState:
         self._store[task.id] = task
         return task
 
-    async def delete_task(self, task: Task) -> None:
-        self._store.pop(task.id, None)
-        self._heartbeats.pop(task.id, None)
+    async def delete_tasks_if(self, task_ids: list[ULID], deletable: Callable[[Task], bool]) -> list[Task]:
+        deleted = [t for t in (self._store.get(i) for i in task_ids) if t is not None and deletable(t)]
+        for task in deleted:
+            self._store.pop(task.id, None)
+            self._heartbeats.pop(task.id, None)
+        return deleted
 
     def __getattr__(self, name: str) -> object:
         raise NotImplementedError(f"DummyTaskState.{name} is not implemented")

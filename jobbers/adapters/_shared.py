@@ -62,6 +62,8 @@ tasks_missing_data = metrics.get_meter(__name__).create_counter("tasks_missing_d
 # persistent key, so one extend-only rule covers a run that mixes finite and unset ttls:
 # EXPIRE NX would put a finite TTL on a persistent key, shrinking it.
 _NO_EXPIRY_SECONDS = 100 * 365 * 86400
+# Task keys handled per batch by clean_terminal_tasks: one bulk read, one guarded delete.
+_SCAN_BATCH = 200
 
 
 def _dag_run_is_stale(
@@ -774,57 +776,89 @@ return 1
             self.DAG_RUN_CANCELLING(dag_run_id=dag_run_id),
         )
         for task in tasks:
-            pipe.delete(self.TASK_DETAILS(task_id=task.id))
-            pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
-            pipe.srem(self.CANCEL_REQUESTS, bytes(task.id))
-            pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
-            pipe.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
-            # Only reachable with include_in_progress: a still-queued task whose
-            # record is gone must not be popped.
-            pipe.zrem(self.TASKS_BY_QUEUE(queue=task.queue), bytes(task.id))
+            self._stage_delete_task_record(pipe, task)
 
-    async def clean_terminal_tasks(self, now: dt.datetime, max_age: dt.timedelta) -> None:
+    def _stage_delete_task_record(self, pipe: Pipeline, task: Task) -> None:
         """
-        Delete blobs, heartbeat entries, and type-index members for old terminal tasks.
+        Stage the deletion of *task*'s record and every index entry it has.
 
-        DAG tasks are skipped: they are deleted with their run by ``clean_dag_runs``.
+        Only ``delete_tasks_if`` and the run sweep call it, each after judging the record
+        under WATCH (``tests/test_transitions.py`` enforces that).
         """
-        terminal_statuses = TaskStatus.terminal_statuses()
-        cutoff = now - max_age
-        async for raw_key in self.data_store.scan_iter("task:*"):
-            key_str = raw_key.decode() if isinstance(raw_key, bytes) else raw_key
-            task_id_str = key_str.removeprefix("task:")
-            try:
-                task_id = ULID.from_str(task_id_str)
-            except ValueError:
-                continue
-            task_data = await self._load_raw(key_str)
-            if not task_data:
-                continue
-            task = self.unpack(task_id, task_data)
-            if task.status not in terminal_statuses:
-                continue
-            if task.dag_run_id is not None:
-                continue  # deleted with its run by clean_dag_runs
-            if task.completed_at is None or task.completed_at >= cutoff:
-                continue
-            pipe = self.data_store.pipeline(transaction=True)
-            pipe.delete(key_str)
-            pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task_id))
-            pipe.srem(self.CANCEL_REQUESTS, bytes(task_id))
-            pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task_id))
-            await pipe.execute()
-
-    async def delete_task(self, task: Task) -> None:
-        """Delete a task blob and remove it from all indexes atomically."""
-        key_str = self.TASK_DETAILS(task_id=task.id)
-        pipe = self.data_store.pipeline(transaction=True)
-        pipe.delete(key_str)
+        pipe.delete(self.TASK_DETAILS(task_id=task.id))
         pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
         pipe.srem(self.CANCEL_REQUESTS, bytes(task.id))
         pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
         pipe.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
-        await pipe.execute()
+        # A deleted task must not be popped: its queue entry goes too (reachable when a
+        # still-queued task is deleted, as the developer in-progress sweep does).
+        pipe.zrem(self.TASKS_BY_QUEUE(queue=task.queue), bytes(task.id))
+
+    async def delete_tasks_if(
+        self, task_ids: Sequence[ULID], deletable: Callable[[Task], bool]
+    ) -> list[Task]:
+        """Delete each task whose record, read under WATCH, satisfies *deletable* (see ``TaskStateProtocol``)."""
+        ids = list(dict.fromkeys(task_ids))
+        if not ids:
+            return []
+        deleted: list[Task] = []
+
+        async def plan(pipe: Pipeline) -> Callable[[Pipeline], None] | None:
+            read = await self.read_many_for_watch(pipe, ids)
+            deleted[:] = [t for t in read if t is not None and deletable(t)]
+            if not deleted:
+                return None
+
+            def stage(p: Pipeline) -> None:
+                for task in deleted:
+                    self._stage_delete_task_record(p, task)
+
+            return stage
+
+        await self._watched_transaction([self.TASK_DETAILS(task_id=t) for t in ids], plan)
+        return deleted
+
+    async def clean_terminal_tasks(self, now: dt.datetime, max_age: dt.timedelta) -> None:
+        """
+        Delete standalone terminal tasks that finished before ``now - max_age``.
+
+        DAG tasks are skipped: they are deleted with their run by ``clean_dag_runs``.
+        Keys are scanned in batches: each batch is read in one round trip to find the
+        candidates, and those are deleted through ``delete_tasks_if``, which judges them
+        again under WATCH, so a task requeued after the read (a DLQ resubmit) is kept.
+        """
+        cutoff = now - max_age
+        terminal_statuses = TaskStatus.terminal_statuses()
+
+        def deletable(task: Task) -> bool:
+            return (
+                task.status in terminal_statuses
+                and task.dag_run_id is None  # deleted with its run by clean_dag_runs
+                and task.completed_at is not None
+                and task.completed_at < cutoff
+            )
+
+        batch: list[ULID] = []
+        async for raw_key in self.data_store.scan_iter("task:*", count=_SCAN_BATCH):
+            key_str = raw_key.decode() if isinstance(raw_key, bytes) else raw_key
+            try:
+                batch.append(ULID.from_str(key_str.removeprefix("task:")))
+            except ValueError:
+                continue
+            if len(batch) >= _SCAN_BATCH:
+                await self._clean_terminal_batch(batch, deletable)
+                batch = []
+        if batch:
+            await self._clean_terminal_batch(batch, deletable)
+
+    async def _clean_terminal_batch(self, task_ids: list[ULID], deletable: Callable[[Task], bool]) -> None:
+        raws = await self._fetch_task_data_bulk(task_ids)
+        candidates = [
+            task_id
+            for task_id, raw in zip(task_ids, raws, strict=True)
+            if raw and deletable(self._decode_task(task_id, raw))
+        ]
+        await self.delete_tasks_if(candidates, deletable)
 
     def stage_requeue(self, pipe: TransactionHandle, task: Task) -> None:
         """

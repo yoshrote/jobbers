@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 from ulid import ULID
 
+from jobbers.adapters.redis._helpers import _raise_if_cancel_pending
+
 if TYPE_CHECKING:
     from redis.asyncio.client import Redis
 
@@ -74,7 +76,14 @@ class RedisRoutingNotifications:
             # otherwise be mistaken for "no more messages" and cut the drain
             # loop short).
             await self._pubsubs[role].get_message(ignore_subscribe_messages=True, timeout=None)
-        while msg := await self._pubsubs[role].get_message(ignore_subscribe_messages=True, timeout=0.0):
+            _raise_if_cancel_pending()
+        while True:
+            # The drain must not block, so its reads are polled; a polled read
+            # can swallow a cancel (see _raise_if_cancel_pending).
+            msg = await self._pubsubs[role].get_message(ignore_subscribe_messages=True, timeout=0.0)
+            _raise_if_cancel_pending()
+            if not msg:
+                break
             self._tag_cache[role] = ULID.from_str(msg["data"].decode())
         if role not in self._tag_cache:
             return await self.get_refresh_tag(role)

@@ -482,51 +482,27 @@ LATE = 'flowchart TD\n    A["late"] --> B["second"]\n'
 
 
 def _register_late(sm) -> None:
-    """Register ``late``, whose cancel arrives in its last await, while the function still runs."""
+    """Register ``late``, whose cancel is signalled in the same step as it returns: too late to stop it."""
 
     @register_task(name="late", version=0)
     async def late(**kwargs: Any) -> dict[str, Any]:
         sm.cancels.signal_cancel(get_current_task().id)
-        await asyncio.sleep(0)  # the monitor wakes, unshielded, and starts its CANCELLED write
-        return {}
-
-
-def _outcome_first(sm, processor: TaskProcessor, monkeypatch) -> None:
-    """Hold the monitor's CANCELLED write until the task's own COMPLETED write has committed."""
-    written = asyncio.Event()
-    real_success = processor.handle_success
-    real_save = sm.save_started_task_outcome
-
-    async def _success(task: Task) -> bool:
-        try:
-            return await real_success(task)
-        finally:
-            written.set()
-
-    async def _save(task: Task) -> bool:
-        if task.status == TaskStatus.CANCELLED:
-            await written.wait()
-        return await real_save(task)
-
-    monkeypatch.setattr(processor, "handle_success", _success)
-    monkeypatch.setattr(sm, "save_started_task_outcome", _save)
+        return {}  # no await after the signal: the monitor first runs with the task shielded
 
 
 @pytest.mark.asyncio
-async def test_a_user_cancel_losing_to_the_tasks_completion_cancels_its_run(sm, monkeypatch):
+async def test_a_user_cancel_losing_to_the_tasks_completion_cancels_its_run(sm):
     """
     The task stays COMPLETED and finishes its post-processing; its run is cancelled instead.
 
-    Before, the losing cancel marked the attempt's outcome lost (so post-processing was
+    Before, a losing cancel marked the attempt's outcome lost (so post-processing was
     skipped, leaving the task pending in its run) and cancelled the task partway through
     it; its write also shared the task object the attempt was saving COMPLETED.
     """
     _register_late(sm)
     dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(LATE), name="t")
-    processor = TaskProcessor(sm)
-    _outcome_first(sm, processor, monkeypatch)
 
-    await processor.run(await _get(sm, a.id))
+    await TaskProcessor(sm).run(await _get(sm, a.id))
 
     stored = await _get(sm, a.id)
     assert stored.status == TaskStatus.COMPLETED
@@ -537,6 +513,29 @@ async def test_a_user_cancel_losing_to_the_tasks_completion_cancels_its_run(sm, 
     detail = await sm.get_dag_run(dag_run_id)
     assert detail is not None
     assert detail.status == DagRunStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_a_user_cancel_in_the_functions_last_await_stops_it(sm):
+    """
+    A cancel the monitor sees while the function is still awaiting stops the task, however late in it.
+
+    The monitor stops the attempt in the same step it checks the shield, and the attempt
+    writes the cancel itself, so the task's own outcome can no longer win that race.
+    """
+
+    @register_task(name="late", version=0)
+    async def late(**kwargs: Any) -> dict[str, Any]:
+        sm.cancels.signal_cancel(get_current_task().id)
+        await asyncio.sleep(0)  # the monitor runs here, with the function not yet returned
+        return {}  # pragma: no cover
+
+    dag_run_id, (a,) = await sm.submit_dag(*parse_mermaid_dag(LATE), name="t")
+    await TaskProcessor(sm).run(await _get(sm, a.id))
+
+    assert (await _get(sm, a.id)).status == TaskStatus.CANCELLED
+    assert await _named(sm, dag_run_id, "second") == []
+    assert not await sm.is_dag_run_cancelling(dag_run_id)
 
 
 @pytest.mark.asyncio
@@ -570,7 +569,6 @@ async def test_a_user_cancel_losing_the_race_outside_a_dag_is_ignored(sm, monkey
     task = Task(id=ULID(), name="late", version=0, queue="default")
     await sm.submit_task(task)
     processor = TaskProcessor(sm)
-    _outcome_first(sm, processor, monkeypatch)
 
     async def _no_run_cancel(dag_run_id: ULID) -> None:
         raise AssertionError("a task outside a DAG has no run to cancel")

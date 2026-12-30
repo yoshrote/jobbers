@@ -1773,11 +1773,30 @@ class SQLTaskState:
         """No-op: SQL indexes are managed by run_migrations, not versioned per-generation."""
         return []
 
-    async def delete_task(self, task: Task) -> None:
-        """Delete a single task record."""
+    async def delete_tasks_if(
+        self, task_ids: Sequence[ULID], deletable: Callable[[Task], bool]
+    ) -> list[Task]:
+        """
+        Delete each task whose row, read under its lock, satisfies *deletable* (see ``TaskStateProtocol``).
+
+        Rows are locked in id order, as every other guarded write takes them; the queue
+        row cascades with the task row, and the heartbeat and cancel request live on it.
+        """
+        ids = sorted({str(t) for t in task_ids})
+        if not ids:
+            return []
+        deleted: list[Task] = []
         async with self._sf() as session:
             async with session.begin():
-                await session.execute(delete(tasks).where(tasks.c.id == str(task.id)))
+                for chunk in _chunks(ids):
+                    stmt = select(tasks).where(tasks.c.id.in_(chunk)).order_by(tasks.c.id)
+                    if self._use_for_update:
+                        stmt = stmt.with_for_update()
+                    rows = (await session.execute(stmt)).all()
+                    deleted.extend(t for t in map(_row_to_task, rows) if deletable(t))
+                for chunk in _chunks([str(t.id) for t in deleted]):
+                    await session.execute(delete(tasks).where(tasks.c.id.in_(chunk)))
+        return deleted
 
     async def clean_terminal_tasks(self, now: dt.datetime, max_age: dt.timedelta) -> None:
         """Delete terminal tasks older than ``max_age``; DAG tasks go with their run (clean_dag_runs)."""

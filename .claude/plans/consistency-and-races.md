@@ -120,6 +120,14 @@ the mistake hard to write, not another spot fix.
 - **`EXPIRE NX` on a persistent key shrinks it.** "No expiry" is written as an effectively
   infinite TTL, so extend-only rules still hold.
 - **Pub/sub delivers at most once.** Anything that must arrive is stored and polled too.
+- **redis-py can swallow a cancel on Python 3.11.** A cancel landing inside a pub/sub call
+  wrapped in a timeout came back as that timeout, which a read reports as "no message":
+  about one cancel in twenty was lost, and the cancelled listener read on forever (a
+  worker's shutdown cancels it, so the shutdown could hang; a full Postgres run hung on
+  its test twice). A blocking read alone did not fix it: the cancel was already lost
+  during the subscribe. Each pub/sub loop now raises a cancel still pending on its task
+  (`Task.cancelling()`) after every redis-py call (`_raise_if_cancel_pending`), and the
+  listener's reads wait up to a second rather than polling every 10 ms.
 
 **SQL**
 
@@ -210,7 +218,8 @@ The aim is that a run's per-task cost stays flat as the run grows.
 | Performance check, items 1–9 | Quadratic recount; full-history scans; per-record round trips; lost saga adds; lost cancel broadcasts | Per-task cost growing with run size; after-commit writes with no backstop | `8873903`, `974b96f` |
 | Complexity check, items 1–5 | A 2,785-line `StateManager`; a parser function at complexity 71; long `process` and worker `main` | Code that had not been split by concern | `e2ea484`, `8410645` |
 | Branch review | SQL create upserting; static config read strictly; one Cleaner failure ending the pass; a redo shielded after its claim; `endpoint` read as `end`; DAG cancels counted twice; watchers stopped before tasks drained | Each its own: a create that was not an insert, a read path that missed the lenient rule, an await before the guard it needed | `9245eaa` |
-| Second branch review | A losing user cancel skipping a completed task's post-processing and sharing its task object; the run sweep deleting a run resumed after its read; a redo's router placeholder beside an existing choice; a claimed redo's cancel reported accepted | A decision read outside the write it guards (the sweep, the placeholder), and one object written by two coroutines. A late cancel now cancels the task's DAG run instead (the user's rule: the task stands as it ran, the run stops) | after `9245eaa` |
+| Second branch review | A losing user cancel skipping a completed task's post-processing and sharing its task object; the run sweep deleting a run resumed after its read; a redo's router placeholder beside an existing choice; a claimed redo's cancel reported accepted | A decision read outside the write it guards (the sweep, the placeholder), and one object written by two coroutines. A late cancel now cancels the task's DAG run instead (the user's rule: the task stands as it ran, the run stops) | `4841291` |
+| Refactor: guarded deletes, one writer per attempt | The Redis terminal sweep deleting a task a DLQ resubmit had just requeued (found while looking for the pattern) | Deletes had no guarded primitive: now `delete_tasks_if`, enforced by an AST test. The cancel monitor and the attempt both wrote the task: now the monitor only decides, and the attempt writes. Verifying it, a full run hung on a lost pub/sub cancel (see Backend lessons) | after `4841291` |
 
 ## Still open
 

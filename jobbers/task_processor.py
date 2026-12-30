@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Annotated, Any, get_args, get_origin, get_type_hints
@@ -60,9 +60,6 @@ class _Attempt:
 
     cancelled: asyncio.CancelledError | None = None
     outcome_lost: bool = False
-    # Set by the cancellation monitor when its CANCELLED write applied: the task was
-    # cancelled before its own outcome was written.
-    user_cancelled: bool = False
 
 
 def _stored_to_fanout(stored: StoredFanOut | None) -> DynamicFanOut | None:
@@ -409,24 +406,6 @@ def _resolve_from_parent(
     return result[key] if key in result else _OMIT
 
 
-@dataclass
-class _Watch:
-    """
-    The hand-off between a task's attempt and its cancellation monitor, for one ``run``.
-
-    When the attempt ends, the monitor is cancelled, unless it is handling a cancel: then
-    it is left to finish, and returns afterwards (``process_done``).
-    """
-
-    handling: bool = False
-    process_done: bool = False
-
-    def process_finished(self, monitor: asyncio.Task[None]) -> None:
-        self.process_done = True
-        if not self.handling:
-            monitor.cancel()
-
-
 class TaskProcessor:
     """TaskProcessor to process tasks from a TaskGenerator."""
 
@@ -438,25 +417,22 @@ class TaskProcessor:
         self._attempts: dict[ULID, _Attempt] = {}
 
     async def run(self, task: Task) -> None:
+        """
+        Run one attempt of *task* beside its cancellation monitor.
+
+        Only the attempt writes the task. The monitor decides: it stops the attempt (a
+        user cancel while the function runs, or the Cleaner's STALLED), and the attempt
+        then writes what that means (``_running``); or, for a user cancel that came too
+        late, it cancels the task's DAG run in a task of its own, which the attempt's end
+        does not cut off. The monitor is cancelled when the attempt ends.
+        """
         with self.state_manager.cancels.cancel_event(task.id, task.dag_run_id):
-            try:
-                async with asyncio.TaskGroup() as tg:
-                    watch = _Watch()
-                    process_task = tg.create_task(self.process(task))
-                    monitor_task = tg.create_task(self.monitor_task_cancellation(task, watch))
-                    # Only a cancel that applied stops the task; the monitor returns
-                    # without raising when there was nothing to watch, or once it has
-                    # handled a late cancel after the task finished.
-                    monitor_task.add_done_callback(
-                        lambda t: process_task.cancel() if not t.cancelled() and t.exception() else None
-                    )
-                    process_task.add_done_callback(lambda t: watch.process_finished(monitor_task))
-            except ExceptionGroup as eg:
-                for exc in eg.exceptions:
-                    # Treat UserCancellationError/StaleTaskCancelledError as normal control
-                    # flow signals to exit the TaskGroup; re-raise any other exceptions.
-                    if not isinstance(exc, (UserCancellationError, StaleTaskCancelledError)):
-                        raise  # Re-raise to exit the TaskGroup in run()
+            async with asyncio.TaskGroup() as tg:
+                process_task = tg.create_task(self.process(task))
+                monitor_task = tg.create_task(
+                    self.monitor_task_cancellation(task, stop=process_task.cancel, background=tg.create_task)
+                )
+                process_task.add_done_callback(lambda t: monitor_task.cancel())
 
     @asynccontextmanager
     async def _running(
@@ -470,10 +446,12 @@ class TaskProcessor:
         - the task counts against its queue's ``max_concurrent`` (``task_in_registry``);
         - it has a heartbeat lease, which is what lets the Cleaner find it if the worker
           dies (created in the claim's own transaction: ``StateManager.claim_task``);
-        - a cancellation is handled here, once: a user cancel (the monitor already saved
-          ``CANCELLED``) and a stale cancel (the Cleaner already saved ``STALLED``) need no
-          write; any other is a shutdown, handed to *on_cancel*, and reported in
-          ``_Attempt.cancelled`` for the caller to re-raise after its own bookkeeping;
+        - a cancellation is handled here, once, and this is the only place it is written:
+          a user cancel the monitor stopped the attempt for (``stopped_for_user``) is saved
+          ``CANCELLED``, compare-and-set on ``STARTED``; a stale cancel (the Cleaner already
+          saved ``STALLED``) marks the outcome lost and writes nothing; any other is a
+          shutdown, handed to *on_cancel*, and reported in ``_Attempt.cancelled`` for the
+          caller to re-raise after its own bookkeeping;
         - the lease ends with the write that takes the task out of ``STARTED``, in that
           write's transaction (``StateManager.transition``). An attempt that ends
           ``STARTED`` (a shutdown under the CONTINUE policy) or whose outcome write
@@ -486,10 +464,11 @@ class TaskProcessor:
                 try:
                     yield attempt
                 except asyncio.CancelledError as exc:
-                    if attempt.user_cancelled:
-                        task.set_status(TaskStatus.CANCELLED)  # the monitor saved it so
-                    elif self.state_manager.cancels.cancel_reason(task.id) == CancelReason.STALE:
-                        pass  # the Cleaner already marked this task STALLED; nothing to persist
+                    cancels = self.state_manager.cancels
+                    if cancels.stopped_for_user(task.id):
+                        await self.handle_user_cancelled_task(task)  # marks the attempt lost if it lost
+                    elif cancels.cancel_reason(task.id) == CancelReason.STALE:
+                        attempt.outcome_lost = True  # the Cleaner's STALLED stands; nothing to persist
                     else:
                         attempt.cancelled = exc
                         await on_cancel(task)
@@ -630,60 +609,47 @@ class TaskProcessor:
 
         return task
 
-    async def monitor_task_cancellation(self, task: Task, watch: _Watch | None = None) -> None:
+    async def monitor_task_cancellation(
+        self,
+        task: Task,
+        *,
+        stop: Callable[[], object] | None = None,
+        background: Callable[[Coroutine[Any, Any, None]], object] | None = None,
+    ) -> None:
         """
-        Watch for a cancel of *task* while it runs, and apply it; raise to stop the task.
+        Watch for a cancel of *task* while it runs, and decide what it does; never write the task.
 
-        A user cancel is saved ``CANCELLED`` only while the task's function is still
-        running. One that comes too late -- the task is shielded, its function done, or
-        its own outcome won the compare-and-set -- leaves that outcome as it ran and the
-        task's post-processing untouched: the task represents what actually happened. If
-        the task belongs to a DAG run, the cancel then cancels the run instead, so nothing
-        the task goes on to spawn starts; outside a DAG it is ignored. The monitor keeps
-        watching after a late cancel, since a STALE cancel still applies.
-
-        *watch* (from ``run``) keeps the task's end from cancelling the monitor while it is
-        handling a cancel: a late cancel's run cancel must not be cut off halfway because
-        the post-processing it races with finished first.
+        - A user cancel while the function still runs stops the attempt: recorded with
+          ``CancelRegistry.stop_for_user`` and *stop* called in the same step, and the
+          attempt writes ``CANCELLED`` itself (``_running``).
+        - A user cancel that comes too late (the function is done: shielded) leaves the
+          task's outcome as it ran and its post-processing untouched. If the task belongs
+          to a DAG run, its run is cancelled instead, so nothing the task goes on to spawn
+          starts; outside a DAG it is ignored. That runs through *background* (a task of
+          ``run``'s group), so the attempt's end cannot cut it off, and the monitor goes
+          on watching, since a STALE cancel still applies.
+        - A STALE cancel (the Cleaner marked the task STALLED) stops the attempt, which
+          writes nothing.
         """
-        watch = watch if watch is not None else _Watch()
+        cancels = self.state_manager.cancels
         while True:
             try:
-                await self.state_manager.cancels.monitor_task_cancellation(task.id)
+                await cancels.monitor_task_cancellation(task.id)
                 return  # nothing to watch
             except StaleTaskCancelledError:
-                raise  # nothing to persist -- the cleaner's STALLED write is already authoritative
+                if stop is not None:
+                    stop()
+                return
             except UserCancellationError:
-                watch.handling = True
-                try:
-                    if await self._apply_user_cancel(task):
-                        raise  # Re-raise to exit the TaskGroup in run()
-                    await self._cancel_lost_the_race(task)
-                finally:
-                    watch.handling = False
-                if watch.process_done:
+                if cancels.stop_for_user(task.id):
+                    if stop is not None:
+                        stop()
                     return
-
-    async def _apply_user_cancel(self, task: Task) -> bool:
-        """
-        Save *task* ``CANCELLED`` if its function is still running; return whether that applied.
-
-        Written from a copy: the task object is the one the attempt is writing its own
-        outcome on, and a shared status would let either write serialise the other's.
-        A shallow copy is enough, since ``set_status`` only rebinds scalar fields (and a
-        deep one cannot copy the store handle a running task carries).
-        """
-        if self.state_manager.cancels.is_shielded(task.id):
-            return False
-        logger.info("Task %s was cancelled by user.", task.id)
-        cancelled = task.model_copy()
-        cancelled.set_status(TaskStatus.CANCELLED)
-        if not await self.state_manager.save_started_task_outcome(cancelled):
-            return False  # the task's own outcome (or the Cleaner's STALLED) was written first
-        attempt = self._attempts.get(task.id)
-        if attempt is not None:
-            attempt.user_cancelled = True
-        return True
+                late = self._cancel_lost_the_race(task)
+                if background is not None:
+                    background(late)
+                else:
+                    await late
 
     async def _cancel_lost_the_race(self, task: Task) -> None:
         """Handle a user cancel that came after *task*'s function finished: cancel its DAG run, if any."""
@@ -724,7 +690,7 @@ class TaskProcessor:
         if task.task_config is None or not task.task_config.cleanup_on:
             return
         if task.status in task.task_config.cleanup_on:
-            await self.state_manager.delete_task(task)
+            await self.state_manager.delete_tasks_in_cleanup_on([task.id])
 
     async def _call_task_function(self, task: Task) -> dict[Any, Any] | TaskResult | None:
         """
