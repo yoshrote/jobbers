@@ -582,6 +582,8 @@ def _make_state_manager():
     # Default to "not cancelling" so the post_process/_handle_retry DAG-cancellation
     # gates don't short-circuit tests that aren't exercising that feature.
     state_manager.is_dag_run_cancelling = AsyncMock(return_value=False)
+    # A task's function is still running unless a test says otherwise (shield_from_user_cancel).
+    state_manager.cancels.is_shielded = MagicMock(return_value=False)
 
     async def _schedule_retry_task(task: Task, run_at: dt.datetime) -> bool:
         return True
@@ -920,9 +922,10 @@ async def test_task_processor_run_exits_early_on_cancel_signal():
     TaskProcessor.run exits cleanly when a cancel signal is delivered to the monitor.
 
     Sequence:
-    1. monitor raises UserCancellationError → handle_user_cancelled_task sets CANCELLED.
-    2. TaskGroup cancels process → CancelledError caught, but status is already CANCELLED so
-       handle_system_cancelled_task is skipped; process() returns cleanly.
+    1. monitor raises UserCancellationError → the monitor saves a CANCELLED copy of the task.
+    2. TaskGroup cancels process → CancelledError caught; the attempt is marked user-cancelled,
+       so handle_system_cancelled_task is skipped and the task is set CANCELLED; process()
+       returns cleanly.
     3. TaskGroup raises ExceptionGroup([UserCancellationError]) → run() catches and suppresses it.
     run() returns normally (no exception); the task status is CANCELLED.
     """
@@ -959,15 +962,19 @@ async def test_task_processor_run_exits_early_on_cancel_signal():
 
     assert task.status == TaskStatus.CANCELLED
     # Claimed once when started (claim_task), and saved compare-and-set on STARTED
-    # when the user cancellation was handled.
+    # when the user cancellation was handled: from a copy, not the attempt's own object.
     state_manager.claim_task.assert_awaited_once_with(task)
-    state_manager.save_started_task_outcome.assert_awaited_once_with(task)
+    state_manager.save_started_task_outcome.assert_awaited_once()
+    (saved,) = state_manager.save_started_task_outcome.await_args.args
+    assert saved is not task
+    assert saved.id == task.id
+    assert saved.status == TaskStatus.CANCELLED
 
 
 @pytest.mark.asyncio
 async def test_process_does_not_overwrite_cancelled_status_on_system_cancel():
     """
-    process() skips handle_system_cancelled_task when status is already CANCELLED.
+    process() skips handle_system_cancelled_task when the monitor already saved CANCELLED.
 
     This prevents the TaskGroup-injected CancelledError (a side-effect of user cancellation)
     from overwriting CANCELLED with STALLED.
@@ -983,8 +990,8 @@ async def test_process_does_not_overwrite_cancelled_status_on_system_cancel():
     state_manager = _make_state_manager()
 
     async def cancel_immediately() -> dict[str, object]:
-        # Simulate handle_user_cancelled_task having set status before CancelledError propagates
-        task.set_status(TaskStatus.CANCELLED)
+        # Simulate the monitor having saved CANCELLED before CancelledError propagates
+        processor._attempts[task.id].user_cancelled = True
         raise asyncio.CancelledError()
 
     task_config = TaskConfig(name="test_task", version=1, function=cancel_immediately, timeout=60)
@@ -1449,11 +1456,11 @@ async def test_task_processor_stores_task_result_on_success():
 
 
 @pytest.mark.asyncio
-async def test_monitor_task_cancellation_calls_handle_user_cancelled_task():
+async def test_monitor_task_cancellation_saves_a_cancelled_copy():
     # StateManager raises UserCancellationError directly — not inside a TaskGroup,
     # so it never arrives wrapped in an ExceptionGroup. The except clause in
     # TaskProcessor.monitor_task_cancellation must match UserCancellationError,
-    # not ExceptionGroup, otherwise handle_user_cancelled_task is never called.
+    # not ExceptionGroup, otherwise the cancel is never saved.
     task = Task(
         id="01JQC31AJP7TSA9X8AEP64XG08",
         name="test_task",
@@ -1464,13 +1471,15 @@ async def test_monitor_task_cancellation_calls_handle_user_cancelled_task():
     )
     state_manager = _make_state_manager()
     state_manager.cancels.monitor_task_cancellation.side_effect = UserCancellationError("cancelled")
+    state_manager.save_started_task_outcome.return_value = True
 
     processor = TaskProcessor(state_manager)
-    with patch.object(processor, "handle_user_cancelled_task", new_callable=AsyncMock) as mock_handle:
-        with pytest.raises((UserCancellationError, ExceptionGroup)):
-            await processor.monitor_task_cancellation(task)
+    with pytest.raises((UserCancellationError, ExceptionGroup)):
+        await processor.monitor_task_cancellation(task)
 
-    mock_handle.assert_called_once_with(task)
+    (saved,) = state_manager.save_started_task_outcome.await_args.args
+    assert saved.status == TaskStatus.CANCELLED
+    assert task.status == TaskStatus.SUBMITTED  # the attempt's own object is untouched
 
 
 @pytest.mark.asyncio
@@ -1801,7 +1810,7 @@ async def test_run_treats_stale_task_cancelled_error_as_clean_exit():
 
     task_config = TaskConfig(name="test_task", version=1, function=slow_task, timeout=60)
 
-    async def stale_monitor(_task):
+    async def stale_monitor(_task, _watch=None):
         await task_started.wait()
         raise StaleTaskCancelledError(str(_task.id))
 

@@ -64,6 +64,24 @@ tasks_missing_data = metrics.get_meter(__name__).create_counter("tasks_missing_d
 _NO_EXPIRY_SECONDS = 100 * 365 * 86400
 
 
+def _dag_run_is_stale(
+    entries: Sequence[tuple[Task | None, bool]], cutoff: dt.datetime, include_in_progress: bool
+) -> bool:
+    """
+    Whether a run whose members read as *entries* (task or None, pending?) may be swept.
+
+    Kept while a pending task is in flight (``dag_run_in_progress``) or any task finished
+    at or after *cutoff*; ``include_in_progress`` sweeps by submission age alone.
+    """
+    if include_in_progress:
+        return True
+    if dag_run_in_progress(t.status if t else None for t, pending in entries if pending):
+        return False
+    return not any(
+        t is not None and t.completed_at is not None and t.completed_at >= cutoff for t, _ in entries
+    )
+
+
 def _stage_extend_expiry(pipe: Any, keys: list[str], ttl: int | None, *, first_set: bool) -> None:
     """
     Stage an extend-only expiry of *ttl* seconds (None: no expiry) on each of *keys*.
@@ -661,7 +679,7 @@ return 1
             except ValueError:
                 malformed.append(raw)
 
-        stale: list[tuple[bytes, ULID, list[Task]]] = []
+        stale: list[tuple[bytes, ULID]] = []
         if run_ids:
             read = self.data_store.pipeline(transaction=False)
             for _, dag_run_id in run_ids:
@@ -686,48 +704,84 @@ return 1
                     (self._decode_task(task_id, raw) if raw else None, pending)
                 )
             for raw_id, dag_run_id in run_ids:
-                entries = by_run.get(dag_run_id, [])
-                tasks = [t for t, _ in entries if t is not None]
-                if not include_in_progress:
-                    if dag_run_in_progress(t.status if t else None for t, pending in entries if pending):
-                        continue
-                    if any(t.completed_at is not None and t.completed_at >= cutoff for t in tasks):
-                        continue
-                stale.append((raw_id, dag_run_id, tasks))
+                if _dag_run_is_stale(by_run.get(dag_run_id, []), cutoff, include_in_progress):
+                    stale.append((raw_id, dag_run_id))
 
         if not stale and not malformed:
             return []
         if malformed:
             await self.data_store.zrem(self.DAG_RUNS, *malformed)
         scheduled: list[tuple[ULID, str]] = []
-        for raw_id, dag_run_id, tasks in stale:
-            # One transaction per run: a run is either still all there or all gone.
-            pipe = self.data_store.pipeline(transaction=True)
-            pipe.zrem(self.DAG_RUNS, raw_id)
-            pipe.delete(
-                self.DAG_RUN_PENDING(dag_run_id=dag_run_id),
-                self.DAG_RUN_CLOSED(dag_run_id=dag_run_id),
-                self.DAG_RUN_FANIN(dag_run_id=dag_run_id),
-                self.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id),
-                *self._scope_keys(dag_run_id),
-                self.DAG_RUN_META(dag_run_id=dag_run_id),
-                self.DAG_RUN_FAILED_TASKS(dag_run_id=dag_run_id),
-                self.DAG_RUN_COMPLETED_TASKS(dag_run_id=dag_run_id),
-                self.DAG_RUN_CANCELLING(dag_run_id=dag_run_id),
-            )
-            for task in tasks:
-                pipe.delete(self.TASK_DETAILS(task_id=task.id))
-                pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
-                pipe.srem(self.CANCEL_REQUESTS, bytes(task.id))
-                pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
-                pipe.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
-                # Only reachable with include_in_progress: a still-queued task whose
-                # record is gone must not be popped.
-                pipe.zrem(self.TASKS_BY_QUEUE(queue=task.queue), bytes(task.id))
-                if task.status == TaskStatus.SCHEDULED:
-                    scheduled.append((task.id, task.queue))
-            await pipe.execute()
+        for raw_id, dag_run_id in stale:
+            scheduled.extend(await self._sweep_dag_run(raw_id, dag_run_id, cutoff, include_in_progress))
         return scheduled
+
+    async def _sweep_dag_run(
+        self, raw_id: bytes, dag_run_id: ULID, cutoff: dt.datetime, include_in_progress: bool
+    ) -> list[tuple[ULID, str]]:
+        """
+        Delete one run judged stale, if it still is under WATCH; return its scheduled tasks deleted.
+
+        The bulk read that picked the run was taken outside any guard, so a resume (or a
+        claim) committing after it would otherwise have its requeued tasks deleted with
+        the run. This WATCHes the run's member sets, reads them, WATCHes every member's
+        record, reads those, and decides again: a write to any of them before the EXEC
+        reruns the decision from a fresh read, and a run no longer stale is kept.
+        """
+        set_keys = [
+            self.DAG_RUN_PENDING(dag_run_id=dag_run_id),
+            self.DAG_RUN_CLOSED(dag_run_id=dag_run_id),
+            self.DAG_RUN_FANOUTS(dag_run_id=dag_run_id),
+        ]
+        scheduled: list[tuple[ULID, str]] = []
+
+        async def plan(pipe: Pipeline) -> Callable[[Pipeline], None] | None:
+            pending_ids = {ULID.from_bytes(b) for b in await pipe.smembers(set_keys[0])}
+            closed_ids = {ULID.from_bytes(b) for b in await pipe.smembers(set_keys[1])}
+            collector_ids = {
+                ULID.from_str(k.decode() if isinstance(k, bytes) else k)
+                for k in await pipe.hkeys(set_keys[2])
+            }
+            ids = [*pending_ids, *((closed_ids | collector_ids) - pending_ids)]
+            if ids:
+                await pipe.watch(*(self.TASK_DETAILS(task_id=t) for t in ids))
+            read = await self.read_many_for_watch(pipe, ids) if ids else []
+            entries = [(t, task_id in pending_ids) for task_id, t in zip(ids, read, strict=True)]
+            if not _dag_run_is_stale(entries, cutoff, include_in_progress):
+                return None
+            tasks = [t for t in read if t is not None]
+            scheduled[:] = [(t.id, t.queue) for t in tasks if t.status == TaskStatus.SCHEDULED]
+            return lambda p: self._stage_delete_dag_run(p, raw_id, dag_run_id, tasks)
+
+        if await self._watched_transaction(set_keys, plan) is None:
+            return []
+        return scheduled
+
+    def _stage_delete_dag_run(
+        self, pipe: Pipeline, raw_id: bytes, dag_run_id: ULID, tasks: list[Task]
+    ) -> None:
+        """Stage the deletion of a run and every member task's record and index entries."""
+        pipe.zrem(self.DAG_RUNS, raw_id)
+        pipe.delete(
+            self.DAG_RUN_PENDING(dag_run_id=dag_run_id),
+            self.DAG_RUN_CLOSED(dag_run_id=dag_run_id),
+            self.DAG_RUN_FANIN(dag_run_id=dag_run_id),
+            self.DAG_RUN_FANIN_MEMBERS(dag_run_id=dag_run_id),
+            *self._scope_keys(dag_run_id),
+            self.DAG_RUN_META(dag_run_id=dag_run_id),
+            self.DAG_RUN_FAILED_TASKS(dag_run_id=dag_run_id),
+            self.DAG_RUN_COMPLETED_TASKS(dag_run_id=dag_run_id),
+            self.DAG_RUN_CANCELLING(dag_run_id=dag_run_id),
+        )
+        for task in tasks:
+            pipe.delete(self.TASK_DETAILS(task_id=task.id))
+            pipe.zrem(self.HEARTBEAT_SCORES(queue=task.queue), bytes(task.id))
+            pipe.srem(self.CANCEL_REQUESTS, bytes(task.id))
+            pipe.srem(self.TASK_BY_TYPE_IDX(name=task.name), bytes(task.id))
+            pipe.zrem(self.TASK_SUBMITTED_IDX(queue=task.queue), bytes(task.id))
+            # Only reachable with include_in_progress: a still-queued task whose
+            # record is gone must not be popped.
+            pipe.zrem(self.TASKS_BY_QUEUE(queue=task.queue), bytes(task.id))
 
     async def clean_terminal_tasks(self, now: dt.datetime, max_age: dt.timedelta) -> None:
         """

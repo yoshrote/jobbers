@@ -1473,6 +1473,19 @@ class SQLTaskState:
                     return []
                 held: set[str] = set()
                 if not include_in_progress:
+                    if self._use_for_update:
+                        # Lock the runs' task rows (id order, as a spawn or a resume takes
+                        # them) before reading their statuses: a resume committing between
+                        # this read and the delete would otherwise have its requeued tasks
+                        # deleted with the run. One that commits first is read as in flight;
+                        # one that comes after waits, then finds its task gone. SQLite needs
+                        # no lock: BEGIN IMMEDIATE holds the write lock from the start.
+                        await session.execute(
+                            select(tasks.c.id)
+                            .where(tasks.c.dag_run_id.in_(aged_ids))
+                            .order_by(tasks.c.id)
+                            .with_for_update()
+                        )
                     # A pending member with no tasks row reads as None: a lost record, not in flight.
                     pending = await session.execute(
                         select(dag_run_pending.c.dag_run_id, tasks.c.status)

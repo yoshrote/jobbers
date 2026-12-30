@@ -60,6 +60,9 @@ class _Attempt:
 
     cancelled: asyncio.CancelledError | None = None
     outcome_lost: bool = False
+    # Set by the cancellation monitor when its CANCELLED write applied: the task was
+    # cancelled before its own outcome was written.
+    user_cancelled: bool = False
 
 
 def _stored_to_fanout(stored: StoredFanOut | None) -> DynamicFanOut | None:
@@ -406,6 +409,24 @@ def _resolve_from_parent(
     return result[key] if key in result else _OMIT
 
 
+@dataclass
+class _Watch:
+    """
+    The hand-off between a task's attempt and its cancellation monitor, for one ``run``.
+
+    When the attempt ends, the monitor is cancelled, unless it is handling a cancel: then
+    it is left to finish, and returns afterwards (``process_done``).
+    """
+
+    handling: bool = False
+    process_done: bool = False
+
+    def process_finished(self, monitor: asyncio.Task[None]) -> None:
+        self.process_done = True
+        if not self.handling:
+            monitor.cancel()
+
+
 class TaskProcessor:
     """TaskProcessor to process tasks from a TaskGenerator."""
 
@@ -420,10 +441,16 @@ class TaskProcessor:
         with self.state_manager.cancels.cancel_event(task.id, task.dag_run_id):
             try:
                 async with asyncio.TaskGroup() as tg:
+                    watch = _Watch()
                     process_task = tg.create_task(self.process(task))
-                    monitor_task = tg.create_task(self.monitor_task_cancellation(task))
-                    monitor_task.add_done_callback(lambda t: process_task.cancel())
-                    process_task.add_done_callback(lambda t: monitor_task.cancel())
+                    monitor_task = tg.create_task(self.monitor_task_cancellation(task, watch))
+                    # Only a cancel that applied stops the task; the monitor returns
+                    # without raising when there was nothing to watch, or once it has
+                    # handled a late cancel after the task finished.
+                    monitor_task.add_done_callback(
+                        lambda t: process_task.cancel() if not t.cancelled() and t.exception() else None
+                    )
+                    process_task.add_done_callback(lambda t: watch.process_finished(monitor_task))
             except ExceptionGroup as eg:
                 for exc in eg.exceptions:
                     # Treat UserCancellationError/StaleTaskCancelledError as normal control
@@ -459,8 +486,8 @@ class TaskProcessor:
                 try:
                     yield attempt
                 except asyncio.CancelledError as exc:
-                    if task.status == TaskStatus.CANCELLED:
-                        pass  # user cancellation: the monitor saved CANCELLED
+                    if attempt.user_cancelled:
+                        task.set_status(TaskStatus.CANCELLED)  # the monitor saved it so
                     elif self.state_manager.cancels.cancel_reason(task.id) == CancelReason.STALE:
                         pass  # the Cleaner already marked this task STALLED; nothing to persist
                     else:
@@ -603,15 +630,78 @@ class TaskProcessor:
 
         return task
 
-    async def monitor_task_cancellation(self, task: Task) -> None:
-        """Monitor for task cancellation and handle it."""
+    async def monitor_task_cancellation(self, task: Task, watch: _Watch | None = None) -> None:
+        """
+        Watch for a cancel of *task* while it runs, and apply it; raise to stop the task.
+
+        A user cancel is saved ``CANCELLED`` only while the task's function is still
+        running. One that comes too late -- the task is shielded, its function done, or
+        its own outcome won the compare-and-set -- leaves that outcome as it ran and the
+        task's post-processing untouched: the task represents what actually happened. If
+        the task belongs to a DAG run, the cancel then cancels the run instead, so nothing
+        the task goes on to spawn starts; outside a DAG it is ignored. The monitor keeps
+        watching after a late cancel, since a STALE cancel still applies.
+
+        *watch* (from ``run``) keeps the task's end from cancelling the monitor while it is
+        handling a cancel: a late cancel's run cancel must not be cut off halfway because
+        the post-processing it races with finished first.
+        """
+        watch = watch if watch is not None else _Watch()
+        while True:
+            try:
+                await self.state_manager.cancels.monitor_task_cancellation(task.id)
+                return  # nothing to watch
+            except StaleTaskCancelledError:
+                raise  # nothing to persist -- the cleaner's STALLED write is already authoritative
+            except UserCancellationError:
+                watch.handling = True
+                try:
+                    if await self._apply_user_cancel(task):
+                        raise  # Re-raise to exit the TaskGroup in run()
+                    await self._cancel_lost_the_race(task)
+                finally:
+                    watch.handling = False
+                if watch.process_done:
+                    return
+
+    async def _apply_user_cancel(self, task: Task) -> bool:
+        """
+        Save *task* ``CANCELLED`` if its function is still running; return whether that applied.
+
+        Written from a copy: the task object is the one the attempt is writing its own
+        outcome on, and a shared status would let either write serialise the other's.
+        A shallow copy is enough, since ``set_status`` only rebinds scalar fields (and a
+        deep one cannot copy the store handle a running task carries).
+        """
+        if self.state_manager.cancels.is_shielded(task.id):
+            return False
+        logger.info("Task %s was cancelled by user.", task.id)
+        cancelled = task.model_copy()
+        cancelled.set_status(TaskStatus.CANCELLED)
+        if not await self.state_manager.save_started_task_outcome(cancelled):
+            return False  # the task's own outcome (or the Cleaner's STALLED) was written first
+        attempt = self._attempts.get(task.id)
+        if attempt is not None:
+            attempt.user_cancelled = True
+        return True
+
+    async def _cancel_lost_the_race(self, task: Task) -> None:
+        """Handle a user cancel that came after *task*'s function finished: cancel its DAG run, if any."""
+        if task.dag_run_id is None:
+            logger.info("Task %s: ignoring a cancel that arrived after its function finished.", task.id)
+            return
+        logger.info(
+            "Task %s: a cancel arrived after its function finished; cancelling its DAG run %s instead.",
+            task.id,
+            task.dag_run_id,
+        )
         try:
-            await self.state_manager.cancels.monitor_task_cancellation(task.id)
-        except StaleTaskCancelledError:
-            raise  # nothing to persist -- the cleaner's STALLED write is already authoritative
-        except UserCancellationError:
-            await self.handle_user_cancelled_task(task)
-            raise  # Re-raise to exit the TaskGroup in run()
+            await self.state_manager.request_dag_cancellation(task.dag_run_id)
+        except Exception:
+            # Best effort: the task's own post-processing must not be stopped by this.
+            logger.exception(
+                "Could not cancel DAG run %s after a late cancel of task %s.", task.dag_run_id, task.id
+            )
 
     async def _maybe_cleanup(self, task: Task) -> None:
         """
@@ -1049,11 +1139,17 @@ class TaskProcessor:
 
         It does not touch the parent's join obligations: those belong to the parent and are
         discharged when it completes, whatever the router does.
+
+        Every candidate's id is a marker: a choice keeps its candidate's id, so a candidate
+        with a record means another attempt of this post-processing routed successfully
+        (a redo whose router now fails, say on a worker without it registered), and no
+        placeholder is written beside the work that choice already started.
         """
         placeholder = build_router_placeholder(
             parent, cb.router, exc, parent_is_terminal_on_decline=parent_is_terminal_on_decline
         )
-        if await self._record_halt_placeholder(parent, placeholder):
+        markers = [candidate.id for candidate in cb.router.candidates]
+        if await self._record_halt_placeholder(parent, placeholder, markers=markers):
             router_failures.add(
                 1, {"router": cb.router.router, "reason": exc.reason, "mode": RouterMode.SIMPLE}
             )

@@ -190,6 +190,14 @@ class UnknownQueueError(TaskException):
     """
 
 
+def _redo_not_cancellable(task_id: ULID) -> TaskException:
+    """Build the refusal for cancelling a continuation redo: its function already completed."""
+    return TaskException(
+        f"Task {task_id}'s function has already completed and its post-processing is "
+        "being redone; it cannot be cancelled."
+    )
+
+
 class StateManager:
     """Coordinator for managing task state across the job store."""
 
@@ -827,14 +835,13 @@ class StateManager:
                     raise TaskException(f"Task {task_id} kept changing status; try the cancel again.")
                 if task.status != TaskStatus.STARTED:
                     raise TaskException(f"Task has status '{task.status}' and cannot be cancelled.")
+                if task.continuation_pending:
+                    raise _redo_not_cancellable(task_id)
                 await self._cancel_running(task)
             case TaskStatus.STARTED if task.continuation_pending:
                 # A continuation redo: the function already completed, and a cancel never
                 # interrupts post-processing (shield_from_user_cancel).
-                raise TaskException(
-                    f"Task {task_id}'s function has already completed and its post-processing is "
-                    "being redone; it cannot be cancelled."
-                )
+                raise _redo_not_cancellable(task_id)
             case TaskStatus.STARTED:
                 await self._cancel_running(task)
             case _:

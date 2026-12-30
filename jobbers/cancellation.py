@@ -47,8 +47,11 @@ class _CancelHandle:
     dag_run_id: ULID | None
     reason: CancelReason = CancelReason.USER
     # Set once the task's function is done (or, for a continuation redo, from the start):
-    # from then on a user or DAG cancel is ignored, so post-processing always runs in
-    # full. A STALE cancel (the Cleaner marked the task STALLED) still gets through.
+    # from then on a cancel cannot interrupt the task, so its outcome stands as it ran and
+    # its post-processing runs in full. A user cancel still reaches the monitor, which
+    # then cancels the task's DAG run instead (TaskProcessor.monitor_task_cancellation);
+    # a DAG cancel is skipped (its run is already cancelling), and a STALE cancel (the
+    # Cleaner marked the task STALLED) still gets through.
     shielded: bool = False
 
 
@@ -81,12 +84,18 @@ class CancelRegistry:
             self._handles.pop(task_id, None)
 
     def signal_cancel(self, task_id: ULID, reason: CancelReason = CancelReason.USER) -> bool:
+        """Fire *task_id*'s cancel event with *reason*; return whether the task runs on this worker."""
         handle = self._handles.get(task_id)
-        if handle is None or (handle.shielded and reason == CancelReason.USER):
+        if handle is None:
             return False
         handle.reason = reason
         handle.event.set()
         return True
+
+    def is_shielded(self, task_id: ULID) -> bool:
+        """Whether *task_id*'s function is done, so a cancel can no longer interrupt it."""
+        handle = self._handles.get(task_id)
+        return handle is not None and handle.shielded
 
     def signal_cancel_dag(self, dag_run_id: ULID) -> int:
         """
@@ -110,7 +119,9 @@ class CancelRegistry:
         start of a continuation redo. What follows is the framework's own work (writing
         the outcome, post-processing), and a cancel that arrives during it does not
         rewrite the outcome: a task that completed stays COMPLETED and runs its
-        post-processing in full, and a cancelling run cancels what it spawns instead.
+        post-processing in full. A user cancel that arrives then cancels the task's DAG
+        run, if it has one, so what it spawns is recorded CANCELLED; outside a DAG it is
+        ignored.
         """
         handle = self._handles.get(task_id)
         if handle is not None:
@@ -126,17 +137,15 @@ class CancelRegistry:
         handle = self._handles.get(task_id)
         if handle is None:
             return
-        while True:
-            await handle.event.wait()
-            if handle.reason == CancelReason.STALE:
-                logger.warning("Task %s aborted locally: already marked STALLED by cleaner.", task_id)
-                raise StaleTaskCancelledError(f"Task {task_id} was marked stale by the cleaner.")
-            if not handle.shielded:
-                logger.info("Received cancellation signal for task %s", task_id)
-                raise UserCancellationError(f"Task {task_id} was cancelled by user request.")
-            # Set just before the shield went up: the function is done, so the cancel is moot.
-            logger.info("Task %s: ignoring a cancel that arrived after its function finished.", task_id)
-            handle.event.clear()
+        await handle.event.wait()
+        if handle.reason == CancelReason.STALE:
+            logger.warning("Task %s aborted locally: already marked STALLED by cleaner.", task_id)
+            raise StaleTaskCancelledError(f"Task {task_id} was marked stale by the cleaner.")
+        # Cleared so the caller can wait again once it has handled a cancel that came too
+        # late to stop the task (it is shielded, or its outcome was written first).
+        handle.event.clear()
+        logger.info("Received cancellation signal for task %s", task_id)
+        raise UserCancellationError(f"Task {task_id} was cancelled by user request.")
 
     async def poll_stored_cancellations(self) -> int:
         """
@@ -144,8 +153,9 @@ class CancelRegistry:
 
         Reads, in one round trip, the cancel requests on the leases of this worker's
         unshielded tasks and the cancel flags of their DAG runs: what a missed broadcast
-        would have said. A request for a task whose function already finished is moot,
-        so shielded tasks are not asked about.
+        would have said. Shielded tasks are not asked about: their outcome is being
+        written, which ends the lease the request is stored on, so the poll is best
+        effort for them and the broadcast is what reaches them.
         """
         live = {task_id: h for task_id, h in self._handles.items() if not h.shielded}
         if not live:

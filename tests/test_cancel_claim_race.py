@@ -25,6 +25,7 @@ from ulid import ULID
 from jobbers.models.dag import DagRunStatus
 from jobbers.models.task import Task, TaskStatus
 from jobbers.registry import register_task, reset_registry
+from jobbers.state_manager import TaskException
 from jobbers.task_processor import TaskProcessor
 from jobbers.utils.mermaid_dag import parse_mermaid_dag
 
@@ -189,3 +190,25 @@ async def test_cancelling_one_queued_dag_task_is_recorded_against_its_run(sm):
     detail = await sm.get_dag_run(dag_run_id)
     assert detail is not None
     assert detail.status == DagRunStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_redo_claimed_mid_request_is_refused(sm):
+    """
+    A resumed redo a worker claims between the cancel's read and write is refused, as when read STARTED.
+
+    Before, that path skipped the redo check: it stored and broadcast a cancel the
+    shielded redo ignores, and reported the cancel accepted.
+    """
+    task = Task(id=ULID(), name="work", version=0, queue="default", continuation_pending=True)
+    await sm.submit_task(task)
+    publish = AsyncMock()
+    with (
+        _claim_after_first_read(sm, "get_task"),
+        patch.object(sm.cancellation_bus, "publish_cancellation", publish),
+        pytest.raises(TaskException, match="post-processing is being redone"),
+    ):
+        await sm.request_task_cancellation(task.id)
+
+    publish.assert_not_awaited()
+    assert (await _stored(sm, task.id)).status == TaskStatus.STARTED
