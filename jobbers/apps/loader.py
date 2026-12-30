@@ -345,6 +345,33 @@ class AppRuntime:
                     logger.exception("Shutdown hook %r of app %r failed", hook, app.name)
 
 
+#: Processes that run tasks, so starting one with nothing to run is a misconfiguration.
+_TASK_RUNNING_PROCESSES = frozenset({"worker"})
+
+
+def check_deployment(process: str, loaded: Sequence[LoadedApp], task_module: str | None) -> None:
+    """
+    Refuse a deployment that would start but quietly do the wrong thing.
+
+    The one place load-time checks fail closed, before any process does work:
+
+    - a worker with no apps and no task module would pop real tasks and drop every one
+      as an unknown task type, so it refuses to start;
+    - an app whose ``migration_engine`` setting is unset would put its migrations and
+      their ledger in the Jobbers database, so it refuses to load.
+    """
+    if process in _TASK_RUNNING_PROCESSES and not loaded and not task_module:
+        raise AppLoadError(
+            f"No tasks to run: the {process} was given no --app, {APPS_ENV_VAR}, "
+            f"{CONFIG_ENV_VAR} apps or task module"
+        )
+    for la in loaded:
+        try:
+            la.app.migration_engine_url()
+        except AppError as exc:
+            raise AppLoadError(str(exc)) from exc
+
+
 _current_runtime: AppRuntime | None = None
 
 
@@ -413,6 +440,7 @@ def load_apps(
 
     if task_module:
         load_task_module(task_module)
+    check_deployment(process, resolved, task_module)
 
     mode = resolve_schema_check_mode(config.raw.get("schema_check"), env)
     runtime = AppRuntime(process, resolved, config, schema_check=mode)

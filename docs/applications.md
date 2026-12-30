@@ -195,8 +195,10 @@ class EmailSettings(AppSettings):
 - Tasks receive settings through dependency injection:
   `settings: Annotated[EmailSettings, Depends(app.settings_dependency)]`. Outside a task,
   `app.settings` returns the same instance.
-- Secrets never appear in logs or API responses. `GET /apps/{name}` shows a set secret as
-  `"**********"`.
+- Values the API should not show stay out of it. `GET /apps/{name}` shows a setting's value
+  only when the field is neither secret nor `deploy_only`, and never for the field
+  `migration_engine` names; any other set value is shown as `"**********"`. Type URLs,
+  passwords and tokens as `SecretStr` anyway, so they are also masked in logs and reprs.
 
 ## Migrations
 
@@ -235,9 +237,13 @@ migrations = [
 - **Which database.** SQL migrations run on the Jobbers `SQL_PATH` engine by default. If
   your app's data belongs in another database, add a settings field with its URL and pass
   `migration_engine="database_url"`. The migrations, and their ledger, then use that
-  database.
+  database. An app whose `migration_engine` field is unset refuses to load: there is no
+  fallback to the Jobbers database, which would put the ledger there and apply every
+  migration again once the URL is set.
 - **Edited migrations.** The ledger stores a checksum of each migration's id, name and
-  `up` source. Changing a migration after it has been applied logs a warning and shows
+  what its `up` does: its source, plus the data it captures (strings, numbers, and tables
+  as their `CREATE TABLE` DDL, so a column added to a `create_table(widgets)` migration
+  counts as an edit). Functions it calls are left out, so a library upgrade does not. Changing a migration after it has been applied logs a warning and shows
   `checksum_mismatch` in the API. Don't edit an applied migration; add a new one.
 - **Concurrency.** Applying takes a lock first: a Postgres advisory lock, SQLite
   `BEGIN IMMEDIATE`, or Redis `SET NX` with a TTL. Two deploy jobs racing each other apply
@@ -260,9 +266,12 @@ async def close_pool() -> None:
     await pool.close()
 ```
 
-Hooks are `async` functions that take no arguments. Use them bare (`@app.on_startup`) to
-run in every process, or filter with `processes=`, a subset of `manager`, `worker`,
-`scheduler`, `cleaner` and `migrate`. Startup hooks run in dependency order, after the
+Hooks are `async` functions that take no arguments. Used bare (`@app.on_startup`), a hook
+runs in every process that runs the app (`manager`, `worker`, `scheduler`, `cleaner`) but
+not in `jobbers_migrate`: that is the process that creates the app's state, so a hook that
+reads it would fail before the migration that creates it ran. Filter with `processes=`, a
+subset of those four and `migrate`. A hook that names `migrate` runs there before the
+migrations are applied, for setup a migration needs. Startup hooks run in dependency order, after the
 schema check. Shutdown hooks run in reverse order. If a startup hook fails, the apps that
 already started are shut down and the process exits.
 
@@ -298,6 +307,9 @@ Every runner (`jobbers_manager`, `jobbers_worker`, `jobbers_scheduler`, `jobbers
 A reference is an entry-point name (`email`) or an explicit `module.path:attr`, for apps
 that aren't published as packages.
 
+A worker given no apps and no task module refuses to start, since it would drop every task
+it popped as an unknown task type. The other processes start with no apps.
+
 ```yaml
 # /etc/jobbers.yaml  (JOBBERS_CONFIG=/etc/jobbers.yaml)
 apps:
@@ -321,7 +333,8 @@ Apply migrations from a deploy job, before rolling out new workers:
 
 ```bash
 jobbers_migrate --app email --app csv            # core tables, then app migrations in dependency order
-jobbers_migrate --app email --app csv --status   # what's applied and what's pending; changes nothing
+jobbers_migrate --app email --app csv --status   # what's applied and what's pending; changes nothing;
+                                                 #   exits 1 if any app is pending or unknown
 jobbers_migrate --app email --app csv --dry-run  # what would be applied; changes nothing
 ```
 
@@ -344,6 +357,11 @@ file; the env var wins:
 "Ahead" means the ledger has ids the running code doesn't declare. This is expected
 during a rollback to an older release.
 
+`--status` works as a deploy gate (`jobbers_migrate --app email --status && deploy`): it
+exits 1 when any app is pending or unknown, the strict check's rule (a ledger ahead of the
+code, as during a rollback, passes). An unreadable ledger shows `?` under
+APPLIED, with the error below the table.
+
 ## Inspecting loaded apps
 
 The Manager exposes what it loaded:
@@ -354,7 +372,7 @@ The Manager exposes what it loaded:
 - `GET /apps/{name}` adds every migration with its state, `applied_at` and
   `checksum_mismatch`; ledger entries the code doesn't know; the settings JSON Schema; and
   each setting's effective value, its source (`default`, `config` or `env`) and its env var.
-  Secrets are redacted.
+  Secret and deploy-only values are redacted.
 
 ## Testing apps
 
@@ -388,6 +406,9 @@ The Manager exposes what it loaded:
       await engine.dispose()
   ```
 
-  Pass `redis=fakeredis.aioredis.FakeRedis()` for Redis migrations.
+  For Redis migrations, pass `redis=` a client on a real Redis (a local or CI container),
+  as Jobbers' own suite does. fakeredis needs its Lua extra (`fakeredis[lua]`) for the
+  ledger's lock, and on RESP3 does not return the reply shapes redis-py 8 expects, so it
+  can pass where a real Redis would fail.
 - Call `jobbers.registry.reset_registry()` between tests that install apps. It resets both
   registered tasks and installed apps.

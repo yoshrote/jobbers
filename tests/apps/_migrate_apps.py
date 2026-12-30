@@ -35,6 +35,18 @@ inventory = JobbersApp(
 )
 
 
+@catalog.on_startup
+async def _warm_cache() -> None:
+    # A bare hook: runtime processes only. In jobbers_migrate it would run before the
+    # migration that creates "widgets", so it must not run there at all.
+    order.append("catalog:bare-hook")
+
+
+@inventory.on_startup(processes={"migrate"})
+async def _migrate_prep() -> None:
+    order.append("inventory:migrate-hook")
+
+
 hook_events: list[str] = []
 
 

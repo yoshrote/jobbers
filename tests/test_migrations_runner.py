@@ -284,9 +284,9 @@ async def _tables(url: str) -> set[str]:
         await engine.dispose()
 
 
-async def _cli(*argv: str) -> str:
+async def _cli(*argv: str, code: int = 0) -> str:
     out = io.StringIO()
-    assert await runner.run_cli(runner.build_parser().parse_args(list(argv)), out=out) == 0
+    assert await runner.run_cli(runner.build_parser().parse_args(list(argv)), out=out) == code
     return out.getvalue()
 
 
@@ -296,7 +296,7 @@ def _app_args() -> list[str]:
 
 @pytest.mark.asyncio
 async def test_status_table_before_and_after_apply(app_db):
-    before = await _cli("--status", *_app_args())
+    before = await _cli("--status", *_app_args(), code=1)  # pending: a failed deploy gate
     assert before.splitlines() == [
         "APP        EXPECTED  APPLIED  PENDING  STATUS",
         "catalog    1         0        1        pending",
@@ -309,7 +309,8 @@ async def test_status_table_before_and_after_apply(app_db):
         "catalog: applied 1 (create widgets) [sql]",
         "inventory: applied 1 (seed widgets) [sql]",
     ]
-    assert _migrate_apps.order == ["catalog", "inventory"]  # dependency order
+    # Only the hook that names migrate runs, before the migrations; then dependency order.
+    assert _migrate_apps.order == ["inventory:migrate-hook", "catalog", "inventory"]
 
     after = await _cli("--status", *_app_args())
     assert after.splitlines()[1:] == [
@@ -380,3 +381,45 @@ def test_main_reports_app_errors(monkeypatch, capsys):
 def test_status_and_dry_run_are_exclusive():
     with pytest.raises(SystemExit):
         runner.build_parser().parse_args(["--status", "--dry-run"])
+
+
+def test_status_table_shows_an_unreadable_ledger_as_unknown() -> None:
+    from jobbers.apps.migrations import AppMigrationStatus
+
+    st = AppMigrationStatus(app="catalog", expected=2)
+    st.errors.append("redis: Connection refused")
+    table = runner.format_status_table([st]).splitlines()
+    assert table[1].split()[:3] == ["catalog", "2", "?"]
+    assert table[2] == "  catalog: redis: Connection refused"
+
+
+@pytest.mark.asyncio
+async def test_status_exits_1_when_a_ledger_is_unreadable(app_db, monkeypatch) -> None:
+    from jobbers.apps.migrations import SQLLedger
+
+    async def unreadable(self, app):
+        raise ConnectionError("ledger unreachable")
+
+    monkeypatch.setattr(SQLLedger, "applied", unreadable)
+    out = await _cli("--status", *_app_args(), code=1)
+    assert "unknown" in out
+
+
+@pytest.mark.asyncio
+async def test_status_passes_when_the_ledger_is_ahead(app_db) -> None:
+    await _cli(*_app_args())
+    from sqlalchemy import text as sql_text
+
+    engine = create_async_engine(app_db)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                sql_text(
+                    "INSERT INTO jobbers_app_migrations (app, migration_id, name, checksum, applied_at, app_version)"
+                    " VALUES ('catalog', 9, 'from a newer release', 'x', CURRENT_TIMESTAMP, '2.0')"
+                )
+            )
+    finally:
+        await engine.dispose()
+    out = await _cli("--status", *_app_args())  # ahead, as during a rollback: exit 0
+    assert "ahead" in out

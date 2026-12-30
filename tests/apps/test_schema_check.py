@@ -72,10 +72,10 @@ def test_invalid_mode() -> None:
 
 
 def test_loader_reads_mode_from_config_and_env() -> None:
-    rt = load_apps("worker", [], config=JobbersConfig.from_dict({"schema_check": "warn"}), environ={})
+    rt = load_apps("scheduler", [], config=JobbersConfig.from_dict({"schema_check": "warn"}), environ={})
     assert rt.schema_check == SchemaCheckMode.WARN
     rt = load_apps(
-        "worker",
+        "scheduler",
         [],
         config=JobbersConfig.from_dict({"schema_check": "warn"}),
         environ={"JOBBERS_SCHEMA_CHECK": "off"},

@@ -93,11 +93,8 @@ def register_task_function(
     if not callable(func):
         logger.exception("Task function must be callable")
         raise ValueError("Task function must be callable")
-    if name.startswith(SYSTEM_TASK_PREFIX) and not _system:
-        raise ValueError(
-            f"Task name {name!r} uses the reserved {SYSTEM_TASK_PREFIX!r} prefix, which is "
-            "for tasks jobbers registers itself. Choose another name."
-        )
+    if not _system:
+        check_not_reserved(name, "Task")
     # Unwrap a TaskWrapper so double-decoration stores the raw function.
     raw_func: Callable[..., Any] = func._func if isinstance(func, TaskWrapper) else func
     dep_graph = inspect_task_dependencies(raw_func)
@@ -172,6 +169,21 @@ def register_task(
     return decorator
 
 
+def check_not_reserved(name: str, kind: str) -> None:
+    """
+    Refuse a user-chosen task, router or app name that claims the ``jobbers__`` prefix.
+
+    The one check for every name that can reach the registry: ``register_task_function``,
+    ``register_router`` and ``JobbersApp`` (whose name prefixes its tasks and routers) all
+    call it, so a system-looking name cannot get in through any of them.
+    """
+    if name.startswith(SYSTEM_TASK_PREFIX):
+        raise ValueError(
+            f"{kind} name {name!r} uses the reserved {SYSTEM_TASK_PREFIX!r} prefix, which is "
+            "for tasks jobbers registers itself. Choose another name."
+        )
+
+
 def register_router(name: str, version: int) -> Callable[..., Any]:
     """
     Register a router function under *name* and *version*.
@@ -195,6 +207,7 @@ def register_router(name: str, version: int) -> Callable[..., Any]:
     Routers are picked up by the same ``task_module`` import that loads tasks --
     define them alongside your ``@register_task`` functions.
     """
+    check_not_reserved(name, "Router")
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         if not callable(func):

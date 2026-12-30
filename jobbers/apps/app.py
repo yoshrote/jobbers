@@ -37,6 +37,11 @@ _TASK_OPTION_NAMES = frozenset(
 #: Process names a lifecycle hook can be filtered to.
 PROCESS_NAMES = frozenset({"manager", "worker", "scheduler", "cleaner", "migrate"})
 
+#: Where a hook with no ``processes=`` runs: every process but ``migrate``. jobbers_migrate
+#: is the process that creates an app's state, so a hook that assumes that state exists
+#: cannot run there before it; a hook a migration needs names ``migrate`` explicitly.
+RUNTIME_PROCESSES = PROCESS_NAMES - {"migrate"}
+
 Hook = Callable[[], Awaitable[None]]
 _HookT = TypeVar("_HookT", bound=Hook)
 
@@ -86,7 +91,7 @@ class LifecycleHook:
     processes: frozenset[str] | None = None
 
     def applies_to(self, process: str) -> bool:
-        return self.processes is None or process in self.processes
+        return process in (RUNTIME_PROCESSES if self.processes is None else self.processes)
 
 
 @dataclass
@@ -126,6 +131,10 @@ class JobbersApp:
     ) -> None:
         if not isinstance(name, str) or not APP_NAME_RE.match(name):
             raise AppDefinitionError(f"Invalid app name {name!r}: must match [a-z][a-z0-9_]*")
+        try:
+            registry.check_not_reserved(name, "App")
+        except ValueError as exc:
+            raise AppDefinitionError(str(exc)) from exc
         try:
             self._version = Version(version)
         except InvalidVersion as exc:
@@ -315,6 +324,39 @@ class JobbersApp:
 
         self._resolved_settings = build_settings(self.name, self.settings_model, config_values, environ)
         return self._resolved_settings
+
+    def migration_engine_url(self) -> str | None:
+        """
+        Return the URL in the settings field ``migration_engine`` names, or ``None`` if none.
+
+        Raises :class:`AppDefinitionError` when the field is declared but unset. There is no
+        fallback to the Jobbers database: the migrations and their ledger would land there,
+        and setting the URL later would find an empty ledger and apply them all again.
+        """
+        if not self.migration_engine:
+            return None
+        url = getattr(self.settings, self.migration_engine, None)
+        if url is not None and hasattr(url, "get_secret_value"):
+            url = url.get_secret_value()
+        if not url:
+            raise AppDefinitionError(
+                f"App {self.name!r}: migration_engine={self.migration_engine!r} is unset; set "
+                f"{self.migration_engine!r} (env var JOBBERS_APP_{self.name.upper()}__"
+                f"{self.migration_engine.upper()}) to the database its migrations use"
+            )
+        return str(url)
+
+    def describe_settings(self) -> dict[str, dict[str, Any]] | None:
+        """
+        Effective settings for an API response, redacted (``ResolvedSettings.describe``).
+
+        The ``migration_engine`` field is always hidden: it is a database URL, usually with
+        its password in it, whatever type the author gave it.
+        """
+        if self._resolved_settings is None:
+            return None
+        hidden = {self.migration_engine} if self.migration_engine else set()
+        return self._resolved_settings.describe(hidden_fields=hidden)
 
     @property
     def resolved_settings(self) -> ResolvedSettings | None:

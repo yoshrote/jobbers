@@ -1,6 +1,6 @@
 """Sample apps used by the loader tests (referenced as ``tests.apps._sample_apps:<attr>``)."""
 
-from jobbers.apps import JobbersApp
+from jobbers.apps import AppSettings, JobbersApp
 
 events: list[str] = []
 
@@ -59,3 +59,10 @@ cyc_a = JobbersApp(name="cyc_a", version="1.0", requires_apps={"cyc_b": ""})
 cyc_b = JobbersApp(name="cyc_b", version="1.0", requires_apps={"cyc_a": ""})
 base_impostor = JobbersApp(name="base", version="9.0")
 not_an_app = 42
+
+
+class _OwnDbSettings(AppSettings):
+    database_url: str | None = None
+
+
+own_db = JobbersApp(name="own_db", version="1.0", settings=_OwnDbSettings, migration_engine="database_url")

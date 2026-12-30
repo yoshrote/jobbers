@@ -354,3 +354,36 @@ def test_migrate_reports_malformed_config_without_traceback(tmp_path, monkeypatc
         runner.main(["--status"])
     assert exc_info.value.code == 1
     assert "jobbers_migrate: Cannot parse Jobbers config file" in capsys.readouterr().err
+
+
+# ── fail closed at load ───────────────────────────────────────────────────────
+
+
+def test_worker_with_nothing_to_run_refuses_to_start() -> None:
+    with pytest.raises(AppLoadError, match="No tasks to run"):
+        load_apps("worker", [], config=JobbersConfig(), environ={})
+
+
+def test_worker_cli_with_nothing_to_run_refuses_to_start() -> None:
+    with pytest.raises(AppLoadError, match="No tasks to run"):
+        _run_worker(["jobbers_worker"])
+
+
+@pytest.mark.parametrize("process", ["manager", "scheduler", "cleaner", "migrate"])
+def test_processes_that_run_no_tasks_start_with_no_apps(process: str) -> None:
+    assert load_apps(process, [], config=JobbersConfig(), environ={}).apps == []
+
+
+def test_unset_migration_engine_refuses_to_load() -> None:
+    with pytest.raises(AppLoadError, match="migration_engine='database_url' is unset"):
+        load_apps("scheduler", [f"{M}:own_db"], config=JobbersConfig(), environ={})
+
+
+def test_set_migration_engine_loads() -> None:
+    rt = load_apps(
+        "scheduler",
+        [f"{M}:own_db"],
+        config=JobbersConfig(),
+        environ={"JOBBERS_APP_OWN_DB__DATABASE_URL": "sqlite+aiosqlite:///x.db"},
+    )
+    assert rt.apps[0].migration_engine_url() == "sqlite+aiosqlite:///x.db"

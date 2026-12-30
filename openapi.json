@@ -2152,7 +2152,7 @@
         "properties": {
           "value": {
             "title": "Value",
-            "description": "Effective value; '**********' for a set secret, null if unset."
+            "description": "Effective value, shown only for a field that is neither secret nor deploy-only nor the app's migration database URL; otherwise '**********' when set. Null if unset."
           },
           "source": {
             "type": "string",

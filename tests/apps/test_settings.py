@@ -253,3 +253,30 @@ def test_env_json_for_abstract_collection_fields() -> None:
     assert list(v.hosts) == ["h1"]
     assert v.label == '["not", "json-decoded"]'  # str fields are never JSON-decoded
     assert v.blob == b"raw"
+
+
+# ── the API shows a value only for fields that are neither secret nor deploy-only ──
+
+
+class _Deploy(AppSettings):
+    region: str = "eu"
+    relay_token: str = setting("t0k3n", deploy_only=True)
+    database_url: str = "postgresql://app:hunter2@db/app"
+
+
+def test_deploy_only_and_hidden_fields_are_redacted() -> None:
+    described = build_settings("x", _Deploy, {}, {}).describe(hidden_fields={"database_url"})
+    assert described["region"]["value"] == "eu"
+    assert described["relay_token"]["value"] == "**********"
+    assert described["database_url"]["value"] == "**********"
+    assert "hunter2" not in json.dumps(described)
+    assert "t0k3n" not in json.dumps(described)
+
+
+def test_app_hides_its_migration_engine_url() -> None:
+    a = JobbersApp(name="x", version="1.0", settings=_Deploy, migration_engine="database_url")
+    a.configure_settings({}, environ={})
+    described = a.describe_settings()
+    assert described is not None
+    assert described["database_url"]["value"] == "**********"
+    assert described["region"]["value"] == "eu"

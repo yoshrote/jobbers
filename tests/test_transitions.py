@@ -94,6 +94,10 @@ ALLOWED_WRITERS = {
         "migrations.py",
         "session",
     ): "an app migration ledger's own SQL transaction (conn.commit()); no task record",
+    (
+        "migrations.py",
+        "_ensure_table",
+    ): "creating the app migration ledger table (conn.commit()); no task record",
 }
 
 

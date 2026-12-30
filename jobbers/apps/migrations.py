@@ -87,6 +87,11 @@ class Migration(Protocol):
     async def up(self, ctx: MigrationContext) -> None: ...
 
 
+#: A callable may carry its checksum material under this attribute instead of having its
+#: source read: ``create_table``/``drop_table`` set it to their tables' DDL.
+CHECKSUM_ATTR = "__jobbers_checksum__"
+
+
 def _source_of(obj: Any) -> str:
     try:
         return inspect.getsource(obj)
@@ -94,8 +99,71 @@ def _source_of(obj: Any) -> str:
         return getattr(obj, "__qualname__", repr(obj))
 
 
+def _table_ddl(table: Table) -> str:
+    """Return a table's ``CREATE TABLE`` and ``CREATE INDEX`` statements, or its repr if they won't compile."""
+    from sqlalchemy.schema import CreateIndex, CreateTable
+
+    try:
+        parts = [str(CreateTable(table).compile()).strip()]
+        parts += sorted(str(CreateIndex(ix).compile()).strip() for ix in table.indexes)
+    except Exception:  # a dialect-specific type the default dialect cannot render
+        return repr(table)
+    return "\n".join(parts)
+
+
+def _render_value(value: Any, depth: int = 0) -> str | None:
+    """Render data a migration captures; ``None`` for anything that is not data (functions, modules)."""
+    if isinstance(value, Table):
+        return _table_ddl(value)
+    if value is None or isinstance(value, (str, bytes, int, float)):
+        return repr(value)
+    if depth >= 3:
+        return None
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = [_render_value(v, depth + 1) for v in value]
+        if any(i is None for i in items):
+            return None
+        rendered = [i for i in items if i is not None]
+        return "[" + ", ".join(sorted(rendered) if isinstance(value, (set, frozenset)) else rendered) + "]"
+    if isinstance(value, dict):
+        pairs = [(_render_value(k, depth + 1), _render_value(v, depth + 1)) for k, v in value.items()]
+        if any(k is None or v is None for k, v in pairs):
+            return None
+        return "{" + ", ".join(sorted(f"{k}: {v}" for k, v in pairs)) + "}"
+    return None
+
+
+def checksum_material_of(func: Any) -> str:
+    """
+    Return what a migration's ``up`` does, for its checksum: its source plus captured data.
+
+    Source text alone missed whatever ``up`` closes over or reads from module scope: a
+    ``create_table(widgets)`` closure hashed Jobbers' own helper rather than the table, and
+    ``lambda conn: conn.exec_driver_sql(SQL)`` hashed the lambda but not ``SQL``. So the
+    values it captures (nonlocals and referenced globals that are data: strings, numbers,
+    tables as their DDL, and collections of those) are hashed with the source. Functions,
+    classes and modules it refers to are not: an upgrade of a library it calls must not
+    mark every applied migration as edited. A callable can supply its own material under
+    :data:`CHECKSUM_ATTR`.
+    """
+    explicit = getattr(func, CHECKSUM_ATTR, None)
+    if isinstance(explicit, str):
+        return explicit
+    parts = [_source_of(func)]
+    try:
+        captured = inspect.getclosurevars(func)
+    except TypeError:  # not a Python function (a builtin, a callable object)
+        return parts[0]
+    for scope, names in (("nonlocal", captured.nonlocals), ("global", captured.globals)):
+        for name in sorted(names):
+            rendered = _render_value(names[name])
+            if rendered is not None:
+                parts.append(f"{scope} {name} = {rendered}")
+    return "\n".join(parts)
+
+
 def migration_checksum(migration: Migration) -> str:
-    """Hash of a migration's identity and, where available, the source of its ``up``."""
+    """Hash of a migration's identity and, where available, what its ``up`` does."""
     material = getattr(migration, "checksum_material", None)
     body = material() if callable(material) else ""
     raw = f"{migration.id}\0{migration.name}\0{migration.target}\0{body}"
@@ -125,7 +193,7 @@ class SQLMigration:
         return f"SQLMigration(id={self.id}, name={self.name!r})"
 
     def checksum_material(self) -> str:
-        return _source_of(self._up)
+        return checksum_material_of(self._up)
 
     async def up(self, ctx: MigrationContext) -> None:
         conn = ctx.connection
@@ -149,7 +217,7 @@ class RedisMigration:
         return f"RedisMigration(id={self.id}, name={self.name!r})"
 
     def checksum_material(self) -> str:
-        return _source_of(self._up)
+        return checksum_material_of(self._up)
 
     async def up(self, ctx: MigrationContext) -> None:
         await self._up(ctx.redis)
@@ -165,6 +233,7 @@ def create_table(*tables: Table) -> Callable[[Connection], None]:
             t.create(conn, checkfirst=True)
 
     _create.__qualname__ = f"create_table({', '.join(t.name for t in tables)})"
+    setattr(_create, CHECKSUM_ATTR, "create_table\n" + "\n".join(_table_ddl(t) for t in tables))
     return _create
 
 
@@ -176,6 +245,7 @@ def drop_table(*tables: Table) -> Callable[[Connection], None]:
             t.drop(conn, checkfirst=True)
 
     _drop.__qualname__ = f"drop_table({', '.join(t.name for t in tables)})"
+    setattr(_drop, CHECKSUM_ATTR, "drop_table\n" + "\n".join(t.name for t in tables))
     return _drop
 
 
@@ -250,9 +320,14 @@ def _now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
 
-def _advisory_key(app: str) -> int:
-    digest = hashlib.sha256(f"jobbers_app_migrations:{app}".encode()).digest()
+def _advisory_key(scope: str) -> int:
+    digest = hashlib.sha256(f"jobbers_app_migrations:{scope}".encode()).digest()
     return int.from_bytes(digest[:8], "big", signed=True)
+
+
+#: The advisory-lock scope for creating the ledger table itself. Not a valid app name
+#: ([a-z][a-z0-9_]*), so it can never share a lock with one app's migrations.
+_LEDGER_TABLE_SCOPE = "<ledger table>"
 
 
 class _SQLLedgerSession:
@@ -298,6 +373,8 @@ class SQLLedger:
     def __init__(self, engine: AsyncEngine) -> None:
         self.engine = engine
         self._locks: dict[str, asyncio.Lock] = {}
+        self._table_lock = asyncio.Lock()
+        self._table_ready = False
 
     @property
     def key(self) -> str:
@@ -307,24 +384,52 @@ class SQLLedger:
         async with self.engine.connect() as conn:
             return await _read_sql_ledger(conn, app)
 
+    async def _begin_locked(self, conn: AsyncConnection, scope: str) -> None:
+        """Start a transaction on *conn* that holds the lock for *scope* until it ends."""
+        dialect = conn.dialect.name
+        if dialect == "sqlite" and not sends_its_own_begin(self.engine):
+            # A plain pysqlite/aiosqlite engine only BEGINs lazily before DML, so DDL would
+            # autocommit outside our transaction. BEGIN IMMEDIATE makes it one transaction
+            # and takes the write lock up front, which serialises every scope at once.
+            # Jobbers' own engines (jobbers.utils.sql_engine) send it from their begin hook,
+            # so for those starting the transaction is enough.
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        else:
+            await conn.begin()
+        if dialect == "postgresql":
+            await conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _advisory_key(scope)})
+
+    async def _ensure_table(self) -> None:
+        """
+        Create the ledger table if it is missing, under a lock that covers every app.
+
+        The table is shared by all apps on this database, so creating it under one app's
+        lock let two apps migrating at once both find it absent and both CREATE it, and
+        the loser failed its migration with a duplicate-key error (Postgres). Done once per
+        ledger, before any app's lock is taken: each app's lock then guards only its rows.
+        """
+        if self._table_ready:
+            return
+        async with self._table_lock:
+            if self._table_ready:
+                return
+            async with self.engine.connect() as conn:
+                await self._begin_locked(conn, _LEDGER_TABLE_SCOPE)
+                try:
+                    await conn.run_sync(lambda c: ledger_table.create(c, checkfirst=True))
+                except BaseException:
+                    await conn.rollback()
+                    raise
+                await conn.commit()
+            self._table_ready = True
+
     @contextlib.asynccontextmanager
     async def session(self, app: str) -> AsyncIterator[tuple[LedgerSession, Any]]:
+        await self._ensure_table()
         lock = self._locks.setdefault(app, asyncio.Lock())
         async with lock, self.engine.connect() as conn:
-            dialect = conn.dialect.name
-            if dialect == "sqlite" and not sends_its_own_begin(self.engine):
-                # A plain pysqlite/aiosqlite engine only BEGINs lazily before DML, so DDL
-                # would autocommit outside our transaction. BEGIN IMMEDIATE makes the whole
-                # migration one transaction and takes the write lock up front, serialising
-                # processes. Jobbers' own engines (jobbers.utils.sql_engine) send it from
-                # their begin hook, so for those starting the transaction is enough.
-                await conn.exec_driver_sql("BEGIN IMMEDIATE")
-            else:
-                await conn.begin()
-            if dialect == "postgresql":
-                await conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _advisory_key(app)})
+            await self._begin_locked(conn, app)
             try:
-                await conn.run_sync(lambda c: ledger_table.create(c, checkfirst=True))
                 yield _SQLLedgerSession(conn, app), conn
             except BaseException:
                 await conn.rollback()
@@ -632,15 +737,14 @@ class AppMigrator:
 
     def engine_for(self, app: JobbersApp) -> AsyncEngine:
         """Return the app's target SQL engine: its ``migration_engine`` setting, else the Jobbers engine."""
-        if app.migration_engine:
-            url = getattr(app.settings, app.migration_engine, None)
-            if url is not None and hasattr(url, "get_secret_value"):
-                url = url.get_secret_value()
-            if url:
-                url = str(url)
-                if url not in self._own_engines:
-                    self._own_engines[url] = self._engine_factory(url)
-                return self._own_engines[url]
+        try:
+            url = app.migration_engine_url()
+        except AppError as exc:
+            raise MigrationError(str(exc)) from exc
+        if url is not None:
+            if url not in self._own_engines:
+                self._own_engines[url] = self._engine_factory(url)
+            return self._own_engines[url]
         if self.sql_engine is None:
             raise MigrationError(f"App {app.name!r} has SQL migrations but no SQL engine is configured")
         return self.sql_engine

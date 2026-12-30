@@ -38,9 +38,9 @@ jobbers/
 │   │   ├── app.py             # JobbersApp (deferred task registration, hooks, schema_version)
 │   │   ├── loader.py          # --app / JOBBERS_APPS / JOBBERS_CONFIG resolution, AppRuntime, legacy task module
 │   │   ├── settings.py        # AppSettings deploy tier (defaults <- config <- JOBBERS_APP_<APP>__<FIELD>)
-│   │   ├── migrations.py      # SQLMigration, RedisMigration, RoutingDefaults, ledgers, AppMigrator
+│   │   ├── migrations.py      # SQLMigration, RedisMigration, ledgers, AppMigrator, migration checksums
 │   │   ├── schema_check.py    # Startup schema check (strict | warn | off)
-│   │   ├── environment.py     # AppMigrator wired to SQL_PATH / REDIS_URL / ROUTING_BACKEND
+│   │   ├── environment.py     # AppMigrator wired to SQL_PATH / REDIS_URL
 │   │   └── routes.py          # GET /apps, GET /apps/{name}
 │   ├── protocols.py           # Protocol definitions
 │   ├── models/                # Pydantic models + enums
@@ -187,9 +187,10 @@ Queue names must match the identifier rule described under Queue & Role System, 
 An app (`jobbers.apps.JobbersApp`) packages task and router functions for DAG authors, with `AppSettings`, migrations for its own state and lifecycle hooks; see [docs/applications.md](docs/applications.md).
 
 - `@app.task` and `@app.router` only *record*; `app.install()` (called by the loader) registers them as `<app>.<name>`, checking every task and router for a collision before registering any. `registry.reset_registry()` also clears installed apps.
-- `jobbers.apps.loader.load_apps(process, cli_apps, task_module)` resolves apps (`--app` > `JOBBERS_APPS` > `JOBBERS_CONFIG`; entry points in group `jobbers.apps` or `module:attr`), checks `requires_jobbers`/`requires_apps`, builds settings, installs in dependency order, and stores the process-wide `AppRuntime` (`get_current_runtime()`). `runtime.startup()` runs the schema check and then startup hooks; runners call it via `main_with_apps()` (Worker/Scheduler), the FastAPI lifespan (Manager) or around the clean pass (Cleaner). `tests/conftest.py` resets the runtime between tests.
-- Migration ledgers live in the store each migration targets (`jobbers_app_migrations` table / `jobbers:app_migrations:{app}` hash). `AppMigrator.status()` never raises for ledger errors (status `unknown`); `apply()` is locked and idempotent. A migration targets `sql` or `redis` only: an app defines no queues, roles or routing; queues belong to the deployment, and whoever submits a task names its queue.
-- Tests for apps live in `tests/apps/`; `tests/test_docs_applications.py` runs the minimal example from `docs/applications.md`, so keep it runnable.
+- `jobbers.apps.loader.load_apps(process, cli_apps, task_module)` resolves apps (`--app` > `JOBBERS_APPS` > `JOBBERS_CONFIG`; entry points in group `jobbers.apps` or `module:attr`), checks `requires_jobbers`/`requires_apps`, builds settings, installs in dependency order, and stores the process-wide `AppRuntime` (`get_current_runtime()`). It fails closed (`check_deployment`): a worker given no app and no task module refuses to start, and so does an app whose `migration_engine` setting is unset. `runtime.startup()` runs the schema check and then startup hooks; runners call it via `main_with_apps()` (Worker/Scheduler), the FastAPI lifespan (Manager) or around the clean pass (Cleaner). A hook with no `processes=` runs in those four only (`RUNTIME_PROCESSES`); one that names `migrate` runs in `jobbers_migrate` before the migrations apply. `tests/conftest.py` resets the runtime between tests.
+- Migration ledgers live in the store each migration targets (`jobbers_app_migrations` table / `jobbers:app_migrations:{app}` hash). `AppMigrator.status()` never raises for ledger errors (status `unknown`); `apply()` is locked and idempotent; the SQL ledger table is created once, under a lock over every app, before any per-app lock is taken. A migration's checksum is its source plus the data its function captures (`checksum_material_of`: a `Table` as its DDL, so `create_table`/`drop_table` changes are detected). `jobbers_migrate --status` is a deploy gate with the strict schema check's rule: exit 1 when an app is pending or its ledger unreadable, 0 when up to date or ahead. A migration targets `sql` or `redis` only: an app defines no queues, roles or routing; queues belong to the deployment, and whoever submits a task names its queue.
+- `GET /apps/{name}` redacts secret and `deploy_only` settings and the `migration_engine` URL (`JobbersApp.describe_settings`). App, task and router names are checked against the reserved `jobbers__` prefix by one function, `registry.check_not_reserved`.
+- Tests for apps live in `tests/apps/` and use the real Redis fixture, like the rest of the suite; `tests/test_docs_applications.py` runs the minimal example from `docs/applications.md`, so keep it runnable.
 
 ## Queue & Role System
 
@@ -235,7 +236,7 @@ All metrics use the OTLP exporter (configured in `jobbers/utils/otel.py`) and ar
 
 Tasks jobbers registers itself live under the reserved `jobbers__` prefix (`SYSTEM_TASK_PREFIX` in `jobbers/constants.py`), defined in `jobbers/system_tasks.py` and registered by `register_system_tasks()`. `register_task` rejects a user task that claims the prefix, and `get_tasks()` hides them from the default listing (`get_tasks(include_system=True)` to see them) so they never appear in an API task list or a UI dropdown.
 
-Registration happens eagerly in two places: `_load_task_module` in the Worker and Manager runners, and the end of `registry.reset_registry()` — which is named *reset*, not *clear*, precisely because the baseline it restores is not empty.
+Registration happens eagerly in two places: `load_apps` (`jobbers/apps/loader.py`), which every runner calls, and the end of `registry.reset_registry()` — which is named *reset*, not *clear*, precisely because the baseline it restores is not empty.
 
 | Task | Role |
 | --- | --- |

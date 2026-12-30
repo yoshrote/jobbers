@@ -563,3 +563,26 @@ nothing to write to, and the branch was rebuilt on `main` rather than rebased:
   the runners' old `_load_task_module` did; `db.build_sql_engine` (pool URL params) builds
   on `jobbers.utils.sql_engine.create_sql_engine` (SQLite `BEGIN IMMEDIATE`, foreign
   keys), and the SQL ledger's session lets such an engine send its own `BEGIN`.
+
+### 13.1 Review fixes (by cause, not one per finding)
+
+A review of the rebuilt branch found ten issues; most shared four causes, each fixed once:
+
+- **Fail closed at load** (`check_deployment` in `load_apps`): a worker with no app and no
+  task module refuses to start instead of idling; an app whose `migration_engine` setting
+  is unset refuses to load instead of migrating into Jobbers' own database. `--status` is
+  a deploy gate with the strict check's rule (exit 1 when pending or unknown; `?` for an
+  unreadable ledger), so a script cannot read a broken ledger as "nothing to do".
+- **One process-order rule** (`RUNTIME_PROCESSES`): a hook with no `processes=` runs in
+  the four runtime processes only. A hook naming `migrate` runs before the migrations
+  apply; startup hooks used to run first in `jobbers_migrate`, against tables not yet made.
+- **Shared setup under a shared lock:** the SQL ledger table is created once, under a lock
+  over every app, before any per-app lock is taken. Two apps migrating at once on Postgres
+  used to race on `CREATE TABLE` (10 of 10 runs failed).
+- **Checksum what a migration does, not its text:** `inspect.getsource` missed what a
+  function captures, so an edited `create_table` column list or SQL constant kept its
+  checksum. The material now adds captured data (`checksum_material_of`; a `Table` as its
+  DDL), or an explicit `__jobbers_checksum__`.
+- Smaller: one reserved-name check (`registry.check_not_reserved`) for tasks, routers and
+  apps; `GET /apps/{name}` redacts `deploy_only` settings and the `migration_engine` URL as
+  well as secrets; `tests/apps` uses the real Redis fixture instead of fakeredis.

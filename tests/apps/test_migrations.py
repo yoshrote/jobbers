@@ -1,6 +1,5 @@
 import asyncio
 
-import fakeredis.aioredis
 import pytest
 import pytest_asyncio
 from sqlalchemy import Column, Integer, MetaData, String, Table, inspect, text
@@ -43,11 +42,10 @@ async def engine(tmp_path):
     await eng.dispose()
 
 
-@pytest_asyncio.fixture
-async def fake_redis():
-    client = fakeredis.aioredis.FakeRedis()
-    yield client
-    await client.aclose()
+@pytest.fixture
+def redis_client(redis):
+    """Return the real Redis the suite runs on (the autouse ``redis`` fixture flushes it per test)."""
+    return redis
 
 
 class Counter:
@@ -323,45 +321,46 @@ def _redis_app(counter: Counter) -> JobbersApp:
 
 
 @pytest.mark.asyncio
-async def test_redis_apply_records_ledger_and_is_idempotent(fake_redis) -> None:
+async def test_redis_apply_records_ledger_and_is_idempotent(redis_client) -> None:
     counter = Counter()
     app = _redis_app(counter)
-    async with AppMigrator(redis=fake_redis) as migrator:
+    async with AppMigrator(redis=redis_client) as migrator:
         assert (await migrator.status(app)).pending_ids == [1, 2]
         assert [m.id for m in await migrator.apply(app)] == [1, 2]
         assert await migrator.apply(app) == []
         st = await migrator.status(app)
     assert st.status == AppMigrationStatusKind.UP_TO_DATE
     assert counter.calls == 1
-    assert await fake_redis.get("shop:counter") == b"1"
-    assert await fake_redis.hlen("jobbers:app_migrations:shop") == 2
-    assert not await fake_redis.exists("jobbers:app_migrations_lock:shop")
+    assert await redis_client.get("shop:counter") == b"1"
+    assert await redis_client.hlen("jobbers:app_migrations:shop") == 2
+    assert not await redis_client.exists("jobbers:app_migrations_lock:shop")
 
 
 @pytest.mark.asyncio
-async def test_redis_dry_run_changes_nothing(fake_redis) -> None:
+async def test_redis_dry_run_changes_nothing(redis_client) -> None:
     counter = Counter()
-    async with AppMigrator(redis=fake_redis) as migrator:
+    async with AppMigrator(redis=redis_client) as migrator:
         assert len(await migrator.apply(_redis_app(counter), dry_run=True)) == 2
     assert counter.calls == 0
-    assert await fake_redis.keys("*") == []
+    assert await redis_client.keys("jobbers:app_migrations*") == []
+    assert await redis_client.keys("shop:*") == []
 
 
 @pytest.mark.asyncio
-async def test_redis_concurrent_apply_does_not_double_apply(fake_redis) -> None:
+async def test_redis_concurrent_apply_does_not_double_apply(redis_client) -> None:
     counter = Counter()
     app = _redis_app(counter)
-    async with AppMigrator(redis=fake_redis) as m1, AppMigrator(redis=fake_redis) as m2:
+    async with AppMigrator(redis=redis_client) as m1, AppMigrator(redis=redis_client) as m2:
         results = await asyncio.gather(m1.apply(app), m2.apply(app), m2.apply(app))
     assert sorted(m.id for r in results for m in r) == [1, 2]
     assert counter.calls == 1
-    assert await fake_redis.get("shop:counter") == b"1"
+    assert await redis_client.get("shop:counter") == b"1"
 
 
 @pytest.mark.asyncio
-async def test_redis_lock_timeout(fake_redis) -> None:
-    await fake_redis.set("jobbers:app_migrations_lock:shop", "someone-else")
-    ledger = RedisLedger(fake_redis, lock_timeout=0.05, poll=0.01)
+async def test_redis_lock_timeout(redis_client) -> None:
+    await redis_client.set("jobbers:app_migrations_lock:shop", "someone-else")
+    ledger = RedisLedger(redis_client, lock_timeout=0.05, poll=0.01)
     with pytest.raises(MigrationLockError, match="Timed out"):
         async with ledger.session("shop"):
             pass  # pragma: no cover
@@ -375,7 +374,7 @@ async def test_redis_migration_without_client() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mixed_targets_status(engine, fake_redis) -> None:
+async def test_mixed_targets_status(engine, redis_client) -> None:
     counter = Counter()
 
     async def up(client) -> None:
@@ -389,7 +388,7 @@ async def test_mixed_targets_status(engine, fake_redis) -> None:
             RedisMigration(2, "index", up=up),
         ],
     )
-    async with AppMigrator(sql_engine=engine, redis=fake_redis) as migrator:
+    async with AppMigrator(sql_engine=engine, redis=redis_client) as migrator:
         await migrator.apply(app)
         st = await migrator.status(app)
     assert st.status == AppMigrationStatusKind.UP_TO_DATE
@@ -397,7 +396,7 @@ async def test_mixed_targets_status(engine, fake_redis) -> None:
 
 
 @pytest.mark.asyncio
-async def test_redis_lock_renewed_for_migrations_longer_than_ttl(fake_redis) -> None:
+async def test_redis_lock_renewed_for_migrations_longer_than_ttl(redis_client) -> None:
     """A migration outliving lock_ttl keeps the lock, so a racing migrator can't run it again."""
     counter = Counter()
 
@@ -406,9 +405,9 @@ async def test_redis_lock_renewed_for_migrations_longer_than_ttl(fake_redis) -> 
         await asyncio.sleep(0.5)  # > 2x lock_ttl
 
     app = JobbersApp(name="shop", version="1", migrations=[RedisMigration(1, "slow", up=slow)])
-    m1, m2 = AppMigrator(redis=fake_redis), AppMigrator(redis=fake_redis)
-    m1._ledgers["redis"] = RedisLedger(fake_redis, lock_ttl=0.2, poll=0.01)
-    m2._ledgers["redis"] = RedisLedger(fake_redis, lock_ttl=0.2, poll=0.01)
+    m1, m2 = AppMigrator(redis=redis_client), AppMigrator(redis=redis_client)
+    m1._ledgers["redis"] = RedisLedger(redis_client, lock_ttl=0.2, poll=0.01)
+    m2._ledgers["redis"] = RedisLedger(redis_client, lock_ttl=0.2, poll=0.01)
 
     async def second() -> list:
         await asyncio.sleep(0.3)  # start after the original TTL would have expired
@@ -418,21 +417,21 @@ async def test_redis_lock_renewed_for_migrations_longer_than_ttl(fake_redis) -> 
     assert [m.id for m in first_result] == [1]
     assert second_result == []
     assert counter.calls == 1
-    assert not await fake_redis.exists("jobbers:app_migrations_lock:shop")
+    assert not await redis_client.exists("jobbers:app_migrations_lock:shop")
 
 
 @pytest.mark.asyncio
-async def test_redis_lost_lock_refuses_to_record(fake_redis) -> None:
+async def test_redis_lost_lock_refuses_to_record(redis_client) -> None:
     async def steal_lock(client) -> None:
         await client.set("jobbers:app_migrations_lock:shop", "someone-else")
 
     app = JobbersApp(name="shop", version="1", migrations=[RedisMigration(1, "x", up=steal_lock)])
-    async with AppMigrator(redis=fake_redis) as migrator:
+    async with AppMigrator(redis=redis_client) as migrator:
         with pytest.raises(MigrationLockError, match="Lost migration lock"):
             await migrator.apply(app)
         assert (await migrator.status(app)).pending_ids == [1]
     # The other holder's lock is left alone.
-    assert await fake_redis.get("jobbers:app_migrations_lock:shop") == b"someone-else"
+    assert await redis_client.get("jobbers:app_migrations_lock:shop") == b"someone-else"
 
 
 class _UrlSettings(AppSettings):
@@ -463,3 +462,75 @@ async def test_per_app_engine_strips_pool_params_from_url() -> None:
         engine = migrator.engine_for(app)  # no connection is made
         assert "pool_size" not in engine.url.query
         assert engine.pool.size() == 2
+
+
+# ── checksum covers what a migration captures ─────────────────────────────────
+
+
+def _widgets(*extra: Column) -> Table:
+    return Table("widgets", MetaData(), Column("id", Integer, primary_key=True), *extra)
+
+
+def test_checksum_changes_when_a_created_table_changes() -> None:
+    before = SQLMigration(1, "widgets", up=create_table(_widgets()))
+    after = SQLMigration(1, "widgets", up=create_table(_widgets(Column("sku", String))))
+    assert migration_checksum(before) != migration_checksum(after)
+
+
+def test_checksum_of_create_table_is_its_ddl_not_the_helpers_source() -> None:
+    m = SQLMigration(1, "widgets", up=create_table(_widgets()))
+    material = m.checksum_material()
+    assert "CREATE TABLE widgets" in material
+    assert "def _create" not in material
+
+
+def _exec(sql: str):
+    return lambda conn: conn.exec_driver_sql(sql)
+
+
+def test_checksum_covers_captured_sql() -> None:
+    a = SQLMigration(1, "index", up=_exec("CREATE INDEX ix ON widgets (sku)"))
+    b = SQLMigration(1, "index", up=_exec("CREATE UNIQUE INDEX ix ON widgets (sku)"))
+    assert migration_checksum(a) != migration_checksum(b)
+
+
+def test_checksum_ignores_functions_it_calls() -> None:
+    # A library upgrade must not mark every applied migration as edited: functions,
+    # classes and modules referenced by up are not part of its material.
+    m = SQLMigration(1, "seed", up=lambda conn: conn.execute(text("SELECT 1")))
+    assert "global text" not in m.checksum_material()
+
+
+# ── unset migration_engine never falls back to the Jobbers database ───────────
+
+
+@pytest.mark.asyncio
+async def test_engine_for_refuses_an_unset_migration_engine(engine) -> None:
+    class S(AppSettings):
+        database_url: str | None = None
+
+    app = JobbersApp(name="shop", version="1", settings=S, migration_engine="database_url")
+    app.configure_settings({}, environ={})
+    async with AppMigrator(sql_engine=engine) as migrator:
+        with pytest.raises(MigrationError, match="is unset"):
+            migrator.engine_for(app)
+
+
+# ── the shared ledger table is created once, under a lock covering every app ──
+
+
+@pytest.mark.asyncio
+async def test_concurrent_apps_creating_the_ledger_table_all_apply(session_factory) -> None:
+    sql_engine = session_factory.kw["bind"]
+    apps = [
+        JobbersApp(name=n, version="1", migrations=[SQLMigration(1, "noop", up=lambda conn: None)])
+        for n in ("email", "csv", "shop", "inv")
+    ]
+    for _ in range(3):
+        async with sql_engine.begin() as conn:
+            await conn.execute(text("DROP TABLE IF EXISTS jobbers_app_migrations"))
+        migrators = [AppMigrator(sql_engine=sql_engine) for _ in apps]
+        results = await asyncio.gather(*(m.apply(a) for m, a in zip(migrators, apps, strict=True)))
+        assert [len(r) for r in results] == [1, 1, 1, 1]
+    async with sql_engine.begin() as conn:
+        await conn.execute(text("DROP TABLE IF EXISTS jobbers_app_migrations"))

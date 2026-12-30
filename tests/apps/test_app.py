@@ -361,3 +361,31 @@ def test_dag_using_an_apps_router_passes_submit_validation() -> None:
     assert router_cb.router.router == "email.pick"
     assert sorted(c.name for c in router_cb.router.candidates) == ["email.fast", "email.slow"]
     _validate_dag_against_registry(roots)
+
+
+# ── reserved jobbers__ prefix ─────────────────────────────────────────────────
+
+
+def test_app_name_with_reserved_prefix_rejected() -> None:
+    with pytest.raises(AppDefinitionError, match="reserved 'jobbers__' prefix"):
+        JobbersApp(name="jobbers__util", version="1.0")
+
+
+def test_router_name_with_reserved_prefix_rejected() -> None:
+    with pytest.raises(ValueError, match="reserved 'jobbers__' prefix"):
+        register_router(name="jobbers__pick", version=1)
+
+
+def test_bare_hooks_skip_migrate_and_named_ones_run_there() -> None:
+    app = JobbersApp(name="email", version="1.0")
+
+    @app.on_startup
+    async def bare() -> None:  # pragma: no cover
+        pass
+
+    @app.on_startup(processes={"migrate"})
+    async def prep() -> None:  # pragma: no cover
+        pass
+
+    assert app.startup_hooks("migrate") == [prep]
+    assert app.startup_hooks("worker") == [bare]

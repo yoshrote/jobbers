@@ -81,7 +81,12 @@ class AppUnknownMigrationInfo(BaseModel):
 class AppSettingInfo(BaseModel):
     """The effective value of one setting and where it came from. Secrets are always redacted."""
 
-    value: Any = Field(description="Effective value; '**********' for a set secret, null if unset.")
+    value: Any = Field(
+        description=(
+            "Effective value, shown only for a field that is neither secret nor deploy-only nor the "
+            "app's migration database URL; otherwise '**********' when set. Null if unset."
+        )
+    )
     source: str = Field(description="default | config | env")
     env_var: str = Field(description="Environment variable that sets this field.")
     is_set: bool
@@ -167,7 +172,7 @@ async def get_app(name: str, migrator: MigratorDep) -> AppDetail:
         raise HTTPException(status_code=404, detail=f"App {name!r} is not loaded")
     app = la.app
     st = await migrator.status(app)
-    resolved = app.resolved_settings
+    described = app.describe_settings()
     return AppDetail(
         **_summary_fields(la, st),
         requires_jobbers=str(app.requires_jobbers),
@@ -192,7 +197,5 @@ async def get_app(name: str, migrator: MigratorDep) -> AppDetail:
         migration_errors=st.errors,
         migrate_command=f"jobbers_migrate --app {app.name}",
         settings_schema=settings_json_schema(app.settings_model) if app.settings_model is not None else None,
-        settings=(
-            {k: AppSettingInfo(**v) for k, v in resolved.describe().items()} if resolved is not None else None
-        ),
+        settings=({k: AppSettingInfo(**v) for k, v in described.items()} if described is not None else None),
     )

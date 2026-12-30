@@ -31,7 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretBytes, SecretStr, Valid
 from jobbers.apps.app import AppError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
 
 __all__ = [
     "AppSettings",
@@ -163,12 +163,15 @@ class ResolvedSettings:
     def env_var(self, field: str) -> str:
         return env_var_name(self.app, field)
 
-    def describe(self) -> dict[str, dict[str, Any]]:
+    def describe(self, hidden_fields: Collection[str] = ()) -> dict[str, dict[str, Any]]:
         """
         Per-field ``{value, source, env_var, is_set, deploy_only, restart_required, secret}``.
 
-        Secret values are always redacted: ``value`` is ``"**********"`` when set,
-        ``None`` otherwise. Safe to serialise and return from an API.
+        Redacted unless shown on purpose: ``value`` is the effective value only for a field
+        that is neither secret nor ``deploy_only`` nor in *hidden_fields*; otherwise it is
+        ``"**********"`` when set, ``None`` when not. A ``str`` URL or token an author forgot
+        to type ``SecretStr`` still stays out of the API as long as it is deploy-only.
+        Safe to serialise and return from an API.
         """
         model = type(self.values)
         dumped = self.values.model_dump(mode="json")
@@ -177,7 +180,7 @@ class ResolvedSettings:
             flags = field_flags(model, name)
             raw = getattr(self.values, name)
             value: Any = dumped.get(name)
-            if flags["secret"]:
+            if flags["secret"] or flags["deploy_only"] or name in hidden_fields:
                 value = REDACTED if raw is not None else None
             source = self.sources[name]
             out[name] = {

@@ -165,7 +165,7 @@ def format_status_table(statuses: Sequence[AppMigrationStatus]) -> str:
         (
             st.app,
             str(st.expected),
-            str(st.applied_version),
+            "?" if st.errors else str(st.applied_version),  # an unreadable ledger is not 0
             ",".join(map(str, st.pending_ids)) or "-",
             st.status.value + (f" (unknown ids: {','.join(map(str, st.ahead_ids))})" if st.ahead_ids else ""),
         )
@@ -188,7 +188,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_app_arguments(parser, task_module=False)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--status", action="store_true", help="Show app migration status and exit")
+    mode.add_argument(
+        "--status",
+        action="store_true",
+        help="Show app migration status; exit 1 if any are pending or unreadable",
+    )
     mode.add_argument("--dry-run", action="store_true", help="Show what would be applied; change nothing")
     return parser
 
@@ -198,9 +202,11 @@ async def run_cli(args: argparse.Namespace | None = None, out: TextIO | None = N
     CLI entry point; returns the process exit code.
 
     With no apps configured this is exactly the old behaviour: core schema only.
+    ``--status`` exits 1 when an app's migrations are pending or its ledger is unreadable.
     """
     from jobbers.apps.environment import environment_migrator
     from jobbers.apps.loader import load_apps
+    from jobbers.apps.migrations import AppMigrationStatusKind
 
     args = args if args is not None else build_parser().parse_args([])
     out = out or sys.stdout
@@ -211,7 +217,10 @@ async def run_cli(args: argparse.Namespace | None = None, out: TextIO | None = N
         async with environment_migrator() as migrator:
             statuses = [await migrator.status(app) for app in apps]
         print(format_status_table(statuses), file=out)
-        return 0
+        # The strict schema check's rule: pending migrations or an unreadable ledger fail
+        # the gate; a ledger ahead of the code (a rollback) does not.
+        blocked = {AppMigrationStatusKind.PENDING, AppMigrationStatusKind.UNKNOWN}
+        return 1 if any(st.status in blocked for st in statuses) else 0
 
     if args.dry_run:
         print("Dry run: nothing will be changed.", file=out)
