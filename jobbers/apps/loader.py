@@ -316,7 +316,7 @@ class AppRuntime:
             return await check_app_schemas(self.apps, migrator, self.schema_check)
         from jobbers.apps.environment import environment_migrator
 
-        async with environment_migrator(with_routing_backend=False) as env_migrator:
+        async with environment_migrator() as env_migrator:
             return await check_app_schemas(self.apps, env_migrator, self.schema_check)
 
     async def startup(self, *, migrator: AppMigrator | None = None) -> None:

@@ -55,7 +55,7 @@ class AppMigrationInfo(BaseModel):
 
     id: int
     name: str
-    target: str = Field(description="sql | redis | routing")
+    target: str = Field(description="sql | redis")
     state: MigrationState = Field(description="applied | pending | unknown (ledger unreadable)")
     applied_at: dt.datetime | None = None
     checksum_mismatch: bool = Field(description="The migration was edited after it was applied.")
@@ -112,12 +112,10 @@ def get_app_migrator() -> AppMigrator:
     global _migrator
     if _migrator is None:
         from jobbers import db
-        from jobbers.apps.environment import routing_kind
 
         _migrator = AppMigrator(
             sql_engine=db._engine if db._engine is not None else db.build_sql_engine(),
             redis=db.get_client(),
-            routing_kind=routing_kind(),
         )
     return _migrator
 

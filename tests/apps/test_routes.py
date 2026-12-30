@@ -227,11 +227,9 @@ def test_default_migrator_reuses_process_stores(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(routes, "_migrator", None)
     monkeypatch.setattr(db, "_engine", None)
     monkeypatch.setenv("SQL_PATH", f"sqlite+aiosqlite:///{tmp_path / 'x.db'}")
-    monkeypatch.setenv("ROUTING_BACKEND", "redis")
     m = get_app_migrator()
     assert m is get_app_migrator()
     assert m.redis is db.get_client()
-    assert m.routing_kind == "redis"
     assert str(m.sql_engine.url).endswith("x.db")
 
 

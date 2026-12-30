@@ -9,7 +9,9 @@ changes:
   (the Jobbers ``SQL_PATH`` engine, or the URL in the app setting named by
   ``JobbersApp(migration_engine=...)``).
 - ``"redis"`` — :class:`RedisMigration`, gets the Redis client.
-- ``"routing"`` — :class:`RoutingDefaults`, seeds queues and routing via the routing backend.
+
+Migrations cover only the app's own state. An app defines no queues, roles or routing:
+those belong to the deployment, and whoever submits a task names its queue.
 
 The **ledger** lives in the store a migration targets, so it moves with the data:
 
@@ -48,7 +50,6 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Connection
 
     from jobbers.apps.app import JobbersApp
-    from jobbers.protocols import RoutingBackendProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,6 @@ class MigrationTarget(StrEnum):
 
     SQL = "sql"
     REDIS = "redis"
-    ROUTING = "routing"
 
 
 class MigrationError(AppError):
@@ -582,16 +582,10 @@ class MigrationContext:
 
     @property
     def redis(self) -> redis.Redis:
-        """The Redis client (``redis`` migrations, and routing ledgers kept in Redis)."""
+        """The Redis client (``redis`` migrations)."""
         if self.migrator.redis is None:
             raise MigrationError("No Redis client is configured for migrations")
         return self.migrator.redis
-
-    @property
-    def routing_backend(self) -> RoutingBackendProtocol:
-        if self.migrator.routing_backend is None:
-            raise MigrationError("No routing backend is configured for migrations")
-        return self.migrator.routing_backend
 
 
 def _default_engine_factory(url: str) -> AsyncEngine:
@@ -604,8 +598,7 @@ class AppMigrator:
     """
     Reads ledgers and applies app migrations.
 
-    Give it the stores the deployment uses: the Jobbers SQL engine, the Redis client, and
-    the routing backend (plus its kind: ``sql`` / ``redis`` / ``redis_json`` / ``static``).
+    Give it the stores the deployment uses: the Jobbers SQL engine and the Redis client.
     Engines it creates for apps with their own ``migration_engine`` URL are disposed by
     :meth:`close` (or ``async with``).
     """
@@ -615,14 +608,10 @@ class AppMigrator:
         *,
         sql_engine: AsyncEngine | None = None,
         redis: redis.Redis | None = None,
-        routing_backend: RoutingBackendProtocol | None = None,
-        routing_kind: str | None = None,
         engine_factory: Callable[[str], AsyncEngine] | None = None,
     ) -> None:
         self.sql_engine = sql_engine
         self.redis = redis
-        self.routing_backend = routing_backend
-        self.routing_kind = routing_kind
         # Default: Jobbers' own engine setup (pool URL params, SQLite BEGIN IMMEDIATE and FKs).
         self._engine_factory = engine_factory or _default_engine_factory
         self._own_engines: dict[str, AsyncEngine] = {}
@@ -665,27 +654,13 @@ class AppMigrator:
             raise MigrationError("Redis migrations need a Redis client, but none is configured")
         return self._ledgers.setdefault("redis", RedisLedger(self.redis))
 
-    def ledger_for(self, app: JobbersApp, target: str) -> MigrationLedger | None:
-        """Return the ledger recording *target* migrations for *app*; ``None`` if not tracked."""
+    def ledger_for(self, app: JobbersApp, target: str) -> MigrationLedger:
+        """Return the ledger recording *target* migrations for *app*."""
         if target == MigrationTarget.SQL:
             return self._sql_ledger(self.engine_for(app))
         if target == MigrationTarget.REDIS:
             return self._redis_ledger()
-        if target == MigrationTarget.ROUTING:
-            return self._routing_ledger()
         raise MigrationError(f"Unknown migration target {target!r}")
-
-    def _routing_ledger(self) -> MigrationLedger | None:
-        kind = self.routing_kind
-        if kind == "static":
-            return None
-        if kind == "sql":
-            if self.sql_engine is None:
-                raise MigrationError("Routing migrations need the Jobbers SQL engine (ROUTING_BACKEND=sql)")
-            return self._sql_ledger(self.sql_engine)
-        if kind in ("redis", "redis_json"):
-            return self._redis_ledger()
-        raise MigrationError(f"Routing migrations need a known routing backend kind, got {kind!r}")
 
     # ── reading
 
@@ -693,7 +668,6 @@ class AppMigrator:
         """Compare *app*'s declared migrations with its ledgers. Never raises for ledger errors."""
         result = AppMigrationStatus(app=app.name, expected=app.schema_version)
         applied: dict[int, AppliedMigration] = {}
-        untracked_targets: set[str] = set()
         ledgers: dict[str, MigrationLedger] = {}
         for target in dict.fromkeys(m.target for m in app.migrations):
             try:
@@ -701,10 +675,7 @@ class AppMigrator:
             except Exception as exc:
                 result.errors.append(f"{target}: {exc}")
                 continue
-            if led is None:
-                untracked_targets.add(target)
-            else:
-                ledgers[led.key] = led
+            ledgers[led.key] = led
         for led in ledgers.values():
             try:
                 applied.update(await led.applied(app.name))
@@ -714,9 +685,7 @@ class AppMigrator:
         declared = {m.id for m in app.migrations}
         for m in app.migrations:
             entry = applied.get(m.id)
-            if m.target in untracked_targets:
-                state = MigrationState.APPLIED  # e.g. routing defaults on the static backend
-            elif entry is not None:
+            if entry is not None:
                 state = MigrationState.APPLIED
             elif result.errors:
                 state = MigrationState.UNKNOWN
@@ -760,10 +729,6 @@ class AppMigrator:
     async def _apply_one(self, app: JobbersApp, m: Migration) -> bool:
         ledger = self.ledger_for(app, m.target)
         checksum = migration_checksum(m)
-        if ledger is None:
-            # Untracked target (routing on the static backend): run for its side effects/warnings.
-            await m.up(MigrationContext(app, self, m.target, None))
-            return False
         try:
             async with ledger.session(app.name) as (sess, handle):
                 existing = (await sess.applied()).get(m.id)

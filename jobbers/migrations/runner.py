@@ -208,7 +208,7 @@ async def run_cli(args: argparse.Namespace | None = None, out: TextIO | None = N
     apps = runtime.apps
 
     if args.status:
-        async with environment_migrator(with_routing_backend=False) as migrator:
+        async with environment_migrator() as migrator:
             statuses = [await migrator.status(app) for app in apps]
         print(format_status_table(statuses), file=out)
         return 0

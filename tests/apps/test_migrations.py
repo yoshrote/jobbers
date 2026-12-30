@@ -295,8 +295,6 @@ async def test_context_exposes_settings_and_rejects_wrong_handles(engine) -> Non
             seen["conn"] = ctx.connection
             with pytest.raises(MigrationError, match="No Redis"):
                 _ = ctx.redis
-            with pytest.raises(MigrationError, match="No routing backend"):
-                _ = ctx.routing_backend
 
     app = JobbersApp(name="shop", version="1", settings=S, migrations=[Probe()])
     app.configure_settings({}, environ={})
