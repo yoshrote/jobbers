@@ -22,6 +22,8 @@ from jobbers.utils.asyncio_config import asyncio_debug_enabled, install_uvloop
 from jobbers.utils.otel import enable_otel, shutdown_otel
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from jobbers.models.task import Task
     from jobbers.state_manager import StateManager
 
@@ -56,6 +58,55 @@ async def _run_cancel_listener_supervised(state_manager: StateManager) -> None:
             await asyncio.sleep(1)
 
 
+def _install_signal_handlers(
+    loop: asyncio.AbstractEventLoop, handler: Callable[[], None]
+) -> list[signal.Signals]:
+    """Route SIGTERM and SIGINT to ``handler``; return the signals that took it."""
+    registered: list[signal.Signals] = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, handler)
+            registered.append(sig)
+        except NotImplementedError:
+            # add_signal_handler is POSIX-only (e.g. unsupported on Windows);
+            # graceful shutdown is best-effort there.
+            logger.warning("Signal handling for %s is not supported on this platform.", sig.name)
+    return registered
+
+
+async def _run_task(state_manager: StateManager, task: Task, semaphore: asyncio.Semaphore) -> None:
+    """Run one task, then free its slot."""
+    logger.debug("Running task: %s[%sv%s]", task.id, task.name, task.version)
+    try:
+        await TaskProcessor(state_manager).run(task)
+    finally:
+        semaphore.release()
+
+
+async def _stop_watchers(*watchers: asyncio.Task[None]) -> None:
+    """Cancel the background watchers and wait for each to end."""
+    for watcher in watchers:
+        watcher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watcher
+
+
+async def _apply_shutdown_policies(active: dict[asyncio.Task[None], Task]) -> None:
+    """Cancel each running task unless its ``on_shutdown`` policy is CONTINUE, then wait for all."""
+    for t, running_task in active.items():
+        policy = (
+            running_task.task_config.on_shutdown
+            if running_task.task_config is not None
+            else TaskShutdownPolicy.STOP
+        )
+        if policy == TaskShutdownPolicy.CONTINUE:
+            logger.info("Task %s has on_shutdown=continue; letting it finish.", running_task.id)
+        else:
+            t.cancel()
+    if active:
+        await asyncio.gather(*active, return_exceptions=True)
+
+
 async def main(
     poll_interval: float = DEFAULT_POLL_INTERVAL,
     cancel_poll_interval: float = DEFAULT_CANCEL_POLL_INTERVAL,
@@ -84,25 +135,7 @@ async def main(
             fetch_task.cancel()
 
     loop = asyncio.get_running_loop()
-    registered_signals: list[signal.Signals] = []
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            loop.add_signal_handler(sig, _request_shutdown)
-            registered_signals.append(sig)
-        except NotImplementedError:
-            # add_signal_handler is POSIX-only (e.g. unsupported on Windows);
-            # graceful shutdown is best-effort there.
-            logger.warning("Signal handling for %s is not supported on this platform.", sig.name)
-
-    async def run_task(task: Task) -> None:
-        logger.debug("Running task: %s[%sv%s]", task.id, task.name, task.version)
-        try:
-            await TaskProcessor(state_manager).run(task)
-        finally:
-            semaphore.release()
-
-    def _on_task_done(done_task: asyncio.Task[None]) -> None:
-        active.pop(done_task, None)
+    registered_signals = _install_signal_handlers(loop, _request_shutdown)
 
     cancel_listener = asyncio.create_task(_run_cancel_listener_supervised(state_manager))
     cancel_poller = asyncio.create_task(state_manager.cancels.run_cancel_poller(cancel_poll_interval))
@@ -120,32 +153,18 @@ async def main(
                 break
             finally:
                 fetch_task = None
-            t = asyncio.create_task(run_task(task))
+            t = asyncio.create_task(_run_task(state_manager, task, semaphore))
             active[t] = task
-            t.add_done_callback(_on_task_done)
+            t.add_done_callback(lambda done: active.pop(done, None))
         if active and not shutdown_event.is_set():
             await asyncio.gather(*active, return_exceptions=True)
     finally:
         logger.info("Worker shutting down")
         for sig in registered_signals:
             loop.remove_signal_handler(sig)
-        for watcher in (cancel_listener, cancel_poller):
-            watcher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await watcher
+        await _stop_watchers(cancel_listener, cancel_poller)
         task_generator.stop()
-        for t, running_task in active.items():
-            policy = (
-                running_task.task_config.on_shutdown
-                if running_task.task_config is not None
-                else TaskShutdownPolicy.STOP
-            )
-            if policy == TaskShutdownPolicy.CONTINUE:
-                logger.info("Task %s has on_shutdown=continue; letting it finish.", running_task.id)
-            else:
-                t.cancel()
-        if active:
-            await asyncio.gather(*active, return_exceptions=True)
+        await _apply_shutdown_policies(active)
 
 
 def _load_task_module(arg: str) -> None:

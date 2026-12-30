@@ -479,95 +479,104 @@ class TaskProcessor:
         task.attach_config(get_task_config(task.name, task.version))
         if task.continuation_pending:
             return await self._redo_continuation(task)
-        ex: asyncio.CancelledError | None = None
-
-        dynamic_fanout: DynamicFanOut | None = None
         if task.task_config is None:
             if not await self.handle_dropped_task(task):
                 return task
-        else:
-            self.mark_task_as_started(task)
-            if not await self._claim(task):
-                return task
+            return await self._finish(task, None, None)
 
-            async with self._running(task, on_cancel=self.handle_system_cancelled_task) as attempt:
-                task._adapter = self.state_manager.task_state
-                _token = _current_task_cv.set(task)
+        self.mark_task_as_started(task)
+        if not await self._claim(task):
+            return task
+        task, dynamic_fanout, attempt = await self._run_first_attempt(task)
+        if attempt.outcome_lost:
+            # The Cleaner marked the task STALLED while it ran, and that stored status
+            # stands: the worker's own outcome (success, failure, cancel, retry) was
+            # not written. Its follow-on work would build on a result the run never
+            # keeps, and the stall was already recorded against its run, so stop here.
+            if attempt.cancelled is not None:
+                raise attempt.cancelled
+            return task
+        return await self._finish(task, dynamic_fanout, attempt.cancelled)
 
-                # Everything from resolving parameters to awaiting the function is inside
-                # this try, so a failure before the function runs (a FromParent shape
-                # error, a dependency raising, a TypeError from the call) fails the task
-                # like any other exception, instead of escaping with it left STARTED.
-                # A cancellation (user, stale or shutdown) is handled by _running.
+    async def _run_first_attempt(self, task: Task) -> tuple[Task, DynamicFanOut | None, _Attempt]:
+        """Call the task's function and write its outcome; return the task, its fan-out and the attempt."""
+        dynamic_fanout: DynamicFanOut | None = None
+        async with self._running(task, on_cancel=self.handle_system_cancelled_task) as attempt:
+            task._adapter = self.state_manager.task_state
+            _token = _current_task_cv.set(task)
+
+            # Everything from resolving parameters to awaiting the function is inside
+            # this try, so a failure before the function runs (a FromParent shape
+            # error, a dependency raising, a TypeError from the call) fails the task
+            # like any other exception, instead of escaping with it left STARTED.
+            # A cancellation (user, stale or shutdown) is handled by _running.
+            try:
                 try:
-                    try:
-                        raw_result = await self._call_task_function(task)
-                    finally:
-                        # The function is done: from here on a user or DAG cancel does not
-                        # rewrite its outcome or interrupt its post-processing.
-                        self.state_manager.cancels.shield_from_user_cancel(task.id)
-                    if isinstance(raw_result, TaskResult):
-                        task.results = raw_result.results
-                        dynamic_fanout = raw_result.fanout
-                        if raw_result.parent_ids:
-                            task.parent_ids = raw_result.parent_ids
-                    else:
-                        if task.parent_ids:
-                            task.parent_ids = list(set(task.parent_ids))  # deduplicate parent IDs
-                        task.results = raw_result or {}
-                except TimeoutError:
-                    task = await self.handle_timeout_exception(task)
-                except Exception as exc:
-                    if (
-                        task.task_config
-                        and task.task_config.expected_exceptions
-                        and isinstance(exc, task.task_config.expected_exceptions)
-                    ):
-                        task = await self.handle_expected_exception(task, exc)
-                    else:
-                        await self.handle_unexpected_exception(task, exc)
-                else:
-                    if task.dag_run_id is not None:
-                        # Saved with the COMPLETED write, cleared when the task closes out of
-                        # its run (finalize_dag_run_task): until then its post-processing has
-                        # not finished. If the worker dies in between, the Cleaner finds the
-                        # flag and marks the task CONTINUATION_FAILED, and a resume redoes the
-                        # post-processing from what is stored here, returned fan-out included.
-                        task.continuation_pending = True
-                        if dynamic_fanout is not None:
-                            task.pending_fanout = StoredFanOut.from_fanout(dynamic_fanout)
-                    await self.handle_success(task)
+                    raw_result = await self._call_task_function(task)
                 finally:
-                    _current_task_cv.reset(_token)
-            ex = attempt.cancelled
+                    # The function is done: from here on a user or DAG cancel does not
+                    # rewrite its outcome or interrupt its post-processing.
+                    self.state_manager.cancels.shield_from_user_cancel(task.id)
+                dynamic_fanout = self._take_result(task, raw_result)
+            except TimeoutError:
+                task = await self.handle_timeout_exception(task)
+            except Exception as exc:
+                task = await self._handle_task_exception(task, exc)
+            else:
+                if task.dag_run_id is not None:
+                    # Saved with the COMPLETED write, cleared when the task closes out of
+                    # its run (finalize_dag_run_task): until then its post-processing has
+                    # not finished. If the worker dies in between, the Cleaner finds the
+                    # flag and marks the task CONTINUATION_FAILED, and a resume redoes the
+                    # post-processing from what is stored here, returned fan-out included.
+                    task.continuation_pending = True
+                    if dynamic_fanout is not None:
+                        task.pending_fanout = StoredFanOut.from_fanout(dynamic_fanout)
+                await self.handle_success(task)
+            finally:
+                _current_task_cv.reset(_token)
+        return task, dynamic_fanout, attempt
 
-            if attempt.outcome_lost:
-                # The Cleaner marked the task STALLED while it ran, and that stored status
-                # stands: the worker's own outcome (success, failure, cancel, retry) was
-                # not written. Its follow-on work would build on a result the run never
-                # keeps, and the stall was already recorded against its run, so stop here.
-                if ex is not None:
-                    raise ex
-                return task
+    @staticmethod
+    def _take_result(task: Task, raw_result: Any) -> DynamicFanOut | None:
+        """Store what the function returned on the task; return the fan-out it asked for, if any."""
+        if isinstance(raw_result, TaskResult):
+            task.results = raw_result.results
+            if raw_result.parent_ids:
+                task.parent_ids = raw_result.parent_ids
+            return raw_result.fanout
+        if task.parent_ids:
+            task.parent_ids = list(set(task.parent_ids))  # deduplicate parent IDs
+        task.results = raw_result or {}
+        return None
 
-        # Metrics recording
-        tasks_processed.add(1, {"queue": task.queue, "task": task.name, "status": task.status})
+    async def _handle_task_exception(self, task: Task, exc: Exception) -> Task:
+        """Retry or fail a task whose function raised, by whether its config expects the error."""
+        expected = task.task_config.expected_exceptions if task.task_config else None
+        if expected and isinstance(exc, expected):
+            return await self.handle_expected_exception(task, exc)
+        await self.handle_unexpected_exception(task, exc)
+        return task
+
+    @staticmethod
+    def _record_metrics(task: Task) -> None:
+        tags = {"queue": task.queue, "task": task.name, "status": task.status}
+        tasks_processed.add(1, tags)
         # Use retried_at (set at the start of the most recent retry attempt) instead of
         # started_at (set once, at the very first attempt) when present, so a retried task's
         # execution_time reflects only the attempt that actually finished -- not the full
         # first-start-to-completion span, which would otherwise include every retry's backoff wait.
         execution_start = task.retried_at or task.started_at
         if execution_start and task.completed_at:
-            execution_time.record(
-                (task.completed_at - execution_start).total_seconds() * 1000,
-                {"queue": task.queue, "task": task.name, "status": task.status},
-            )
+            execution_time.record((task.completed_at - execution_start).total_seconds() * 1000, tags)
         if task.submitted_at and task.completed_at:
-            end_to_end_latency.record(
-                (task.completed_at - task.submitted_at).total_seconds() * 1000,
-                {"queue": task.queue, "task": task.name, "status": task.status},
-            )
+            end_to_end_latency.record((task.completed_at - task.submitted_at).total_seconds() * 1000, tags)
 
+    async def _finish(
+        self, task: Task, dynamic_fanout: DynamicFanOut | None, ex: asyncio.CancelledError | None
+    ) -> Task:
+        """Record metrics, run a completed task's post-processing and close a finished one out of its run."""
+        self._record_metrics(task)
         if task.status == TaskStatus.COMPLETED:
             try:
                 await self._post_process_retrying(task, dynamic_fanout)
