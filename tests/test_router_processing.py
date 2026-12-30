@@ -5,7 +5,7 @@ Runtime tests for router nodes.
 variant runs inside ``_handle_declarative_fanout``. Fan-in sizing and dispatch
 are involved on both paths, so the converging-branch and per-item cases are
 exercised against a real backend (``state_manager_real_ta`` -- RedisTaskState /
-RedisTaskSubmit over FakeRedis, real Lua scripts) rather than only a stub.
+RedisTaskSubmit on the real Redis, real Lua scripts) rather than only a stub.
 """
 
 from __future__ import annotations

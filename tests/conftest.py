@@ -1,5 +1,7 @@
+import asyncio
 import datetime as dt
 import os
+import shutil
 from collections.abc import Sequence
 
 import pytest
@@ -74,7 +76,7 @@ def task_adapter(redis, request):
 
 @pytest_asyncio.fixture
 async def routing_backend(session_factory):
-    """SQLRoutingBackend backed by the in-memory SQLite session factory."""
+    """SQLRoutingBackend backed by the file-backed SQLite session factory."""
     return SQLRoutingBackend(session_factory)
 
 
@@ -768,12 +770,12 @@ async def state_manager_real_ta(redis, dummy_routing_backend):
 @pytest_asyncio.fixture
 async def state_manager_sql(redis, dummy_routing_backend, session_factory):
     """
-    StateManager backed by the SQL adapters over in-memory SQLite.
+    StateManager backed by the SQL adapters over file-backed SQLite.
 
     The SQL counterpart of ``state_manager_real_ta``: real row locks, real transactions,
     real scope tables. Every store is SQL, so it runs in atomic pipeline mode, as an
     all-SQL deployment does. The cancellation bus and routing notifications stay on
-    FakeRedis; there are no SQL implementations of those.
+    the real Redis; there are no SQL implementations of those.
     """
     task_state = SQLTaskState(session_factory)
     sm = StateManager(
@@ -921,8 +923,27 @@ def dummy_routing_backend() -> DummyRoutingBackend:
     return backend
 
 
+@pytest.fixture(scope="session")
+def _sqlite_schema_template(tmp_path_factory):
+    """
+    Build a SQLite file with the schema applied, once per session.
+
+    Applying the schema costs about 60 ms; copying this file about 4 ms, and the SQL
+    tests number in the hundreds.
+    """
+    path = tmp_path_factory.mktemp("sql-template") / "jobbers.db"
+
+    async def _build() -> None:
+        engine = create_sql_engine(f"sqlite+aiosqlite:///{path}")
+        await run_migrations(engine)
+        await engine.dispose()
+
+    asyncio.run(_build())
+    return path
+
+
 @pytest_asyncio.fixture
-async def session_factory(tmp_path):
+async def session_factory(tmp_path, _sqlite_schema_template):
     """
     SQLite async_sessionmaker with schema applied, on a file of its own.
 
@@ -942,10 +963,13 @@ async def session_factory(tmp_path):
         engine = create_sql_engine(_TEST_SQL_URL)
         async with engine.begin() as conn:
             await conn.run_sync(sql_schema.metadata.drop_all)
+        await run_migrations(engine)
     else:
-        engine = create_sql_engine(f"sqlite+aiosqlite:///{tmp_path / 'jobbers.db'}")
+        # A copy of the session's template, so each test still has a file of its own.
+        db_file = tmp_path / "jobbers.db"
+        shutil.copyfile(_sqlite_schema_template, db_file)
+        engine = create_sql_engine(f"sqlite+aiosqlite:///{db_file}")
 
-    await run_migrations(engine)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     yield factory
     await engine.dispose()

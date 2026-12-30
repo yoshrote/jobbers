@@ -8,7 +8,7 @@ so whichever writes second notices: a task is either cancelled and never run, or
 claimed and signalled like any running task. Before that, a pop between cancel's read
 and its write left the task running while cancel reported it cancelled.
 
-Run against real backends (``state_manager_real_ta``: RedisTaskState over FakeRedis;
+Run against real backends (``state_manager_real_ta``: RedisTaskState on the real Redis;
 ``state_manager_sql``: the SQL adapters over SQLite), because the guarantee is the
 atomicity of each compare-and-set.
 """
@@ -64,7 +64,7 @@ async def _submitted(sm, name: str = "work") -> Task:
 
 async def _pop(sm) -> Task | None:
     # A timeout of 0 would block forever on Redis when the queue is empty.
-    return await sm.task_submit.get_next_task({"default"}, pop_timeout=1)
+    return await sm.task_submit.get_next_task({"default"})
 
 
 async def _stored(sm, task_id: ULID) -> Task:

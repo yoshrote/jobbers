@@ -45,7 +45,7 @@ def _probe(**kw: Any) -> Task:
 async def _started_in_a_run(sm) -> Task:
     """Return a DAG task a worker has claimed and is running."""
     await sm.submit_dag(DAGNode("probe"), name="t")
-    popped = await sm.get_next_task(["default"], pop_timeout=1)
+    popped = await sm.get_next_task(["default"])
     assert popped is not None
     popped.set_status(TaskStatus.STARTED)
     assert await sm.claim_task(popped)
@@ -165,7 +165,7 @@ async def test_a_spawn_acting_on_a_stale_absent_read_does_not_overwrite(state_ma
     sm = state_manager_sql
     task = _probe()
     await sm.spawn([task.model_copy(deep=True)], register=False)
-    popped = await sm.get_next_task(["default"], pop_timeout=1)
+    popped = await sm.get_next_task(["default"])
     assert popped is not None
     popped.set_status(TaskStatus.STARTED)
     assert await sm.claim_task(popped)

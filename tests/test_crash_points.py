@@ -18,7 +18,7 @@ Asserted for every N:
   arms or collectors);
 - a fan-out's collector has the arms' terminals as its parents.
 
-Runs on RedisTaskState over FakeRedis and on the SQL adapters over SQLite.
+Runs on RedisTaskState on the real Redis and on the SQL adapters over SQLite.
 """
 
 from __future__ import annotations

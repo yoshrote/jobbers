@@ -61,7 +61,7 @@ def sm(request):
 
 async def _pop(sm) -> Task | None:
     # A timeout of 0 would block forever on Redis when the queue is empty.
-    return await sm.task_submit.get_next_task({"default"}, pop_timeout=1)
+    return await sm.task_submit.get_next_task({"default"})
 
 
 async def _stored(sm, task_id: ULID) -> Task:

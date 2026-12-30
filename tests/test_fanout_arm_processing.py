@@ -5,7 +5,7 @@ Each arm instance is a scope (``Task.scope_id``) that closes when it has no pend
 work left, and a fan-out's collector waits on its instances rather than on task ids.
 So whatever an arm does at runtime -- route, fan out again, run an error handler --
 the collector waits for all of it. These run against ``scoped_sm``
-(RedisTaskState / RedisTaskSubmit over FakeRedis, real Lua scripts): the guarantees
+(RedisTaskState / RedisTaskSubmit on the real Redis, real Lua scripts): the guarantees
 are about ordering and atomicity a stub cannot vouch for.
 """
 

@@ -46,24 +46,25 @@ def msgpack_dead_queue(redis, dummy_task_adapter) -> RedisDeadQueue:
     return RedisDeadQueue(redis, dummy_task_adapter)
 
 
-@pytest_asyncio.fixture(params=["redis", "redis_json", "sql"], ids=["redis", "redis_json", "sql"])
-async def task_adapter(request, redis, session_factory):
+@pytest.fixture(params=["redis", "redis_json", "sql"], ids=["redis", "redis_json", "sql"])
+def task_adapter(request, redis):
     """
     Parameterized fixture yielding a (state, submit) pair for each backend.
 
     - ``"redis"``: (RedisTaskState, RedisTaskSubmit) backed by the shared real Redis connection
     - ``"redis_json"``: (RedisJSONTaskState, RedisJSONTaskSubmit) backed by the shared real Redis connection;
       the autouse ``redis`` fixture already skips the test if Redis Stack is unavailable
-    - ``"sql"``: (SQLTaskState, SQLTaskSubmit) backed by in-memory SQLite
+    - ``"sql"``: (SQLTaskState, SQLTaskSubmit) backed by ``session_factory``, which only
+      this parameter builds
     """
     if request.param == "redis":
         state = RedisTaskState(redis)
-        yield state, RedisTaskSubmit(redis, state)
-    elif request.param == "sql":
-        yield SQLTaskState(session_factory), SQLTaskSubmit(session_factory)
-    else:
-        state = RedisJSONTaskState(redis)
-        yield state, RedisJSONTaskSubmit(redis, state)
+        return state, RedisTaskSubmit(redis, state)
+    if request.param == "sql":
+        session_factory = request.getfixturevalue("session_factory")
+        return SQLTaskState(session_factory), SQLTaskSubmit(session_factory)
+    state = RedisJSONTaskState(redis)
+    return state, RedisJSONTaskSubmit(redis, state)
 
 
 @pytest_asyncio.fixture(params=["redis", "redis_json"], ids=["redis", "redis_json"])
@@ -111,45 +112,55 @@ async def json_dead_queue(json_adapter):
     yield dq
 
 
-@pytest_asyncio.fixture(params=["sql", "redis", "redis_json"], ids=["sql", "redis", "redis_json"])
-async def queue_config_adapter(request, session_factory, redis):
+@pytest_asyncio.fixture
+async def _json_queue_config_adapter(redis):
+    adapter = RedisJSONQueueConfigAdapter(redis)
+    await adapter.ensure_indexes()
+    return adapter
+
+
+@pytest.fixture(params=["sql", "redis", "redis_json"], ids=["sql", "redis", "redis_json"])
+def queue_config_adapter(request, redis):
     """
     Parameterized fixture yielding a QueueConfigProtocol implementation for each backend.
 
-    - ``"sql"``: SQLQueueConfigAdapter backed by in-memory SQLite
+    - ``"sql"``: SQLQueueConfigAdapter backed by ``session_factory``, which only this
+      parameter builds
     - ``"redis"``: RedisQueueConfigAdapter backed by the shared real Redis connection
     - ``"redis_json"``: RedisJSONQueueConfigAdapter backed by the shared real Redis connection
     """
     if request.param == "sql":
-        yield SQLQueueConfigAdapter(session_factory)
-    elif request.param == "redis":
-        yield RedisQueueConfigAdapter(redis)
-    else:
-        adapter = RedisJSONQueueConfigAdapter(redis)
-        await adapter.ensure_indexes()
-        yield adapter
+        return SQLQueueConfigAdapter(request.getfixturevalue("session_factory"))
+    if request.param == "redis":
+        return RedisQueueConfigAdapter(redis)
+    return request.getfixturevalue("_json_queue_config_adapter")
 
 
-@pytest_asyncio.fixture(params=["redis", "redis_json", "sql"], ids=["redis", "redis_json", "sql"])
-async def dead_queue(request, redis, dummy_task_adapter, session_factory):
+@pytest_asyncio.fixture
+async def _json_dead_queue_pair(redis):
+    state = RedisJSONTaskState(redis)
+    jdq = RedisJSONDeadQueue(redis, state)
+    await jdq.ensure_index()
+    return jdq, state
+
+
+@pytest.fixture(params=["redis", "redis_json", "sql"], ids=["redis", "redis_json", "sql"])
+def dead_queue(request, redis, dummy_task_adapter):
     """
     Parameterized fixture yielding (dq, task_adapter) for each DeadQueueProtocol implementation.
 
     - ``"redis"``: RedisDeadQueue backed by the shared real Redis connection + DummyTaskAdapter
     - ``"redis_json"``: RedisJSONDeadQueue backed by the shared real Redis connection
-    - ``"sql"``: SQLDeadQueue backed by in-memory SQLite + SQLTaskState
+    - ``"sql"``: SQLDeadQueue + SQLTaskState backed by ``session_factory``, which only this
+      parameter builds
 
     SQLDeadQueue stores full task data in the dead_letter_queue table, so the
     task_adapter returned for ``"sql"`` is a SQLTaskState — ``save_task`` calls
     write to the tasks table but are irrelevant to the DLQ's own storage.
     """
     if request.param == "redis":
-        dq = RedisDeadQueue(redis, dummy_task_adapter)
-        yield dq, dummy_task_adapter
-    elif request.param == "sql":
-        yield SQLDeadQueue(session_factory), SQLTaskState(session_factory)
-    else:
-        state = RedisJSONTaskState(redis)
-        jdq = RedisJSONDeadQueue(redis, state)
-        await jdq.ensure_index()
-        yield jdq, state
+        return RedisDeadQueue(redis, dummy_task_adapter), dummy_task_adapter
+    if request.param == "sql":
+        session_factory = request.getfixturevalue("session_factory")
+        return SQLDeadQueue(session_factory), SQLTaskState(session_factory)
+    return request.getfixturevalue("_json_dead_queue_pair")

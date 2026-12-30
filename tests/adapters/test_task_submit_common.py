@@ -114,7 +114,7 @@ async def test_enqueue_adds_task_to_queue_after_blob_already_saved(task_adapter)
 
     await submit.enqueue(task)
 
-    popped = await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    popped = await submit.get_next_task(queues={"default"})
     assert popped is not None
     assert popped.id == ULID1
 
@@ -209,11 +209,11 @@ async def test_get_next_task_returns_submitted_task(task_adapter):
     state, submit = task_adapter
     await submit.submit_task(make_task())
 
-    result = await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    result = await submit.get_next_task(queues={"default"})
     assert result is not None
     assert result.id == ULID1
 
-    result2 = await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    result2 = await submit.get_next_task(queues={"default"})
     assert result2 is None
 
 
@@ -372,7 +372,7 @@ async def test_a_popped_unclaimed_task_is_found_and_a_queued_one_is_not(task_ada
     await submit.submit_task(_unclaimed_task(ULID1))
     assert await _unclaimed_ids(state) == []  # queued
 
-    assert (await submit.get_next_task(queues={"default"}, pop_timeout=1)).id == ULID1
+    assert (await submit.get_next_task(queues={"default"})).id == ULID1
     assert await _unclaimed_ids(state) == [ULID1]
 
 
@@ -381,7 +381,7 @@ async def test_a_popped_rate_limited_submission_is_found(task_adapter):
     """The rate-limited submit path keeps the same record of SUBMITTED tasks as the plain one."""
     state, submit = task_adapter
     assert await submit.submit_rate_limited_task(_unclaimed_task(ULID1), _rate_limited_queue())
-    await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    await submit.get_next_task(queues={"default"})
     assert await _unclaimed_ids(state) == [ULID1]
 
 
@@ -390,7 +390,7 @@ async def test_a_claimed_or_cancelled_task_is_not_found(task_adapter):
     state, submit = task_adapter
     for task_id in (ULID1, ULID2):
         await submit.submit_task(_unclaimed_task(task_id))
-        await submit.get_next_task(queues={"default"}, pop_timeout=1)
+        await submit.get_next_task(queues={"default"})
     started = await state.get_task(ULID1)
     started.set_status(TaskStatus.STARTED)
     await state.save_task(started)
@@ -405,7 +405,7 @@ async def test_a_claimed_or_cancelled_task_is_not_found(task_adapter):
 async def test_an_unclaimed_task_submitted_after_the_cutoff_is_not_found(task_adapter):
     state, submit = task_adapter
     await submit.submit_task(_unclaimed_task(ULID1))
-    await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    await submit.get_next_task(queues={"default"})
     assert await state.get_unqueued_submitted_tasks({"default"}, FROZEN_TIME) == []
 
 
@@ -413,7 +413,7 @@ async def test_an_unclaimed_task_submitted_after_the_cutoff_is_not_found(task_ad
 async def test_an_unclaimed_task_requeued_is_no_longer_found(task_adapter):
     state, submit = task_adapter
     await submit.submit_task(_unclaimed_task(ULID1))
-    await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    await submit.get_next_task(queues={"default"})
     await submit.enqueue(await state.get_task(ULID1))
     assert await _unclaimed_ids(state) == []
 
@@ -422,6 +422,6 @@ async def test_an_unclaimed_task_requeued_is_no_longer_found(task_adapter):
 async def test_a_deleted_unclaimed_task_is_not_found(task_adapter):
     state, submit = task_adapter
     await submit.submit_task(_unclaimed_task(ULID1))
-    await submit.get_next_task(queues={"default"}, pop_timeout=1)
+    await submit.get_next_task(queues={"default"})
     await state.delete_task(await state.get_task(ULID1))
     assert await _unclaimed_ids(state) == []

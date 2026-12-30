@@ -8,7 +8,7 @@ it could not finish through) leaves the flag set. The Cleaner's
 ``clean(frozen_continuation_age=...)`` marks such a task CONTINUATION_FAILED, which makes
 the run resumable, and a resume redoes only the post-processing.
 
-Every test runs on RedisTaskState over FakeRedis and on the SQL adapters over SQLite,
+Every test runs on RedisTaskState on the real Redis and on the SQL adapters over SQLite,
 through the worker's own entry point.
 """
 

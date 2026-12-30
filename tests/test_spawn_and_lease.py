@@ -75,7 +75,7 @@ async def _run_tasks(sm: StateManager, dag_run_id: ULID) -> list[Task]:
 
 
 async def _pop(sm: StateManager) -> Task:
-    task = await sm.task_submit.get_next_task(["default"], pop_timeout=1)
+    task = await sm.task_submit.get_next_task(["default"])
     assert task is not None
     return task
 

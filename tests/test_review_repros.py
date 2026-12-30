@@ -3,7 +3,7 @@ Reproductions of the code-review findings on ``decision-nodes`` (findings 1-6).
 
 Each test drives the failure scenario the review describes through the worker's own entry
 point (``TaskProcessor.process``/``run``) against real backends (``state_manager_real_ta``:
-RedisTaskState over FakeRedis; ``state_manager_sql``: the SQL adapters over SQLite), and
+RedisTaskState on the real Redis; ``state_manager_sql``: the SQL adapters over SQLite), and
 asserts the behaviour that should hold. All eight are fixed; the tests stay as regression
 tests. See "Review follow-up" in ``.claude/plans/decision-nodes-review-fixes.md``.
 """

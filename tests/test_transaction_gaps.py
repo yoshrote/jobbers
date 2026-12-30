@@ -32,7 +32,7 @@ def sm(request, state_manager_real_ta, state_manager_sql):
 async def _claimed(sm) -> Task:
     task = Task(id=ULID(), name="probe", version=0, queue="default")
     await sm.submit_task(task)
-    popped = await sm.get_next_task(["default"], pop_timeout=1)
+    popped = await sm.get_next_task(["default"])
     assert popped is not None
     popped.set_status(TaskStatus.STARTED)
     assert await sm.claim_task(popped)
@@ -146,7 +146,7 @@ async def test_resubmitting_a_dlq_entry_twice_does_not_reset_a_started_task(sm, 
     await sm.dead_queue.add_to_dlq(entry, dt.datetime.now(dt.UTC))
 
     assert [t.id for t in await sm.resubmit_dead_tasks([entry.model_copy(deep=True)])] == [entry.id]
-    popped = await sm.get_next_task(["default"], pop_timeout=1)
+    popped = await sm.get_next_task(["default"])
     assert popped is not None
     popped.set_status(TaskStatus.STARTED)
     assert await sm.claim_task(popped)

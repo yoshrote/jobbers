@@ -2,7 +2,7 @@
 Reproductions of the second code review's findings (R1-R8), as regression tests.
 
 Each drives the review's failure scenario against real backends (``state_manager_real_ta``:
-RedisTaskState over FakeRedis; ``state_manager_sql``: the SQL adapters over SQLite) and
+RedisTaskState on the real Redis; ``state_manager_sql``: the SQL adapters over SQLite) and
 asserts what should hold. See .claude/plans/state-transition-refactor.md for the fix each
 one belongs to.
 """

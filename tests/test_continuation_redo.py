@@ -7,7 +7,7 @@ post-processing, without calling the function. Each test makes one step of the
 post-processing fail partway, resumes, and checks that nothing already done is done
 twice and nothing lost stays lost.
 
-These run against real backends (``state_manager_real_ta``: RedisTaskState over FakeRedis
+These run against real backends (``state_manager_real_ta``: RedisTaskState on the real Redis
 with its Lua scripts; ``state_manager_sql``: the SQL adapters over SQLite) driven through
 ``TaskProcessor.process``, the worker's own entry point: the guarantees are about
 atomicity and idempotency, which a stub cannot vouch for.

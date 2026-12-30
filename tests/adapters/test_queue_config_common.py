@@ -1,7 +1,7 @@
 """
 Protocol contract tests for QueueConfigProtocol.
 
-Parametrized over SQLQueueConfigAdapter (in-memory SQLite) and RedisQueueConfigAdapter
+Parametrized over SQLQueueConfigAdapter (file-backed SQLite) and RedisQueueConfigAdapter
 (the shared real Redis connection). Any new implementation added to the queue_config_adapter
 fixture in conftest.py will automatically inherit all tests here.
 """

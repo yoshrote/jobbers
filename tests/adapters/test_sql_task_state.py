@@ -98,7 +98,7 @@ async def test_stage_remove_from_queue_removes_from_queue(session_factory):
     state.stage_remove_from_queue(pipe, task)
     await pipe.execute()
     assert await state.task_exists(ULID1)
-    assert await submit.get_next_task(queues={"default"}, pop_timeout=1) is None
+    assert await submit.get_next_task(queues={"default"}) is None
 
 
 # ── stage_save ────────────────────────────────────────────────────────────────

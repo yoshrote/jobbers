@@ -125,7 +125,7 @@ def sm(request):
 
 async def _pop(sm) -> Task | None:
     # A timeout of 0 would block forever on Redis when the queue is empty.
-    return await sm.task_submit.get_next_task({"default"}, pop_timeout=1)
+    return await sm.task_submit.get_next_task({"default"})
 
 
 async def _stored(sm, task_id: ULID) -> Task:
@@ -323,9 +323,7 @@ async def test_cron_dispatch_submits_the_run_and_reschedules_the_entry(sm):
     root = await sm.task_state.get_task(ULID.from_str(active))
     assert root.status == TaskStatus.SUBMITTED
     assert root.cron_id == entry.id
-    assert (
-        await sm.task_submit.get_next_task(["default"], pop_timeout=1) is not None
-    )  # queued after the commit
+    assert await sm.task_submit.get_next_task(["default"]) is not None  # queued after the commit
     assert await sm.cron_dag_scheduler.get_next_run_at(entry.id) == dt.datetime(2026, 1, 1, 13, tzinfo=dt.UTC)
 
 
@@ -344,7 +342,7 @@ async def test_cron_dispatch_crashing_before_the_reschedule_fires_again_not_neve
         await sm.dispatch_cron_dag(entry, run_at)
 
     assert await sm.cron_dag_scheduler.get_next_run_at(entry.id) == run_at  # still due
-    assert await sm.task_submit.get_next_task(["default"], pop_timeout=1) is not None  # the run exists
+    assert await sm.task_submit.get_next_task(["default"]) is not None  # the run exists
 
 
 @pytest.mark.asyncio

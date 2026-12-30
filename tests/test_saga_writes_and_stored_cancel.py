@@ -20,7 +20,6 @@ import datetime as dt
 from typing import Any
 
 import pytest
-import pytest_asyncio
 from ulid import ULID
 
 from jobbers.adapters.redis import (
@@ -80,14 +79,15 @@ def _registry():
     reset_registry()
 
 
-def _build(backend: str, redis, routing, session_factory, *, force_saga: bool) -> StateManager:
+def _build(request, redis, routing, *, force_saga: bool) -> StateManager:
+    backend = request.param
     common: dict[str, Any] = {
         "cancellation_bus": RedisCancellationBus(redis),
         "routing_notifications": RedisRoutingNotifications(redis),
         "force_saga": force_saga,
     }
     if backend == "sql":
-        sf = session_factory
+        sf = request.getfixturevalue("session_factory")
         stores: dict[str, Any] = {
             "task_state": SQLTaskState(sf),
             "task_submit": SQLTaskSubmit(sf),
@@ -112,16 +112,16 @@ def _build(backend: str, redis, routing, session_factory, *, force_saga: bool) -
     return sm
 
 
-@pytest_asyncio.fixture(params=["redis", "redis_json", "sql"])
-async def sm(request, redis, dummy_routing_backend, session_factory):
+@pytest.fixture(params=["redis", "redis_json", "sql"])
+def sm(request, redis, dummy_routing_backend):
     """Every store but the task state written after its commit."""
-    return _build(request.param, redis, dummy_routing_backend, session_factory, force_saga=True)
+    return _build(request, redis, dummy_routing_backend, force_saga=True)
 
 
-@pytest_asyncio.fixture(params=["redis", "redis_json", "sql"])
-async def atomic_sm(request, redis, dummy_routing_backend, session_factory):
+@pytest.fixture(params=["redis", "redis_json", "sql"])
+def atomic_sm(request, redis, dummy_routing_backend):
     """Scheduler and DLQ sharing the task state's transaction."""
-    return _build(request.param, redis, dummy_routing_backend, session_factory, force_saga=False)
+    return _build(request, redis, dummy_routing_backend, force_saga=False)
 
 
 def _fail_once(monkeypatch, obj: object, name: str) -> list[int]:
@@ -191,7 +191,7 @@ async def test_a_lost_scheduled_retry_is_redone_by_the_cleaner(sm, monkeypatch):
     """A retry with a delay: the same gap on the worker's path."""
     task = _work()
     await sm.submit_task(task)
-    popped = await sm.task_submit.get_next_task({"default"}, pop_timeout=1)
+    popped = await sm.task_submit.get_next_task({"default"})
     popped.set_status(TaskStatus.STARTED)
     assert await sm.claim_task(popped)
     retry = popped.model_copy(deep=True)
@@ -289,7 +289,7 @@ async def test_a_store_sharing_the_transaction_records_nothing(atomic_sm):
 
 async def _claimed(sm: StateManager, task: Task) -> Task:
     await sm.submit_task(task)
-    popped = await sm.task_submit.get_next_task({"default"}, pop_timeout=1)
+    popped = await sm.task_submit.get_next_task({"default"})
     assert popped is not None
     assert popped.id == task.id
     popped.set_status(TaskStatus.STARTED)
@@ -318,7 +318,7 @@ async def test_a_cancelling_run_is_found_by_the_poll(sm):
     dag_run_id, (root,) = await sm.submit_dag(
         *parse_mermaid_dag('flowchart TD\n    A["work"] --> B["next"]'), name="t"
     )
-    popped = await sm.task_submit.get_next_task({"default"}, pop_timeout=1)
+    popped = await sm.task_submit.get_next_task({"default"})
     popped.set_status(TaskStatus.STARTED)
     assert await sm.claim_task(popped)
     with sm.cancels.cancel_event(popped.id, dag_run_id):
@@ -360,7 +360,7 @@ async def test_a_worker_that_missed_the_broadcast_cancels_its_task(sm):
     """End to end: the task's function is interrupted, and the task stored CANCELLED."""
     task = Task(id=ULID(), name="slow", version=0, queue="default")
     await sm.submit_task(task)
-    popped = await sm.task_submit.get_next_task({"default"}, pop_timeout=1)
+    popped = await sm.task_submit.get_next_task({"default"})
     poller = asyncio.create_task(sm.cancels.run_cancel_poller(0.05))
     worker = asyncio.create_task(TaskProcessor(sm).run(popped))
     try:

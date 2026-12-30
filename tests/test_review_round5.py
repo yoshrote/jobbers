@@ -86,7 +86,7 @@ async def test_a_status_change_locks_its_task_row_before_the_run_row(state_manag
     sm = state_manager_sql
     root = DAGNode("probe")
     await sm.submit_dag(root, name="t")
-    popped = await sm.get_next_task(["default"], pop_timeout=1)
+    popped = await sm.get_next_task(["default"])
     assert popped is not None
     popped.set_status(TaskStatus.STARTED)
     assert await sm.claim_task(popped)
@@ -227,7 +227,7 @@ async def test_a_retried_task_lists_without_its_last_attempts_heartbeat(sm):
     """
     task = _probe()
     await sm.submit_task(task)
-    popped = await sm.get_next_task(["default"], pop_timeout=1)
+    popped = await sm.get_next_task(["default"])
     assert popped is not None
     popped.set_status(TaskStatus.STARTED)
     assert await sm.claim_task(popped)

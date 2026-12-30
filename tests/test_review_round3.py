@@ -1,5 +1,5 @@
 """
-Reproductions of the third code review's findings, run on Redis (FakeRedis) and SQL (SQLite).
+Reproductions of the third code review's findings, run on the real Redis and SQL (SQLite).
 
 Grouped by root cause:
 

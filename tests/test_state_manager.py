@@ -87,7 +87,7 @@ async def test_save_role_publishes_pubsub(redis, state_manager):
 @pytest.mark.asyncio
 async def test_get_next_task_no_task_found(state_manager_real_ta):
     """Test that get_next_task returns None if no task is found."""
-    task = await state_manager_real_ta.get_next_task(["queue1", "queue2"], pop_timeout=1)
+    task = await state_manager_real_ta.get_next_task(["queue1", "queue2"])
     assert task is None
 
 
@@ -109,7 +109,7 @@ async def test_get_next_task_skips_missing_data_and_returns_valid(redis, state_m
     await redis.zadd("task-queues:queue1", {missing_id.bytes: 1})
     await state_manager_real_ta.task_submit.submit_task(valid_task)
 
-    task = await state_manager_real_ta.get_next_task(["queue1"], pop_timeout=1)
+    task = await state_manager_real_ta.get_next_task(["queue1"])
 
     assert task is not None
     assert task.id == valid_id
@@ -1126,7 +1126,7 @@ async def test_cancel_terminal_task_raises(state_manager):
 
 # ── request_dag_cancellation ───────────────────────────────────────────────────
 #
-# Uses state_manager_real_ta (real RedisTaskState/RedisTaskSubmit via FakeRedis)
+# Uses state_manager_real_ta (real RedisTaskState/RedisTaskSubmit on the real Redis)
 # rather than the Dummy-backed `state_manager` fixture: get_dag_run is not
 # implemented on DummyTaskState (see tests/conftest.py), and per CLAUDE.md this
 # dispatch-adjacent, race-prone path needs a real-backend test regardless.
@@ -3123,7 +3123,7 @@ async def test_cancel_queued_tasks_empties_queues_and_records_dag_runs(reset_sm)
     # A worker claims `running` off the queue before the others are queued.
     running.set_status(TaskStatus.SUBMITTED)
     await sm.task_submit.submit_task(running)
-    claimed = await sm.task_submit.get_next_task({"default"}, pop_timeout=1)
+    claimed = await sm.task_submit.get_next_task({"default"})
     assert claimed is not None
     assert claimed.id == running.id
     claimed.set_status(TaskStatus.STARTED)
@@ -3232,14 +3232,14 @@ async def test_paused_queue_holds_work_until_unpaused(state_manager_real_ta):
     task.set_status(TaskStatus.SUBMITTED)
     await sm.task_submit.submit_task(task)
 
-    assert await sm.get_next_task({"default"}, pop_timeout=1) is None
+    assert await sm.get_next_task({"default"}) is None
     held = await sm.task_state.get_task(task.id)
     assert held is not None
     assert held.status == TaskStatus.SUBMITTED
 
     await sm.routing.save_queue_config(QueueConfig(name="default", paused=False))
     sm.invalidate_queue_config("default")
-    popped = await sm.get_next_task({"default"}, pop_timeout=1)
+    popped = await sm.get_next_task({"default"})
     assert popped is not None
     assert popped.id == task.id
 
@@ -3257,7 +3257,7 @@ async def test_paused_queue_does_not_block_other_queues(state_manager_real_ta):
         task.set_status(TaskStatus.SUBMITTED)
         await sm.task_submit.submit_task(task)
 
-    popped = await sm.get_next_task({"default", "other"}, pop_timeout=1)
+    popped = await sm.get_next_task({"default", "other"})
     assert popped is not None
     assert popped.queue == "other"
 
@@ -3287,7 +3287,7 @@ async def test_submit_dag_rejects_a_dag_naming_a_missing_queue_anywhere(real_sm,
 
     for root in roots:
         assert await real_sm.task_state.get_task(root.id) is None
-    assert await real_sm.task_submit.get_next_task(["default"], pop_timeout=1) is None
+    assert await real_sm.task_submit.get_next_task(["default"]) is None
 
 
 @pytest.mark.asyncio
@@ -3503,8 +3503,8 @@ async def test_a_worker_pops_its_highest_priority_queue_first(real_sm):
         task.status = TaskStatus.SUBMITTED
         await real_sm.task_submit.submit_task(task)
 
-    first = await real_sm.get_next_task({"low", "high"}, pop_timeout=1)
-    second = await real_sm.get_next_task({"low", "high"}, pop_timeout=1)
+    first = await real_sm.get_next_task({"low", "high"})
+    second = await real_sm.get_next_task({"low", "high"})
 
     assert first is not None
     assert first.id == newer.id
@@ -3522,7 +3522,7 @@ async def test_queues_of_equal_priority_take_turns(real_sm):
         task.status = TaskStatus.SUBMITTED
         await real_sm.task_submit.submit_task(task)
 
-    popped = [await real_sm.get_next_task({"a", "b"}, pop_timeout=1) for _ in range(4)]
+    popped = [await real_sm.get_next_task({"a", "b"}) for _ in range(4)]
 
     assert [t.queue for t in popped if t] == ["a", "b", "a", "b"]
 
@@ -3555,7 +3555,7 @@ async def test_submit_dag_rejects_several_roots_when_one_root_queue_is_rate_limi
 
     for node in (free, limited):
         assert await real_sm.task_state.get_task(node.id) is None
-    assert await real_sm.task_submit.get_next_task({"default", "limited"}, pop_timeout=1) is None
+    assert await real_sm.task_submit.get_next_task({"default", "limited"}) is None
 
 
 @pytest.mark.asyncio
