@@ -244,6 +244,9 @@ _ARROWISH_RE = re.compile(r"--|==|->|<-|-\.|~~~")
 # The retired fan-out spellings, which now fail as unknown arrows with a pointer to '==>'.
 _LEGACY_FANOUT_RE = re.compile(r'-->>|--"[^"]*">>')
 
+# What mermaid cannot read in a label outside double quotes (undrawable_nodes).
+_NEEDS_QUOTES_RE = re.compile(r"[@()]")
+
 # Strip :::classname suffixes that remain after node-label removal.
 _CLASS_SUFFIX_RE = re.compile(r":::\w+")
 
@@ -553,10 +556,11 @@ def _lex_mermaid(text: str) -> LexedDiagram:
 
 def undrawable_nodes(text: str) -> list[str]:
     """
-    Return the nodes in *text*, as written, whose label has an ``@`` outside double quotes.
+    Return the nodes in *text*, as written, whose label needs double quotes and lacks them.
 
-    This parser reads such a label, but mermaid takes the ``@`` for its own syntax and
-    cannot draw the diagram: ``S[send@1]`` and ``S['send@1']`` fail, ``S["send@1"]`` works.
+    This parser reads an ``@`` or parentheses in any label, but outside double quotes mermaid
+    takes them for its own syntax and cannot draw the diagram: ``S[send@1]`` and
+    ``S['send(x=1)']`` fail, ``S["send@1(x=1)"]`` works.
     """
     found: list[str] = []
     for raw_line in text.splitlines():
@@ -565,7 +569,11 @@ def undrawable_nodes(text: str) -> list[str]:
             continue
         # Task nodes come out before routers are looked for, as in _lex_mermaid.
         for pattern in (_NODE_RE, _ROUTER_NODE_RE):
-            found += [m.group(0) for m in pattern.finditer(line) if "@" in (m.group(3) or m.group(4) or "")]
+            found += [
+                m.group(0)
+                for m in pattern.finditer(line)
+                if _NEEDS_QUOTES_RE.search(m.group(3) or m.group(4) or "")
+            ]
             line = pattern.sub(lambda m: m.group(1), line)
     return found
 
