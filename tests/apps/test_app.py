@@ -421,7 +421,9 @@ def test_a_sample_dag_that_does_not_parse_is_refused_at_declaration() -> None:
         JobbersApp(name="email", version="1.0", sample_dags={"broken": "flowchart TD\n    A -.-> B"})
 
 
-@pytest.mark.parametrize("node", ["A[email.fast@1]", "A['email.fast@1']", "A{email.pick@1}"])
+@pytest.mark.parametrize(
+    "node", ["A[email.fast@1]", "A['email.fast@1']", "A[email.fast(x=1)]", "A{email.pick@1}"]
+)
 def test_a_sample_dag_mermaid_cannot_draw_is_refused_at_declaration(node: str) -> None:
     dag = "flowchart TD\n    s((s)) -->|default| P[t]\n    P --> " + node + "\n"
     if node.startswith("A{"):  # a router needs a candidate

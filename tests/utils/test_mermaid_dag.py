@@ -1302,7 +1302,7 @@ def test_a_node_whose_id_starts_with_a_keyword_is_read(node):
     assert [s[0]._name for s in root._successors] == ["b"]
 
 
-def test_undrawable_nodes_are_those_with_an_at_sign_outside_double_quotes() -> None:
+def test_undrawable_nodes_are_those_that_need_double_quotes_and_lack_them() -> None:
     from jobbers.utils.mermaid_dag import undrawable_nodes
 
     text = """
@@ -1311,6 +1311,6 @@ def test_undrawable_nodes_are_those_with_an_at_sign_outside_double_quotes() -> N
         s((start)) -->|q| A["ok@1(to='a@b.c')"]:::done --> B[bad@1]
         B --> R{"pick@1"} --> C['bad@2']
         R --> D[no_version] --> E{bad@3}
-        E --> F["ok@1"]
+        E --> F["ok@1"] --> G['bad(x=1)'] --> H[bad(x=1)] --> I['no_version']
     """
-    assert undrawable_nodes(text) == ["B[bad@1]", "C['bad@2']", "E{bad@3}"]
+    assert undrawable_nodes(text) == ["B[bad@1]", "C['bad@2']", "E{bad@3}", "G['bad(x=1)']", "H[bad(x=1)]"]
