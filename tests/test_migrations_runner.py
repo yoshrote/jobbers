@@ -104,6 +104,7 @@ async def test_run_cli_skips_redis_json_indexes_by_default(monkeypatch):
 @pytest.mark.asyncio
 async def test_run_cli_creates_redis_json_indexes_when_configured(monkeypatch):
     monkeypatch.setenv("ROUTING_BACKEND", "redis_json")
+    monkeypatch.setenv("REDIS_URL", "redis://redis.example:6390")
     seen_url = None
 
     async def fake_ensure(redis_url):
@@ -114,7 +115,7 @@ async def test_run_cli_creates_redis_json_indexes_when_configured(monkeypatch):
 
     await runner.run_cli()
 
-    assert seen_url == "redis://localhost:6379"
+    assert seen_url == "redis://redis.example:6390"
 
 
 @pytest.mark.asyncio
