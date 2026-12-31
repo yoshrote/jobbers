@@ -131,18 +131,18 @@ from jobbers.models.router import RouteTo
 
 
 @app.router(name="pick_provider", version=1)
-def pick_provider(results: dict, *, bulk_threshold: int = 100) -> str | RouteTo | None:
+def pick_provider(results: dict, *, bulk_queue: str, bulk_threshold: int = 100) -> str | RouteTo | None:
     if not results["recipients"]:
         return None                                  # end this path
     if len(results["recipients"]) >= bulk_threshold:
-        return RouteTo("sms.send_bulk", queue="sms_bulk")
+        return RouteTo("sms.send_bulk", queue=bulk_queue)
     return "sms.send"
 ```
 
 ```mermaid
 flowchart TD
     start((start)) -->|default| P[sms.prepare@1]
-    P --> R{"sms.pick_provider@1(bulk_threshold=50)"}
+    P --> R{"sms.pick_provider@1(bulk_queue=sms_bulk, bulk_threshold=50)"}
     R -->|sms| S[sms.send@1]
     R -->|sms_bulk| B[sms.send_bulk@1]
 ```
@@ -151,7 +151,10 @@ flowchart TD
   `async def` is rejected when the app is declared), returning one of the node's
   candidates by name, a `RouteTo` selector over them, or `None`.
 - The router chooses among the candidates the DAG gives it; the DAG author decides which
-  queue each candidate runs on, on its edge.
+  queue each candidate runs on, on its edge. So don't write a queue name in the function:
+  select by task name alone, or, to select by queue, take the queue as a parameter as
+  `bulk_queue` does here. A name written in the function matches no candidate, and halts the
+  run, in any DAG that calls its queue something else.
 - The decorator returns the function unchanged, so a unit test can call it directly.
 - A router name and version already registered to a different function fails the load,
   as for tasks, and registers nothing from that app.
@@ -159,11 +162,22 @@ flowchart TD
 ## Sample DAGs
 
 An app can ship example DAGs showing how its tasks and routers are meant to fit together.
-They are documentation: `GET /apps/{name}` and the Apps page show them, and Jobbers never
-submits or schedules one.
+`GET /apps/{name}` and the Apps page show them, and Jobbers never submits or schedules one.
+
+A sample is also a template for its queues. The app can't know which queues a deployment
+has, but its author knows how the work is best divided: describe each queue with a
+`SampleQueue`, and whoever uses the sample picks one of their own for it.
 
 ```python
-from jobbers.apps import JobbersApp, SampleDag
+from jobbers.apps import JobbersApp, SampleDag, SampleQueue
+
+BULK_OR_SINGLE = """
+flowchart TD
+    start((start)) -->|sms| P[sms.prepare@1]
+    P --> R{"sms.pick_provider@1(bulk_queue=$sms_bulk, bulk_threshold=50)"}
+    R -->|sms| S[sms.send@1]
+    R -->|sms_bulk| B[sms.send_bulk@1]
+"""
 
 app = JobbersApp(
     name="sms",
@@ -172,7 +186,14 @@ app = JobbersApp(
         "bulk_or_single": SampleDag(
             name="bulk_or_single",
             description="Send to one recipient, or to many through the bulk provider.",
-            diagram=BULK_OR_SINGLE,   # the mermaid flowchart above
+            diagram=BULK_OR_SINGLE,
+            queues={
+                "sms": SampleQueue("One short API call per task.", max_concurrent=20),
+                "sms_bulk": SampleQueue(
+                    "Slow batches. Keep it apart from sms so they don't hold up single sends.",
+                    max_concurrent=2,
+                ),
+            },
         ),
         "just_send": "flowchart TD\n    start((start)) -->|sms| S[sms.send@1]\n",
     },
@@ -184,8 +205,28 @@ app = JobbersApp(
 - Each diagram must parse when the app is declared, and may name only the app's own tasks
   and routers and those of the apps in its `requires_apps`: installing the app checks
   that, before registering anything. Nothing else is sure to be loaded beside it.
-- Queues are not checked. A sample's edge labels name example queues; whoever runs it
-  replaces them with queues the deployment has.
+- A `SampleQueue` is a purpose and, optionally, the [queue config](queue-operations.md) you
+  suggest: `max_concurrent` (10 if you don't say), `rate_numerator`, `rate_denominator`,
+  `rate_period` and `priority`. It is advice: Jobbers creates no queue from it.
+- A task or router parameter refers to a described queue as `$name`, as `bulk_queue` does
+  above, so it changes together with the edge label. The `$name` must be the whole value
+  (`'Costs $5'` is only text), and one inside a base64 `~` value is not seen.
+- Descriptions are optional, and a queue without one can still be replaced. Declaring the app
+  fails if it describes a queue no edge label names, or if a `$name` has no description.
+- An unlabelled edge means the `default` queue. If a sample has any, `default` can't be
+  replaced in it; label those edges `|default|` if its user should be able to.
+
+To use a sample, choose the queues on the Apps page and press **Open in Submit DAG**, or ask
+the API for the filled-in diagram and pass that to `POST /submit-dag` or `POST /cron-dags`:
+
+```bash
+curl -X POST localhost:8000/apps/sms/sample-dags/bulk_or_single/fill \
+  -H 'content-type: application/json' -d '{"queues": {"sms_bulk": "night_batch"}}'
+```
+
+A queue left out keeps the sample's name. Two of a sample's queues can share one of yours, unless
+that leaves a router with two candidates it can't tell apart, which is an error. The queues
+must exist, and be in a role some worker runs, by the time the DAG is submitted.
 
 ## Settings
 
@@ -414,10 +455,12 @@ The Manager exposes what it loaded:
 - `GET /apps/{name}` adds every migration with its state, `applied_at` and
   `checksum_mismatch`; ledger entries the code doesn't know; the settings JSON Schema; and
   each setting's effective value, its source (`default`, `config` or `env`) and its env var;
-  and the app's sample DAGs. Secret and deploy-only values are redacted.
+  and the app's sample DAGs with the queues each uses. Secret and deploy-only values are redacted.
 - The admin UI's **Apps** page shows the same, read-only: each app's tasks, routers,
   migration status (with the `jobbers_migrate` command when something is pending), settings,
-  and its sample DAGs drawn as diagrams, each with a button that opens it in Submit DAG.
+  and its sample DAGs drawn as diagrams, each with a choice of queue for every one it names
+  and a button that opens it in Submit DAG. A queue you don't have yet links to the new-queue
+  form, filled in with the author's suggested config.
 
 ## Testing apps
 

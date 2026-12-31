@@ -6,14 +6,15 @@ import inspect
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from jobbers import registry
+from jobbers.models.queue_config import QueueConfig
 from jobbers.registry import TaskWrapper
 from jobbers.utils.mermaid_dag import TASK_NAME_PATTERN
 
@@ -86,18 +87,66 @@ class AppRouter:
 
 
 @dataclass(frozen=True)
+class SampleQueue:
+    """
+    What a queue in a sample DAG is for, and the config its author suggests for it.
+
+    Advice only: Jobbers creates no queue from it. The rate limit is all three fields or
+    none, as on a real queue.
+    """
+
+    purpose: str
+    max_concurrent: int | None = 10
+    rate_numerator: int | None = None
+    rate_denominator: int | None = None
+    rate_period: str | None = None
+    priority: int = 0
+
+    def suggested_config(self, name: str) -> QueueConfig:
+        """Return the suggestion as a config for a queue called *name*."""
+        return QueueConfig.model_validate(
+            {
+                "name": name,
+                "max_concurrent": self.max_concurrent,
+                "rate_numerator": self.rate_numerator,
+                "rate_denominator": self.rate_denominator,
+                "rate_period": self.rate_period,
+                "priority": self.priority,
+            }
+        )
+
+
+@dataclass(frozen=True)
 class SampleDag:
     """
     An example DAG showing how an app's tasks and routers fit together.
 
-    Documentation only: it is shown by ``GET /apps/{name}`` and never submitted or
-    scheduled by Jobbers. Its edge labels name example queues, which a deployment that
-    runs it replaces with its own.
+    Shown by ``GET /apps/{name}`` and never submitted or scheduled by Jobbers. It is a
+    template for its queues: each edge label names an example queue, described in
+    ``queues``, and whoever runs it picks one of their own for each (``fill``). A task or
+    router parameter refers to a described queue as ``$name``.
     """
 
     name: str
     diagram: str
     description: str = ""
+    queues: Mapping[str, SampleQueue] = field(default_factory=dict)
+
+    def fill(self, queues: Mapping[str, str] | None = None) -> str:
+        """
+        Return the diagram with *queues* (sample queue name to chosen queue) filled in.
+
+        A queue left out keeps its sample name. Raises ``QueueFillError``.
+        """
+        from jobbers.utils.dag_queues import fill_queues
+
+        return fill_queues(self.diagram, queues or {})
+
+    def queue_names(self) -> list[str]:
+        """Return the queues ``fill`` can replace, described or not, in diagram order."""
+        from jobbers.utils.dag_queues import fillable_queues
+
+        return fillable_queues(self.diagram)
 
 
 @dataclass(frozen=True)
@@ -492,14 +541,42 @@ def _sample_dag(app: str, name: str, value: str | SampleDag) -> SampleDag:
     if isinstance(value, str):
         sample = SampleDag(name=name, diagram=value)
     elif isinstance(value, SampleDag):
-        sample = SampleDag(name=name, diagram=value.diagram, description=value.description)
+        sample = replace(value, name=name)
     else:
         raise AppDefinitionError(f"App {app!r}: sample DAG {name!r} must be a mermaid string or a SampleDag")
     try:
         parse_mermaid_dag(sample.diagram)
     except MermaidParseError as exc:
         raise AppDefinitionError(f"App {app!r}: sample DAG {name!r} does not parse: {exc}") from exc
+    _check_sample_queues(app, sample)
     return sample
+
+
+def _check_sample_queues(app: str, sample: SampleDag) -> None:
+    """Refuse a sample whose queue descriptions and diagram do not match."""
+    from jobbers.utils.dag_queues import QueueFillError, param_queue_refs
+
+    where = f"App {app!r}: sample DAG {sample.name!r}"
+    if unused := sorted(set(sample.queues) - set(sample.queue_names())):
+        raise AppDefinitionError(
+            f"{where} describes queue(s) its user could not replace: {', '.join(unused)}. Name each on an "
+            "edge label; to describe 'default', leave no edge that would run there unlabelled."
+        )
+    if undescribed := [f"${ref}" for ref in param_queue_refs(sample.diagram) if ref not in sample.queues]:
+        raise AppDefinitionError(
+            f"{where} has parameter(s) naming a queue its queues= does not describe: {', '.join(undescribed)}"
+        )
+    for name, queue in sample.queues.items():
+        if not isinstance(queue, SampleQueue):
+            raise AppDefinitionError(f"{where}: queue {name!r} must be described by a SampleQueue")
+        try:
+            queue.suggested_config(name)
+        except ValidationError as exc:
+            raise AppDefinitionError(f"{where}: queue {name!r} suggests an invalid config: {exc}") from exc
+    try:
+        sample.fill()
+    except QueueFillError as exc:
+        raise AppDefinitionError(f"{where}: {exc}") from exc
 
 
 def _parse_specifier(app: str, label: str, spec: str | None) -> SpecifierSet:

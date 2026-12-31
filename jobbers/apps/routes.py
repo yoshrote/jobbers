@@ -1,4 +1,10 @@
-"""Manager API for loaded applications: ``GET /apps`` and ``GET /apps/{name}`` (read-only)."""
+"""
+Manager API for loaded applications.
+
+``GET /apps`` and ``GET /apps/{name}`` describe them; ``POST
+/apps/{name}/sample-dags/{sample}/fill`` returns a sample DAG with the caller's queues in it.
+Nothing here changes any state.
+"""
 
 from __future__ import annotations
 
@@ -12,8 +18,11 @@ from pydantic import BaseModel, Field
 from jobbers.apps.loader import get_current_runtime
 from jobbers.apps.migrations import AppMigrationStatusKind, AppMigrator, MigrationState
 from jobbers.apps.settings import settings_json_schema
+from jobbers.models.queue_config import QueueConfig  # noqa: TC001  (pydantic resolves it at runtime)
+from jobbers.utils.dag_queues import QueueFillError
 
 if TYPE_CHECKING:
+    from jobbers.apps.app import SampleDag
     from jobbers.apps.loader import LoadedApp
     from jobbers.apps.migrations import AppMigrationStatus
 
@@ -95,14 +104,42 @@ class AppSettingInfo(BaseModel):
     secret: bool
 
 
+class AppSampleQueueInfo(BaseModel):
+    """A queue a sample DAG uses, for its user to replace with one of their own."""
+
+    name: str = Field(description="The queue's name in the sample.")
+    purpose: str = Field(description="What the app's author says it is for; empty if undescribed.")
+    suggested_config: QueueConfig | None = Field(
+        description="The config the author suggests for it; null if undescribed. No queue is created from it."
+    )
+
+
 class AppSampleDagInfo(BaseModel):
-    """An example DAG the app ships. Documentation only: Jobbers never submits it."""
+    """An example DAG the app ships. Jobbers never submits it."""
 
     name: str
     description: str = ""
     diagram: str = Field(
-        description="Mermaid flowchart. Its edge labels name example queues; replace them with your own to run it."
+        description="Mermaid flowchart, with the sample's own queue names filled in. Fill in yours to run it."
     )
+    queues: list[AppSampleQueueInfo] = Field(
+        description="The queues you can choose your own for, in diagram order. An unlabelled edge means 'default'."
+    )
+
+
+class FillSampleDagRequest(BaseModel):
+    """The queues to use in a sample DAG."""
+
+    queues: dict[str, str] = Field(
+        default_factory=dict,
+        description="Sample queue name to the queue to use for it. One left out keeps its sample name.",
+    )
+
+
+class FilledSampleDag(BaseModel):
+    """A sample DAG ready for ``POST /submit-dag`` or ``POST /cron-dags``."""
+
+    diagram: str
 
 
 class AppDetail(AppSummary):
@@ -171,6 +208,29 @@ def _loaded_apps() -> list[LoadedApp]:
     return runtime.loaded if runtime is not None else []
 
 
+def _loaded_app(name: str) -> LoadedApp:
+    la = next((la for la in _loaded_apps() if la.app.name == name), None)
+    if la is None:
+        raise HTTPException(status_code=404, detail=f"App {name!r} is not loaded")
+    return la
+
+
+def _sample_dag_info(sample: SampleDag) -> AppSampleDagInfo:
+    queues = []
+    for name in sample.queue_names():
+        described = sample.queues.get(name)
+        queues.append(
+            AppSampleQueueInfo(
+                name=name,
+                purpose=described.purpose if described else "",
+                suggested_config=described.suggested_config(name) if described else None,
+            )
+        )
+    return AppSampleDagInfo(
+        name=sample.name, description=sample.description, diagram=sample.fill(), queues=queues
+    )
+
+
 @router.get("")
 async def list_apps(migrator: MigratorDep) -> list[AppSummary]:
     """List loaded applications with their migration status."""
@@ -180,18 +240,13 @@ async def list_apps(migrator: MigratorDep) -> list[AppSummary]:
 @router.get("/{name}", responses={404: {"description": "No app with that name is loaded"}})
 async def get_app(name: str, migrator: MigratorDep) -> AppDetail:
     """Return one application's metadata, migrations and effective (redacted) settings."""
-    la = next((la for la in _loaded_apps() if la.app.name == name), None)
-    if la is None:
-        raise HTTPException(status_code=404, detail=f"App {name!r} is not loaded")
+    la = _loaded_app(name)
     app = la.app
     st = await migrator.status(app)
     described = app.describe_settings()
     return AppDetail(
         **_summary_fields(la, st),
-        sample_dags=[
-            AppSampleDagInfo(name=s.name, description=s.description, diagram=s.diagram)
-            for s in app.sample_dags
-        ],
+        sample_dags=[_sample_dag_info(s) for s in app.sample_dags],
         requires_jobbers=str(app.requires_jobbers),
         requires_apps={dep: str(spec) for dep, spec in app.requires_apps.items()},
         migrations=[
@@ -216,3 +271,25 @@ async def get_app(name: str, migrator: MigratorDep) -> AppDetail:
         settings_schema=settings_json_schema(app.settings_model) if app.settings_model is not None else None,
         settings=({k: AppSettingInfo(**v) for k, v in described.items()} if described is not None else None),
     )
+
+
+@router.post(
+    "/{name}/sample-dags/{sample_name}/fill",
+    responses={
+        400: {"description": "The diagram has no such queue, or does not work with the chosen ones"},
+        404: {"description": "No such app is loaded, or it has no such sample DAG"},
+    },
+)
+async def fill_sample_dag(name: str, sample_name: str, request: FillSampleDagRequest) -> FilledSampleDag:
+    """
+    Return a sample DAG with the caller's queues filled in. Submits and creates nothing.
+
+    Whether the queues exist is checked when the diagram is submitted.
+    """
+    sample = next((s for s in _loaded_app(name).app.sample_dags if s.name == sample_name), None)
+    if sample is None:
+        raise HTTPException(status_code=404, detail=f"App {name!r} has no sample DAG {sample_name!r}")
+    try:
+        return FilledSampleDag(diagram=sample.fill(request.queues))
+    except QueueFillError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

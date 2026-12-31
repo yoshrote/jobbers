@@ -155,7 +155,7 @@ from jobbers.models.queue_config import QUEUE_NAME_RE
 from jobbers.models.task_status import TaskStatus
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
 
 class MermaidParseError(ValueError):
@@ -332,40 +332,35 @@ def _parse_param_value(raw: str) -> Any:
     return s
 
 
-def _parse_params(raw: str) -> dict[str, Any]:
+def _iter_param_spans(raw: str) -> Iterator[tuple[str, int, int]]:
     """
-    Parse ``'key=val, key=val, ...'`` into a dict with type-coerced values.
+    Yield each ``key=val`` in *raw* as ``(key, start, end)``: its raw value is ``raw[start:end]``.
 
-    Handles quoted values that contain commas or spaces.
+    Handles quoted values that contain commas or spaces; a span includes the quotes.
     """
-    result: dict[str, Any] = {}
     pos = 0
-    s = raw.strip()
-    while pos < len(s):
+    while pos < len(raw):
         # Skip whitespace / comma separators.
-        while pos < len(s) and s[pos] in " \t,":
+        while pos < len(raw) and raw[pos] in " \t,":
             pos += 1
-        if pos >= len(s):
-            break
-        key_m = re.match(r"([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*", s[pos:])
+        key_m = re.match(r"([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*", raw[pos:])
         if not key_m:
-            break
-        key = key_m.group(1)
-        pos += key_m.end()
+            return
+        start = pos + key_m.end()
         # Read value: quoted or up to next comma.
-        if pos < len(s) and s[pos] in ('"', "'"):
-            quote = s[pos]
-            end = s.find(quote, pos + 1)
-            val_raw = s[pos : end + 1] if end != -1 else s[pos:]
-            pos = end + 1 if end != -1 else len(s)
+        if start < len(raw) and raw[start] in ('"', "'"):
+            closing = raw.find(raw[start], start + 1)
+            end = pos = closing + 1 if closing != -1 else len(raw)
         else:
-            comma = s.find(",", pos)
-            if comma == -1:
-                val_raw, pos = s[pos:], len(s)
-            else:
-                val_raw, pos = s[pos:comma], comma + 1
-        result[key] = _parse_param_value(val_raw)
-    return result
+            comma = raw.find(",", start)
+            end = comma if comma != -1 else len(raw)
+            pos = end + 1
+        yield key_m.group(1), start, end
+
+
+def _parse_params(raw: str) -> dict[str, Any]:
+    """Parse ``'key=val, key=val, ...'`` into a dict with type-coerced values."""
+    return {key: _parse_param_value(raw[start:end]) for key, start, end in _iter_param_spans(raw)}
 
 
 def _parse_label(label: str) -> ParsedLabel:

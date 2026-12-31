@@ -39,3 +39,15 @@ async def test_minimal_example_runs_as_written(doc_examples, tmp_path) -> None:
     import test_hello_app
 
     await test_hello_app.test_greet()
+
+
+def test_the_sample_dag_example_can_be_filled_in() -> None:
+    (code,) = re.findall(
+        r"```python\n(from jobbers\.apps import JobbersApp, SampleDag.*?)```", DOC.read_text("utf-8"), re.S
+    )
+    namespace: dict = {}
+    exec(code, namespace)
+    sample = next(s for s in namespace["app"].sample_dags if s.name == "bulk_or_single")
+    filled = sample.fill({"sms_bulk": "night_batch"})
+    assert "bulk_queue=night_batch," in filled
+    assert "R -->|night_batch| B" in filled
