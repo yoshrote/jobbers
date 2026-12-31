@@ -143,7 +143,7 @@ Four backoff strategies (`CONSTANT`, `LINEAR`, `EXPONENTIAL`, `EXPONENTIAL_JITTE
 
 **arq:** No workflow primitives at all. Composing multi-step jobs means one job enqueuing the next job itself (`await ctx["redis"].enqueue_job(...)` from within a running job) — hand-rolled chaining, no fan-in/fan-out support, no dependency graph the framework understands.
 
-**Jobbers:** `DAGNode` graphs (chain/fan-out/fan-in), `DynamicFanOut` for runtime-determined fan-out, `on_error` callbacks, all serialized as Mermaid flowcharts submittable via `POST /submit-dag`. Full DAG-run tracking (`GET /dags`, aggregate status, cancellation, resume) — see [docs/dag-composition.md](dag-composition.md).
+**Jobbers:** `DAGNode` graphs (chain/fan-out/fan-in), `DynamicFanOut` for runtime-determined fan-out, `on_error` callbacks, all serialized as Mermaid flowcharts submittable via `POST /submit-dag`. Full DAG-run tracking (`GET /dags`, aggregate status, cancellation, resume) — see [docs/dag-composition.md](../../docs/dag-composition.md).
 
 **Verdict:** Jobbers wins decisively. Neither Dramatiq nor arq ship workflow composition in the core library — Dramatiq needs a third-party package for even basic chains/groups, and arq has no concept of a multi-step job at all beyond a task enqueuing another task by hand. If your workload has any real dependency structure between tasks, Jobbers is doing that natively; the other two are not.
 
@@ -167,7 +167,7 @@ Four backoff strategies (`CONSTANT`, `LINEAR`, `EXPONENTIAL`, `EXPONENTIAL_JITTE
 
 **arq:** `max_jobs` (concurrency) and `job_timeout` are set on `WorkerSettings` at startup. No built-in per-queue rate limiting — arq has a single queue per Redis connection by default, with a `queue_name` you can vary, but no rate-limit primitive comparable to Dramatiq's middleware or Jobbers' queue config. Everything here requires a restart to change.
 
-**Jobbers:** Four composable controls, all live-adjustable without worker restarts — queue `max_concurrent`, queue rate limits, and role→queue assignment all propagate to running workers via a `refresh_tag` + pub/sub mechanism (see [docs/resource-management.md](resource-management.md)).
+**Jobbers:** Four composable controls, all live-adjustable without worker restarts — queue `max_concurrent`, queue rate limits, and role→queue assignment all propagate to running workers via a `refresh_tag` + pub/sub mechanism (see [docs/resource-management.md](../../docs/resource-management.md)).
 
 **Verdict:** Jobbers wins clearly. Both Dramatiq and arq require a deploy/restart to change concurrency, rate limits, or routing; Jobbers changes all three live via the API.
 
@@ -179,7 +179,7 @@ Four backoff strategies (`CONSTANT`, `LINEAR`, `EXPONENTIAL`, `EXPONENTIAL_JITTE
 
 **arq:** No built-in metrics or tracing of any kind. Observability is whatever you build yourself around job start/finish logging.
 
-**Jobbers:** OpenTelemetry traces, metrics, and logs emitted via OTLP with zero task-side instrumentation — `tasks_processed`, `task_execution_time`, `time_in_queue`, `refresh_lag_ms`, and others (see the metrics table in [CLAUDE.md](../CLAUDE.md)). A React admin UI provides live task/DLQ/queue inspection.
+**Jobbers:** OpenTelemetry traces, metrics, and logs emitted via OTLP with zero task-side instrumentation — `tasks_processed`, `task_execution_time`, `time_in_queue`, `refresh_lag_ms`, and others (see the metrics table in [CLAUDE.md](../../CLAUDE.md)). A React admin UI provides live task/DLQ/queue inspection.
 
 **Verdict:** Jobbers wins clearly. Dramatiq's Prometheus middleware is a real, useful built-in (better than arq's nothing), but it's metrics-only, whereas Jobbers gets traces + metrics + logs into an existing OTEL pipeline with no extra wiring, plus a UI neither alternative has.
 
@@ -191,7 +191,7 @@ Four backoff strategies (`CONSTANT`, `LINEAR`, `EXPONENTIAL`, `EXPONENTIAL_JITTE
 
 **arq:** Native `cron_jobs` on `WorkerSettings`, using `cron(func, hour=..., minute=..., ...)` — closer to crontab semantics than a full 5-field expression string, run in-process by the worker rather than a separate scheduler.
 
-**Jobbers:** Cron-scheduled DAGs (`CronDAGEntry`, standard 5-field `cron_expr`) with a `ConcurrencyPolicy` and full REST CRUD (`POST/GET/PUT/DELETE /cron-dags`), run by a dedicated Scheduler process — see the cron scheduling section of [the Celery comparison](celery-comparison.md#11-scheduling-and-periodic-tasks) for the same mechanism in more depth.
+**Jobbers:** Cron-scheduled DAGs (`CronDAGEntry`, standard 5-field `cron_expr`) with a `ConcurrencyPolicy` and full REST CRUD (`POST/GET/PUT/DELETE /cron-dags`), run by a dedicated Scheduler process — see the cron scheduling section of [the Celery comparison](2026-03-29-celery-comparison.md#11-scheduling-and-periodic-tasks) for the same mechanism in more depth.
 
 **Verdict:** Jobbers wins on both cron expressiveness (standard cron syntax vs arq's field-based `cron()` calls, vs nothing built into Dramatiq) and on live manageability (REST CRUD vs code-defined schedules requiring redeploys in both alternatives) — and it's the only one of the three where a cron entry can dispatch a whole DAG rather than a single job.
 
@@ -215,7 +215,7 @@ Four backoff strategies (`CONSTANT`, `LINEAR`, `EXPONENTIAL`, `EXPONENTIAL_JITTE
 
 **arq:** Redis only, no alternative broker.
 
-**Jobbers:** Redis-only queue transport, but task state, DLQ, scheduler, cron scheduler, and routing config are each independently selectable between Redis, Redis Stack, and SQL — including all-SQL/zero-Redis or all-Redis/zero-SQL deployments (see the broker/backend section of [the Celery comparison](celery-comparison.md#10-broker-and-backend-flexibility)).
+**Jobbers:** Redis-only queue transport, but task state, DLQ, scheduler, cron scheduler, and routing config are each independently selectable between Redis, Redis Stack, and SQL — including all-SQL/zero-Redis or all-Redis/zero-SQL deployments (see the broker/backend section of [the Celery comparison](2026-03-29-celery-comparison.md#10-broker-and-backend-flexibility)).
 
 **Verdict:** Dramatiq wins on transport choice (RabbitMQ is a genuinely more durable option than anything Redis-based offers). arq and Jobbers share the same Redis-only queue transport; Jobbers is well ahead of both on storage-layer flexibility for everything besides the queue itself.
 

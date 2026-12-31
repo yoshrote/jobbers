@@ -1,7 +1,7 @@
 """
 Crash-point sweep: kill the worker at every store call of a DAG run, then recover.
 
-See "Testing lessons" in .claude/plans/consistency-and-races.md. For each scenario, a clean run first
+See "Testing lessons" in .claude/plans/2026-09-29-consistency-and-races.md. For each scenario, a clean run first
 counts the store calls the worker makes (M). Then, for every N in 1..M, a fresh run of the
 same scenario is processed with the worker "killed" at its Nth store call: that call and
 every later one raise ``_Killed``, a ``BaseException`` nothing in jobbers catches, so no

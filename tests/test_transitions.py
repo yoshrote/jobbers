@@ -1,7 +1,7 @@
 """
 The status-transition rules: ``ALLOWED_TRANSITIONS`` and the single write path through it.
 
-See .claude/plans/consistency-and-races.md (the race classes). Every status change goes through
+See .claude/plans/2026-09-29-consistency-and-races.md (the race classes). Every status change goes through
 ``StateManager.transition``, a compare-and-set on the stored status. These tests pin the
 table, so a new transition is a deliberate change, and check that nothing in the package
 writes a task record any other way outside a short allowlist.

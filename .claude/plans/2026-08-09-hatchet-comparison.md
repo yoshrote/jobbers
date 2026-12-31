@@ -8,7 +8,7 @@ This document compares Jobbers and [Hatchet](https://hatchet.run/) across the di
 
 **Hatchet** aims to be "one platform" for background tasks, AI-agent orchestration, and durable workflows, so a team doesn't need Celery for jobs, Airflow for pipelines, and Temporal for durable orchestration as three separate systems. It offers three usage modes on the same engine: a plain task queue, DAG-based workflows (parent/child steps with typed inputs/outputs), and durable tasks (Temporal-style replay-based durability for a specific task, via `@hatchet.durable_task`). PostgreSQL is the source of truth for workflow definitions and execution state; RabbitMQ is optional and only recommended once you outgrow Postgres-only throughput.
 
-**Jobbers** is also Redis/SQL-based and also supports DAG composition, but it doesn't attempt Hatchet's third mode — there is no replay-based durable-task primitive in Jobbers, only explicit stored task state (the same distinction drawn in [the Temporal comparison](temporal-comparison.md)). Jobbers' DAGs are Mermaid-serialized graphs rather than typed parent/child Python classes, and its scope stays fixed at "task queue with DAG composition," not an umbrella platform for agent orchestration.
+**Jobbers** is also Redis/SQL-based and also supports DAG composition, but it doesn't attempt Hatchet's third mode — there is no replay-based durable-task primitive in Jobbers, only explicit stored task state (the same distinction drawn in [the Temporal comparison](2026-06-12-temporal-comparison.md)). Jobbers' DAGs are Mermaid-serialized graphs rather than typed parent/child Python classes, and its scope stays fixed at "task queue with DAG composition," not an umbrella platform for agent orchestration.
 
 **Verdict:** Hatchet is broader in ambition — it wants to replace three different tools with one. That breadth is valuable if your organization genuinely needs all three modes (simple jobs, DAGs, and durable-replay workflows) and would rather standardize on one engine than run separate systems. If you only need a task queue with DAG composition and don't need Temporal-style indefinite-suspension durability, Jobbers covers that narrower scope with less to operate (no Postgres-as-execution-log requirement, no RabbitMQ scaling story to plan for).
 
@@ -103,7 +103,7 @@ Four backoff strategies including `EXPONENTIAL_JITTER`.
 
 **Hatchet:** DAGs are Python classes/functions with declared parent/child relationships and typed inputs/outputs flowing between steps — automatic parallelism between independent steps, branching, and "or groups" for expressing complex wait conditions, all rendered as a graph in the Hatchet dashboard. Child workflows can be spawned dynamically at runtime (Hatchet's equivalent of Jobbers' `DynamicFanOut`).
 
-**Jobbers:** `DAGNode` graphs (chain/fan-out/fan-in), `DynamicFanOut` for runtime-determined fan-out, `on_error` callbacks — defined either as Python objects or directly as Mermaid text submitted via `POST /submit-dag`. The Mermaid format is the standout difference: a Jobbers DAG is plain text that renders natively in GitHub, VS Code, and any Mermaid-aware tool, and round-trips through the API (`dag_diagram` field) — see [docs/dag-composition.md](dag-composition.md).
+**Jobbers:** `DAGNode` graphs (chain/fan-out/fan-in), `DynamicFanOut` for runtime-determined fan-out, `on_error` callbacks — defined either as Python objects or directly as Mermaid text submitted via `POST /submit-dag`. The Mermaid format is the standout difference: a Jobbers DAG is plain text that renders natively in GitHub, VS Code, and any Mermaid-aware tool, and round-trips through the API (`dag_diagram` field) — see [docs/dag-composition.md](../../docs/dag-composition.md).
 
 **Verdict:** Close. Hatchet's typed input/output flow between steps (backed by Pydantic models) is more strongly typed than Jobbers' `parent_results()`/`FromParent` injection, and its dashboard graph view is a richer visual tool than a static Mermaid render. Jobbers' Mermaid-as-the-wire-format approach is more portable — a DAG definition that's also valid documentation, shareable outside any Hatchet-specific UI.
 
@@ -113,7 +113,7 @@ Four backoff strategies including `EXPONENTIAL_JITTER`.
 
 **Hatchet:** Multiple concurrency strategies settable per workflow — `GROUP_ROUND_ROBIN` (distribute across a key), `CANCEL_IN_PROGRESS` (cancel the currently-running instance for a key when a new one arrives), among others — plus static rate limits declared via the admin client and consumed per step. These are configured in code/API and take effect without redeploying workers, since the engine (not the worker process) enforces them.
 
-**Jobbers:** Queue `max_concurrent` and queue rate limits, both live-adjustable via `PUT /queues/{name}` with no worker restart, propagated through the `refresh_tag` + pub/sub mechanism (see [docs/resource-management.md](resource-management.md)).
+**Jobbers:** Queue `max_concurrent` and queue rate limits, both live-adjustable via `PUT /queues/{name}` with no worker restart, propagated through the `refresh_tag` + pub/sub mechanism (see [docs/resource-management.md](../../docs/resource-management.md)).
 
 **Verdict:** Comparable live-adjustability; different granularity. Hatchet's per-key concurrency strategies (round-robin across a dynamic key, cancel-in-progress) are more expressive than Jobbers' flat per-queue cap — useful if you need "one in-flight job per customer ID," which Jobbers has no direct primitive for beyond routing to per-tenant queues yourself.
 
@@ -123,7 +123,7 @@ Four backoff strategies including `EXPONENTIAL_JITTER`.
 
 **Hatchet:** Native cron scheduling and one-off scheduled runs, managed via SDK/API/dashboard, with the same durable-execution guarantees as any other workflow trigger.
 
-**Jobbers:** Cron-scheduled DAGs (`CronDAGEntry`, standard 5-field cron expressions) with `ConcurrencyPolicy` and full REST CRUD — see the cron section of [the Celery comparison](celery-comparison.md#11-scheduling-and-periodic-tasks) for the mechanism in depth.
+**Jobbers:** Cron-scheduled DAGs (`CronDAGEntry`, standard 5-field cron expressions) with `ConcurrencyPolicy` and full REST CRUD — see the cron section of [the Celery comparison](2026-03-29-celery-comparison.md#11-scheduling-and-periodic-tasks) for the mechanism in depth.
 
 **Verdict:** Roughly comparable — both support cron-driven workflow/DAG runs with runtime CRUD, no code deploy required for either.
 
@@ -133,7 +133,7 @@ Four backoff strategies including `EXPONENTIAL_JITTER`.
 
 **Hatchet:** Execution history is retained (up to a configured retention period) and browsable in the Hatchet dashboard — every task, retry, and state transition. OpenTelemetry tracing and Prometheus metrics are both supported natively, not bolted on. This is a materially more built-in observability story than Celery, Dramatiq, or arq have, and closer to what Jobbers offers.
 
-**Jobbers:** OpenTelemetry traces, metrics, and logs via OTLP with zero task-side instrumentation, plus a React admin UI for task/DLQ/queue inspection (see the metrics table in [CLAUDE.md](../CLAUDE.md)).
+**Jobbers:** OpenTelemetry traces, metrics, and logs via OTLP with zero task-side instrumentation, plus a React admin UI for task/DLQ/queue inspection (see the metrics table in [CLAUDE.md](../../CLAUDE.md)).
 
 **Verdict:** Close to a draw. Both ship OTEL and a dashboard out of the box — this is one of the few dimensions where Hatchet doesn't have a clear edge over Jobbers the way it does over Celery/Airflow/Dramatiq/arq. Hatchet's dashboard is purpose-built and actively developed by a company selling it as a product; Jobbers' React UI is functional but narrower in scope (task/queue/DLQ management, not a full execution-history browser).
 

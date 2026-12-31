@@ -476,7 +476,7 @@ A `DAGNode` graph describes a **single run**. You cannot make one cron run depen
 
 When using the mermaid syntax (`==>` / `--o`), nesting is supported — an arm task can itself be a dispatcher with its own `==>` / `--o` pair (see the mermaid spec for the nested example).  When using the programmatic `DynamicFanOut` API directly, an arm task function returns its own `DynamicFanOut`.  Either way the outer collector waits for the inner fan-out: each arm instance is finished only when nothing in it is still running or waiting to run, and the inner fan-out's collector counts as part of the outer arm.
 
-Deep/wide nesting can put thousands of tasks in a single DAG run. See the design record [dag-execution-and-failure.md](../.claude/plans/dag-execution-and-failure.md) ("Tracking a run") for how DAG-run completion tracking stays O(1) per task completion at that scale.
+Deep/wide nesting can put thousands of tasks in a single DAG run. See the design record [2026-09-29-dag-execution-and-failure.md](../.claude/plans/2026-09-29-dag-execution-and-failure.md) ("Tracking a run") for how DAG-run completion tracking stays O(1) per task completion at that scale.
 
 ### Static DAG Shape
 

@@ -101,7 +101,7 @@ Retried with `--max-connections 300` (or, in production, `REDIS_URL="...?max_con
 
 ### 4. Scale past the per-process ceiling with more worker processes
 
-A worker process runs one fetch loop, and Finding 1 puts the per-process ceiling on that loop's sequential round trips. Running more worker processes scales throughput linearly, with no code change and nothing shared between them, so it is the lever to use once one process is saturated. (The measurements behind this choice, including why concurrent fetch loops inside one process are not used, are in [.claude/plans/benchmark-experiments.md](../.claude/plans/benchmark-experiments.md).)
+A worker process runs one fetch loop, and Finding 1 puts the per-process ceiling on that loop's sequential round trips. Running more worker processes scales throughput linearly, with no code change and nothing shared between them, so it is the lever to use once one process is saturated. (The measurements behind this choice, including why concurrent fetch loops inside one process are not used, are in [.claude/plans/2026-08-15-benchmark-experiments.md](../.claude/plans/2026-08-15-benchmark-experiments.md).)
 
 ---
 

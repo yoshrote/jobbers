@@ -1,7 +1,7 @@
 """
 Post-processing spawns each thing once, whoever else is doing the same work; the heartbeat is a lease.
 
-See ``.claude/plans/consistency-and-races.md``. A first attempt the Cleaner
+See ``.claude/plans/2026-09-29-consistency-and-races.md``. A first attempt the Cleaner
 marked a frozen continuation can still be running beside the resume's redo, so two
 post-processings of one task can overlap. Run against real backends, because what is
 under test is the atomicity of each write.

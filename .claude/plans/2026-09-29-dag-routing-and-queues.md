@@ -9,8 +9,8 @@ Merged from `router-nodes.md`, `lane-routing-flat-lanes.md`, `lane-as-primitive.
 `router-failure-placeholder-design.md` and `mermaid-arm-subgraphs.md`. The originals are
 in git history: `git show 1554f90:.claude/plans/<name>.md`.
 
-Related: [dag-execution-and-failure.md](dag-execution-and-failure.md) for what happens
-at runtime once a DAG is running, and [consistency-and-races.md](consistency-and-races.md)
+Related: [2026-09-29-dag-execution-and-failure.md](2026-09-29-dag-execution-and-failure.md) for what happens
+at runtime once a DAG is running, and [2026-09-29-consistency-and-races.md](2026-09-29-consistency-and-races.md)
 for the storage guarantees underneath.
 
 ## Where things stand
@@ -214,7 +214,7 @@ fine.
 | Flat lanes: a `Lane` model, `/lanes` API, lane-scoped rate limits | Never built | Same indirection, same problems. |
 | Routers at the DAG root | Rejected 2026-12-28 | Saves one queue hop. Costs user code inside the Manager's submit request, a second failure model (no task to carry a placeholder, so a 400 instead of halt-and-resume), a cron exception or the Scheduler importing user code, and parser rules. Instead: **(A)** the submitter calls the router function itself and submits the chosen root, so that queue's rate limit applies, but not usable for cron; or **(B)** a first task whose job is to route, followed by an ordinary router, which works for cron but rate-limits only the first task. Both are in `docs/mermaid-dag-spec.md`. |
 | Router returns an edge label; `RouterBranch`; unlabeled `else` edge | Dropped 2026-12-28 | See "`RouteTo` was kept". |
-| Error callbacks (`-.->`, `on_error`, `merge(on_error=)`) | Removed 2026-12-28 | They fired for one outcome only, an exception in the task function: not stalls, drops, failures before the function ran or after it finished. Each attempt to make them a recovery mechanism added parser rules and runtime bookkeeping, and bugs. See [dag-execution-and-failure.md](dag-execution-and-failure.md). |
+| Error callbacks (`-.->`, `on_error`, `merge(on_error=)`) | Removed 2026-12-28 | They fired for one outcome only, an exception in the task function: not stalls, drops, failures before the function ran or after it finished. Each attempt to make them a recovery mechanism added parser rules and runtime bookkeeping, and bugs. See [2026-09-29-dag-execution-and-failure.md](2026-09-29-dag-execution-and-failure.md). |
 | Router fallback (`R -.-> D`), `degraded_callback`, `DagRunStatus.DEGRADED`, `router_fallbacks` | Removed 2026-12-28 | A router that wants a fallback returns its fallback candidate itself. |
 | `propagate_fan_in`, `delegate_fan_in` | Removed with arm scopes | Scopes track arms without moving obligations. |
 | `-->>` for dynamic fan-out | Replaced by `==>` | `==>` is a standard mermaid arrow; `-->>` is a parse error with a hint. |

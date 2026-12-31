@@ -10,8 +10,8 @@ Merged from `arm-instance-scopes.md`, `decision-nodes-review-fixes.md`,
 `dag-resume-design.md`, plus the runtime parts of `router-failure-placeholder-design.md`.
 The originals are in git history: `git show 1554f90:.claude/plans/<name>.md`.
 
-Related: [dag-routing-and-queues.md](dag-routing-and-queues.md) for routers and queues,
-and [consistency-and-races.md](consistency-and-races.md) for the transaction and race
+Related: [2026-09-29-dag-routing-and-queues.md](2026-09-29-dag-routing-and-queues.md) for routers and queues,
+and [2026-09-29-consistency-and-races.md](2026-09-29-consistency-and-races.md) for the transaction and race
 work this rests on.
 
 ## The direction: failure handling belongs to the task author
@@ -156,7 +156,7 @@ or DLQ resubmit redoes only the continuation and never calls the function again.
 - **The redo must be safe to run beside another attempt.** This started as a `redo` flag
   with an "already done?" check before each step. That was wrong, because a first attempt
   can still be running beside a resume's redo. It ended as one create-only spawn step, the
-  same for both; see [consistency-and-races.md](consistency-and-races.md).
+  same for both; see [2026-09-29-consistency-and-races.md](2026-09-29-consistency-and-races.md).
 - **A resume must not clear the scope mark of a task whose continuation is pending.** What
   it registered stays registered, and a redo that skips a done step does not mark it
   again, so its close would wrongly record it as an arm terminal. This is decided by
@@ -295,7 +295,7 @@ The Cleaner has three jobs, and DAGs were bolted onto a design built for single 
 
 - A task that hangs with no `max_heartbeat_interval` keeps its run `running` and unswept.
   A heartbeat interval is the documented remedy.
-- The two-router decline case in [dag-routing-and-queues.md](dag-routing-and-queues.md).
+- The two-router decline case in [2026-09-29-dag-routing-and-queues.md](2026-09-29-dag-routing-and-queues.md).
 - A single rate-limited root that is refused deletes the run's fan-in sets before raising;
   a crash in between leaves them behind. Rare, and it costs storage only.
 - A scheduler entry left by a saga-mode crash between a cancel's commit and its removal

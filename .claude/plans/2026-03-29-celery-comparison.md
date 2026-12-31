@@ -1,6 +1,6 @@
 # Jobbers vs Celery: Feature Comparison
 
-This document provides a detailed comparison of Jobbers and Celery across the dimensions most relevant to production task queue deployments. It is intended as a deep-dive companion to the quick-reference table in the [README](../README.md).
+This document provides a detailed comparison of Jobbers and Celery across the dimensions most relevant to production task queue deployments. It is intended as a deep-dive companion to the quick-reference table in the [README](../../README.md).
 
 ---
 
@@ -166,7 +166,7 @@ Two DLQ implementations are available: `RedisDeadQueue` (plain Redis sorted set)
 
 **Celery:** Worker concurrency is set at startup (`-c N`). Per-task rate limiting is available (`rate_limit="10/m"`). Task routing to specific queues is supported via `task_routes`. Changing any of these requires redeploying workers.
 
-**Jobbers:** Four composable controls, all adjustable at runtime without worker restarts. For full details see [docs/resource-management.md](resource-management.md).
+**Jobbers:** Four composable controls, all adjustable at runtime without worker restarts. For full details see [docs/resource-management.md](../../docs/resource-management.md).
 
 | Control | Scope | Live update? |
 | --- | --- | --- |
@@ -204,7 +204,7 @@ result = chord(group(add.s(i, i) for i in range(10)))(sum_results.s())
 
 Also available: `starmap`, `chunks`, nested workflows.
 
-**Jobbers** provides a DAG API for describing task dependency graphs. Two approaches can be freely mixed. For full details and examples see [docs/dag-composition.md](dag-composition.md).
+**Jobbers** provides a DAG API for describing task dependency graphs. Two approaches can be freely mixed. For full details and examples see [docs/dag-composition.md](../../docs/dag-composition.md).
 
 **Mermaid as the DAG format** — Jobbers uses standard [Mermaid](https://mermaid.js.org/) `flowchart TD` diagrams as the serialisation format for all DAGs. This means DAGs can be defined as plain text, submitted via the API, and rendered natively in GitHub, VS Code, Obsidian, and any Mermaid-compatible tool without additional tooling. The API accepts Mermaid text as input and returns it as output — including in task status responses.
 
@@ -435,7 +435,7 @@ Cron entries are managed at runtime via a full REST API — no code deploy or Re
 
 The DAG is specified as a Mermaid flowchart, so the same diagram that renders in a GitHub comment is the exact payload you `POST` to the API. Celery Beat stores schedules in Python config or a database backend; Jobbers stores them via the configured `CRON_DAG_SCHEDULER_BACKEND` (`redis`, `sql`, or read-only `static`) and exposes them through the same FastAPI server used for all other task management.
 
-The full pattern is described in [docs/dag-composition.md](dag-composition.md) and [docs/interacting-with-tasks.md](interacting-with-tasks.md).
+The full pattern is described in [docs/dag-composition.md](../../docs/dag-composition.md) and [docs/interacting-with-tasks.md](../../docs/interacting-with-tasks.md).
 
 **Verdict:** Jobbers edges ahead for cron-scheduled DAG workloads. It matches Celery Beat for runtime-modifiable schedules and exceeds it by integrating scheduling directly with the DAG model, configurable concurrency policy, and Mermaid-format definitions. Standard cron step syntax (`*/5 * * * *`) covers virtually all "every N minutes/hours" use cases. The only remaining gap is sub-minute intervals: Celery Beat's `schedule=30.0` has no cron equivalent.
 

@@ -8,7 +8,7 @@ Jobbers has no concept of a *worker's* liveness, only a *task's*. A worker proce
 whose event loop is wedged — a blocking, non-yielding call in task code, a deadlock, a
 runaway sync dependency — currently looks the same to the rest of the system as a
 worker that's simply idle between tasks: nothing is watching it at all. The only
-existing signal, per-task heartbeat ([consistency-and-races.md](consistency-and-races.md), "Claims, leases and the Cleaner"
+existing signal, per-task heartbeat ([2026-09-29-consistency-and-races.md](2026-09-29-consistency-and-races.md), "Claims, leases and the Cleaner"
 covers this mechanism in depth), only exists while a task happens to be running and
 only catches that *one task*, not the process as a whole. A worker with no task
 assigned right now, or one whose currently-running task type has no
@@ -31,7 +31,7 @@ process or restarts a machine.
 - No hostname/pid/worker-id is generated, stored, or exchanged anywhere. Grepping
   `jobbers/` for `worker_id`, `hostname`, `os.getpid`, `socket.gethostname` returns
   nothing outside this proposal.
-- Per-task heartbeats (`Task.heartbeat_at`, [consistency-and-races.md](consistency-and-races.md)
+- Per-task heartbeats (`Task.heartbeat_at`, [2026-09-29-consistency-and-races.md](2026-09-29-consistency-and-races.md)
   §2) are the closest existing thing, but are scoped to one task's execution and
   require the task author to call `task.heartbeat()` — a worker between tasks, or
   running a task type with no configured `max_heartbeat_interval`, produces no
@@ -154,7 +154,7 @@ cancellation listener, just one more entry in the same start/stop sequence.
 genuinely wedged loop (a task blocking the loop with non-yielding sync work, a
 deadlock) stops this heartbeat too — which is exactly the failure mode an operator
 needs paged for. This is intentionally complementary to, not a replacement for, the
-per-task heartbeat in [consistency-and-races.md](consistency-and-races.md): a worker that's alive
+per-task heartbeat in [2026-09-29-consistency-and-races.md](2026-09-29-consistency-and-races.md): a worker that's alive
 and responsive but running a task that itself never calls `task.heartbeat()` is a
 per-task concern (that design's problem to catch), not a worker-liveness one.
 
@@ -232,10 +232,10 @@ read-only, matching the detect-and-alert (not remediate) scope.
   worker that's actually shutting down cleanly — cosmetic, not incorrect, and no
   different in kind from any other heartbeat-based staleness check's inherent
   detection-window slop (this is the same class of imprecision
-  `docs/airflow-comparison.md` §12 already calls out for task-level stale detection:
+  `2026-08-09-airflow-comparison.md` §12 already calls out for task-level stale detection:
   "detection window is `max_heartbeat_interval` + Cleaner poll interval").
 - **Two Cleaner replicas racing the same sweep.** Same non-issue as the equivalent
-  case in [consistency-and-races.md](consistency-and-races.md), "Claims, leases and the Cleaner" — `mark_worker_unresponsive` is
+  case in [2026-09-29-consistency-and-races.md](2026-09-29-consistency-and-races.md), "Claims, leases and the Cleaner" — `mark_worker_unresponsive` is
   idempotent, and firing `worker_stall_detected` twice for the same worker in the same
   poll window is a metrics-dedup concern for the alerting rule, not a correctness bug
   here.
@@ -261,7 +261,7 @@ read-only, matching the detect-and-alert (not remediate) scope.
 ## 7. Explicitly out of scope (flagged as follow-ups)
 
 1. **Stamping `worker_id` onto `Task` records**, so a stale *task*
-   ([consistency-and-races.md](consistency-and-races.md)) can be correlated with a stalled
+   ([2026-09-29-consistency-and-races.md](2026-09-29-consistency-and-races.md)) can be correlated with a stalled
    *worker* ("this task went stale because its worker died," vs. "its worker is fine,
    the task itself just hung"). Would let an operator jump straight from a stale task
    to the worker registry entry that (dis)confirms the worker is also down. Not

@@ -12,7 +12,7 @@ Merged from `state-transition-refactor.md`, `idempotent-spawn-and-heartbeat-leas
 conversation. The originals are in git history:
 `git show 1554f90:.claude/plans/<name>.md`.
 
-Related: [dag-execution-and-failure.md](dag-execution-and-failure.md) for the DAG
+Related: [2026-09-29-dag-execution-and-failure.md](2026-09-29-dag-execution-and-failure.md) for the DAG
 behaviour these guarantees serve.
 
 ## The race classes, and what removed each

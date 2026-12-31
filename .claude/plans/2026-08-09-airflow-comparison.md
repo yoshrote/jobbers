@@ -90,7 +90,7 @@ etl()
 
 Fan-out/fan-in, branching (`BranchPythonOperator`), and trigger rules (`all_success`, `one_failed`, `none_failed`, `all_done`, etc. — a richer set than a single `on_error` hook) are all first-class. Dynamic task mapping (`task.expand()`, since 2.3) generates a variable number of task instances at runtime from a list — Airflow's equivalent of runtime fan-out.
 
-**Jobbers** provides an explicit graph API (`DAGNode`, `.then()`, `.merge()`, `DynamicFanOut`) serialized as Mermaid flowcharts — see [docs/dag-composition.md](dag-composition.md). The graph is data, not code: it can be submitted directly as a Mermaid diagram via `POST /submit-dag`, rendered natively in GitHub/VS Code, and round-tripped through the API (`dag_diagram` in task status responses).
+**Jobbers** provides an explicit graph API (`DAGNode`, `.then()`, `.merge()`, `DynamicFanOut`) serialized as Mermaid flowcharts — see [docs/dag-composition.md](../../docs/dag-composition.md). The graph is data, not code: it can be submitted directly as a Mermaid diagram via `POST /submit-dag`, rendered natively in GitHub/VS Code, and round-tripped through the API (`dag_diagram` in task status responses).
 
 ```python
 from jobbers.models.dag import DAGNode
@@ -216,7 +216,7 @@ Jobbers also has a DAG-run-level analog to "clear and re-run" that sits alongsid
 
 Which Celery queues a given **worker** listens to is set at worker startup (`celery worker -Q queue1,queue2`) — like plain Celery, reassigning a worker to different queues requires a restart. Pools, however, are Airflow's own concept and are fully dynamic.
 
-**Jobbers:** Four composable controls, all adjustable at runtime without worker restarts (see [docs/resource-management.md](resource-management.md)):
+**Jobbers:** Four composable controls, all adjustable at runtime without worker restarts (see [docs/resource-management.md](../../docs/resource-management.md)):
 
 | Control | Scope | Live update? |
 | --- | --- | --- |
@@ -233,7 +233,7 @@ Which Celery queues a given **worker** listens to is set at worker startup (`cel
 
 **Airflow:** The Web UI is extensive — Grid view (run/task-instance history), Graph view (DAG structure), Gantt chart (timing), and per-task-instance logs, all backed by the metadata DB. StatsD metrics have long been supported for scheduler/executor/task metrics (heartbeats, queue sizes, duration histograms); native OpenTelemetry trace export was added in later 2.x releases but requires explicit configuration, not on by default. There is no equivalent to Jobbers' single OTLP pipeline covering traces, metrics, and logs together out of the box.
 
-**Jobbers:** OpenTelemetry traces, metrics, and logs are emitted via OTLP with no task-side instrumentation required — `tasks_processed`, `task_execution_time`, `tasks_dead_lettered`, `time_in_queue`, `refresh_lag_ms`, and others (see the metrics table in [CLAUDE.md](../CLAUDE.md)). A React admin UI provides live task/DLQ/queue inspection.
+**Jobbers:** OpenTelemetry traces, metrics, and logs are emitted via OTLP with no task-side instrumentation required — `tasks_processed`, `task_execution_time`, `tasks_dead_lettered`, `time_in_queue`, `refresh_lag_ms`, and others (see the metrics table in [CLAUDE.md](../../CLAUDE.md)). A React admin UI provides live task/DLQ/queue inspection.
 
 **Verdict:** Different strengths. Airflow's Web UI is unmatched for visualizing a specific DAG's structure and historical run pattern over time (Grid/Gantt views have no Jobbers equivalent). Jobbers' OTEL-first design gets full traces+metrics+logs into an existing observability stack (Grafana, OpenObserve, Datadog, etc.) with zero extra wiring, where Airflow needs StatsD/OTEL configuration to reach the same place.
 
