@@ -26,7 +26,7 @@ Leave out the day if only the month is known.
 | [2026-09-29-dag-execution-and-failure.md](2026-09-29-dag-execution-and-failure.md) | Failure handling as the task author's job; run tracking, arm-instance scopes and per-task outcomes; continuation failures and frozen continuations; cancellation; resume and DLQ resubmit; retention and the Cleaner's sweeps |
 | [2026-09-29-consistency-and-races.md](2026-09-29-consistency-and-races.md) | The race classes the reviews kept finding and the structure that removed each; atomic and saga modes; claims and the heartbeat lease; Redis, SQL and SQLite lessons; performance and testing lessons; the review history |
 | [2026-08-15-benchmark-experiments.md](2026-08-15-benchmark-experiments.md) | Why a worker runs one fetch loop: the parallel fetch loop measurements on Redis and SQL, and the per-role pub/sub hazard they surfaced |
-| [applications-design.md](applications-design.md) | Jobbers applications: packaging tasks and routers (with settings, migrations for their own state, hooks) for DAG authors; why apps define no queues (§13) |
+| [2026-12-05-applications-design.md](2026-12-05-applications-design.md) | Jobbers applications: packaging tasks and routers (with settings, migrations for their own state, hooks) for DAG authors; why apps define no queues (§13) |
 | [2026-08-09-worker-stall-detection-design.md](2026-08-09-worker-stall-detection-design.md) | Proposal, not built: detecting a wedged worker process rather than a task |
 
 ## Comparisons with other frameworks
