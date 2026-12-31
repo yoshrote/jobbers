@@ -1,10 +1,8 @@
-import mermaid from 'mermaid'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { fillSampleDag, getAllQueues, getApp } from '../api/client'
 import MigrationStatusBadge from '../components/MigrationStatusBadge'
-
-mermaid.initialize({ startOnLoad: false, theme: 'default' })
+import mermaid from '../utils/mermaid'
 
 let renderCount = 0
 

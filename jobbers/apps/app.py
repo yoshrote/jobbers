@@ -304,7 +304,7 @@ class JobbersApp:
         Takes the same arguments as ``@register_router`` and has the same rules: a router
         is a plain ``def`` that does no I/O, and returns one of its node's candidates, a
         :class:`~jobbers.models.router.RouteTo` selector, or ``None``. A DAG names it by its
-        namespaced name in a rhombus node: ``R{email.pick_provider@1}``. The function is
+        namespaced name in a rhombus node: ``R{"email.pick_provider@1"}``. The function is
         returned unchanged, so it can still be called directly in tests.
         """
         if not isinstance(name, str) or not _TASK_NAME_RE.match(name):

@@ -1,9 +1,7 @@
-import mermaid from 'mermaid'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { submitDag } from '../api/client'
-
-mermaid.initialize({ startOnLoad: false, theme: 'default' })
+import mermaid from '../utils/mermaid'
 
 const PLACEHOLDER = `flowchart TD
     A["echo_task(value=hello)"]
