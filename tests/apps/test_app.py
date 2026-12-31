@@ -395,10 +395,10 @@ def test_bare_hooks_skip_migrate_and_named_ones_run_there() -> None:
 
 _PICK_DAG = """
 flowchart TD
-    start((start)) -->|default| A[email.fast@1]
-    A --> R{email.pick@1}
-    R -->|default| F[email.fast@1]
-    R -->|default| S[email.slow@1]
+    start((start)) -->|default| A["email.fast@1"]
+    A --> R{"email.pick@1"}
+    R -->|default| F["email.fast@1"]
+    R -->|default| S["email.slow@1"]
 """
 
 
@@ -421,6 +421,16 @@ def test_a_sample_dag_that_does_not_parse_is_refused_at_declaration() -> None:
         JobbersApp(name="email", version="1.0", sample_dags={"broken": "flowchart TD\n    A -.-> B"})
 
 
+@pytest.mark.parametrize("node", ["A[email.fast@1]", "A['email.fast@1']", "A{email.pick@1}"])
+def test_a_sample_dag_mermaid_cannot_draw_is_refused_at_declaration(node: str) -> None:
+    dag = "flowchart TD\n    s((s)) -->|default| P[t]\n    P --> " + node + "\n"
+    if node.startswith("A{"):  # a router needs a candidate
+        dag += '    A --> F["email.fast@1"]\n'
+    with pytest.raises(AppDefinitionError, match="sample DAG 'plain' cannot be drawn") as exc:
+        JobbersApp(name="email", version="1.0", sample_dags={"plain": dag})
+    assert str(exc.value).endswith(f": {node}")
+
+
 @pytest.mark.parametrize("name", ["Has-Dash", "", "1st"])
 def test_a_sample_dag_name_must_be_an_identifier(name: str) -> None:
     with pytest.raises(AppDefinitionError, match="invalid sample DAG name"):
@@ -435,7 +445,7 @@ def test_a_sample_dag_using_the_apps_own_tasks_and_routers_installs() -> None:
 
 
 def test_a_sample_dag_naming_an_unknown_task_installs_nothing() -> None:
-    dag = "flowchart TD\n    start((start)) -->|default| A[email.fast@1]\n    A --> B[email.missing@2]\n"
+    dag = 'flowchart TD\n    start((start)) -->|default| A["email.fast@1"]\n    A --> B["email.missing@2"]\n'
     app = JobbersApp(name="email", version="1.0", sample_dags={"bad": dag})
     _routing_app_tasks(app)
     with pytest.raises(AppDefinitionError, match=r"sample DAG 'bad' names task email\.missing@2"):
@@ -452,7 +462,7 @@ def test_a_sample_dag_may_not_rely_on_a_task_from_an_app_it_does_not_require() -
         pass
 
     other.install()
-    dag = "flowchart TD\n    start((start)) -->|default| E[csv.export@1]\n    E --> S[email.fast@1]\n"
+    dag = 'flowchart TD\n    start((start)) -->|default| E["csv.export@1"]\n    E --> S["email.fast@1"]\n'
     loose = JobbersApp(name="email", version="1.0", sample_dags={"demo": dag})
     _routing_app_tasks(loose)
     with pytest.raises(AppDefinitionError, match=r"names task csv\.export@1"):
@@ -467,10 +477,10 @@ def test_a_sample_dag_may_not_rely_on_a_task_from_an_app_it_does_not_require() -
 
 _QUEUES_DAG = """
 flowchart TD
-    start((start)) -->|quick| A[email.fast@1]
+    start((start)) -->|quick| A["email.fast@1"]
     A --> R{"email.pick@1(slow_queue=$slow)"}
-    R -->|quick| F[email.fast@1]
-    R -->|slow| S[email.slow@1]
+    R -->|quick| F["email.fast@1"]
+    R -->|slow| S["email.slow@1"]
 """
 
 
