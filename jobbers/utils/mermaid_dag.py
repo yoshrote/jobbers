@@ -551,6 +551,25 @@ def _lex_mermaid(text: str) -> LexedDiagram:
     return LexedDiagram(node_labels, router_labels, success_edges, fanout_edges, fanin_edges, start_ids)
 
 
+def undrawable_nodes(text: str) -> list[str]:
+    """
+    Return the nodes in *text*, as written, whose label has an ``@`` outside double quotes.
+
+    This parser reads such a label, but mermaid takes the ``@`` for its own syntax and
+    cannot draw the diagram: ``S[send@1]`` and ``S['send@1']`` fail, ``S["send@1"]`` works.
+    """
+    found: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if _SKIP_LINE_RE.match(line):
+            continue
+        # Task nodes come out before routers are looked for, as in _lex_mermaid.
+        for pattern in (_NODE_RE, _ROUTER_NODE_RE):
+            found += [m.group(0) for m in pattern.finditer(line) if "@" in (m.group(3) or m.group(4) or "")]
+            line = pattern.sub(lambda m: m.group(1), line)
+    return found
+
+
 def _take_start_edges(lexed: LexedDiagram) -> dict[str, str]:
     """
     Remove start markers and their edges from *lexed*; return root id -> queue they set.

@@ -260,7 +260,7 @@ async def test_lifespan_closes_db_when_app_startup_fails() -> None:
 async def test_detail_lists_sample_dags(migrator) -> None:
     from jobbers.apps import SampleDag
 
-    dag = "flowchart TD\n    start((start)) -->|mail| S[mail.send@1]\n"
+    dag = 'flowchart TD\n    start((start)) -->|mail| S["mail.send@1"]\n'
     app = JobbersApp(
         name="mail", version="1.0", sample_dags={"just_send": SampleDag("x", dag, "Send one email")}
     )
@@ -285,7 +285,9 @@ async def test_detail_lists_sample_dags(migrator) -> None:
 def _queue_template_app() -> JobbersApp:
     from jobbers.apps import SampleDag, SampleQueue
 
-    dag = 'flowchart TD\n    s((s)) -->|mail| A["mail.send@1(then=$bulk)"]\n    A -->|bulk| B[mail.send@1]\n'
+    dag = (
+        'flowchart TD\n    s((s)) -->|mail| A["mail.send@1(then=$bulk)"]\n    A -->|bulk| B["mail.send@1"]\n'
+    )
     bulk = SampleQueue("Slow batches", max_concurrent=2)
     app = JobbersApp(
         name="mail", version="1.0", sample_dags={"two": SampleDag("two", dag, queues={"bulk": bulk})}
