@@ -271,5 +271,58 @@ async def test_detail_lists_sample_dags(migrator) -> None:
 
     _install(app)
     body = (await _get("/apps/mail")).json()
-    assert body["sample_dags"] == [{"name": "just_send", "description": "Send one email", "diagram": dag}]
+    assert body["sample_dags"] == [
+        {
+            "name": "just_send",
+            "description": "Send one email",
+            "diagram": dag,
+            "queues": [{"name": "mail", "purpose": "", "suggested_config": None}],
+        }
+    ]
     assert "sample_dags" not in (await _get("/apps")).json()[0]
+
+
+def _queue_template_app() -> JobbersApp:
+    from jobbers.apps import SampleDag, SampleQueue
+
+    dag = 'flowchart TD\n    s((s)) -->|mail| A["mail.send@1(then=$bulk)"]\n    A -->|bulk| B[mail.send@1]\n'
+    bulk = SampleQueue("Slow batches", max_concurrent=2)
+    app = JobbersApp(
+        name="mail", version="1.0", sample_dags={"two": SampleDag("two", dag, queues={"bulk": bulk})}
+    )
+
+    @app.task(name="send", version=1)
+    async def send(then: str = "") -> None:  # pragma: no cover
+        pass
+
+    return app
+
+
+async def _fill(path: str, queues: dict[str, str]):
+    async with AsyncClient(transport=ASGITransport(app=api), base_url="http://test") as client:
+        return await client.post(path, json={"queues": queues})
+
+
+@pytest.mark.asyncio
+async def test_detail_describes_a_samples_queues_and_fills_in_its_own_names(migrator) -> None:
+    _install(_queue_template_app())
+    (sample,) = (await _get("/apps/mail")).json()["sample_dags"]
+    assert "then=bulk)" in sample["diagram"]
+    mail, bulk = sample["queues"]
+    assert mail == {"name": "mail", "purpose": "", "suggested_config": None}
+    assert (bulk["name"], bulk["purpose"]) == ("bulk", "Slow batches")
+    assert bulk["suggested_config"]["max_concurrent"] == 2
+
+
+@pytest.mark.asyncio
+async def test_fill_sample_dag(migrator) -> None:
+    _install(_queue_template_app())
+    filled = await _fill("/apps/mail/sample-dags/two/fill", {"bulk": "night"})
+    assert filled.status_code == 200
+    assert "then=night)" in filled.json()["diagram"]
+    assert "-->|night| B" in filled.json()["diagram"]
+
+    bad = await _fill("/apps/mail/sample-dags/two/fill", {"nope": "night"})
+    assert (bad.status_code, bad.json()["detail"]) == (400, "The diagram has no queue to replace named nope")
+    assert (await _fill("/apps/mail/sample-dags/none/fill", {})).status_code == 404
+    assert (await _fill("/apps/other/sample-dags/two/fill", {})).status_code == 404

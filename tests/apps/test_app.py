@@ -465,6 +465,53 @@ def test_a_sample_dag_may_not_rely_on_a_task_from_an_app_it_does_not_require() -
     strict.install()
 
 
+_QUEUES_DAG = """
+flowchart TD
+    start((start)) -->|quick| A[email.fast@1]
+    A --> R{"email.pick@1(slow_queue=$slow)"}
+    R -->|quick| F[email.fast@1]
+    R -->|slow| S[email.slow@1]
+"""
+
+
+def _queues_app(diagram: str = _QUEUES_DAG, **queues: object) -> JobbersApp:
+    from jobbers.apps import SampleDag, SampleQueue
+
+    described = queues or {"slow": SampleQueue("Big sends", max_concurrent=2)}
+    return JobbersApp(
+        name="email", version="1.0", sample_dags={"pick": SampleDag("pick", diagram, queues=described)}
+    )
+
+
+def test_a_sample_dag_fills_in_the_queues_it_describes() -> None:
+    (sample,) = _queues_app().sample_dags
+    assert sample.queue_names() == ["quick", "slow"]
+    assert "slow_queue=slow)" in sample.fill()
+    filled = sample.fill({"slow": "night"})
+    assert "slow_queue=night)" in filled
+    assert "R -->|night| S" in filled
+
+
+def test_a_sample_queue_suggests_a_whole_queue_config() -> None:
+    (sample,) = _queues_app().sample_dags
+    config = sample.queues["slow"].suggested_config("slow")
+    assert (config.name, config.max_concurrent, config.is_rate_limited()) == ("slow", 2, False)
+
+
+def test_a_sample_dag_whose_queues_do_not_match_its_diagram_is_refused() -> None:
+    from jobbers.apps import SampleQueue
+
+    slow = SampleQueue("Big sends")
+    with pytest.raises(AppDefinitionError, match="could not replace: extra"):
+        _queues_app(slow=slow, extra=slow)
+    with pytest.raises(AppDefinitionError, match=r"does not describe: \$slwo"):
+        _queues_app(_QUEUES_DAG.replace("$slow", "$slwo"))
+    with pytest.raises(AppDefinitionError, match="must be described by a SampleQueue"):
+        _queues_app(slow="Big sends")
+    with pytest.raises(AppDefinitionError, match="'slow' suggests an invalid config"):
+        _queues_app(slow=SampleQueue("Big sends", rate_numerator=5))
+
+
 def _routing_app_tasks(app: JobbersApp) -> None:
     @app.task(name="fast", version=1)
     async def fast() -> None:  # pragma: no cover

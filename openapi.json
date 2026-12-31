@@ -77,6 +77,74 @@
         }
       }
     },
+    "/apps/{name}/sample-dags/{sample_name}/fill": {
+      "post": {
+        "tags": [
+          "apps"
+        ],
+        "summary": "Fill Sample Dag",
+        "description": "Return a sample DAG with the caller's queues filled in. Submits and creates nothing.\n\nWhether the queues exist is checked when the diagram is submitted.",
+        "operationId": "fill_sample_dag_apps__name__sample_dags__sample_name__fill_post",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          },
+          {
+            "name": "sample_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sample Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FillSampleDagRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilledSampleDag"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The diagram has no such queue, or does not work with the chosen ones"
+          },
+          "404": {
+            "description": "No such app is loaded, or it has no such sample DAG"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/": {
       "get": {
         "summary": "Read Root",
@@ -2170,16 +2238,58 @@
           "diagram": {
             "type": "string",
             "title": "Diagram",
-            "description": "Mermaid flowchart. Its edge labels name example queues; replace them with your own to run it."
+            "description": "Mermaid flowchart, with the sample's own queue names filled in. Fill in yours to run it."
+          },
+          "queues": {
+            "items": {
+              "$ref": "#/components/schemas/AppSampleQueueInfo"
+            },
+            "type": "array",
+            "title": "Queues",
+            "description": "The queues you can choose your own for, in diagram order. An unlabelled edge means 'default'."
           }
         },
         "type": "object",
         "required": [
           "name",
-          "diagram"
+          "diagram",
+          "queues"
         ],
         "title": "AppSampleDagInfo",
-        "description": "An example DAG the app ships. Documentation only: Jobbers never submits it."
+        "description": "An example DAG the app ships. Jobbers never submits it."
+      },
+      "AppSampleQueueInfo": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "The queue's name in the sample."
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "description": "What the app's author says it is for; empty if undescribed."
+          },
+          "suggested_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueueConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The config the author suggests for it; null if undescribed. No queue is created from it."
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "purpose",
+          "suggested_config"
+        ],
+        "title": "AppSampleQueueInfo",
+        "description": "A queue a sample DAG uses, for its user to replace with one of their own."
       },
       "AppSettingInfo": {
         "properties": {
@@ -2523,6 +2633,35 @@
         "type": "object",
         "title": "DLQResubmitRequest",
         "description": "Filter criteria for bulk resubmission from the dead letter queue.\n\nProvide either `task_ids` for an explicit list, or one or more of `queue`,\n`task_name`, and `task_version` to select by filter. At least one field\nmust be set to prevent accidentally resubmitting the entire queue."
+      },
+      "FillSampleDagRequest": {
+        "properties": {
+          "queues": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Queues",
+            "description": "Sample queue name to the queue to use for it. One left out keeps its sample name."
+          }
+        },
+        "type": "object",
+        "title": "FillSampleDagRequest",
+        "description": "The queues to use in a sample DAG."
+      },
+      "FilledSampleDag": {
+        "properties": {
+          "diagram": {
+            "type": "string",
+            "title": "Diagram"
+          }
+        },
+        "type": "object",
+        "required": [
+          "diagram"
+        ],
+        "title": "FilledSampleDag",
+        "description": "A sample DAG ready for ``POST /submit-dag`` or ``POST /cron-dags``."
       },
       "HTTPValidationError": {
         "properties": {
