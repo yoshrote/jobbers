@@ -5,7 +5,7 @@ A template is an ordinary mermaid diagram. Its queues are the ``|labels|`` on it
 and a task or router parameter names one with a ``$``:
 
     P --> R{"sms.pick_provider@1(bulk_queue=$sms_bulk)"}
-    R -->|sms_bulk| B[sms.send@1]
+    R -->|sms_bulk| B["sms.send@1"]
 
 ``fill_queues`` renames a queue in both places at once, so a router that selects by queue
 keeps matching its candidate. It reads the text with the parser's own patterns, and changes

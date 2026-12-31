@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { useLocation } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import {
   getAllQueues, getRoles, getRole,
   createQueue, getQueueConfig, updateQueue, deleteQueue,
@@ -25,6 +25,7 @@ function toForm(cfg) {
 export default function Queues() {
   // An app page's "Create it" link opens the new-queue form with the app's suggested config.
   const suggested = useLocation().state?.newQueue
+  const navigate = useNavigate()
   // ── data ──
   const [roles, setRoles]               = useState([])
   const [allQueueNames, setAllQueueNames] = useState([])
@@ -142,6 +143,12 @@ export default function Queues() {
     setQueueForm(emptyQueueForm)
   }
 
+  function closeQueueForm() {
+    setEditQueue(null)
+    // Done with the suggestion, so reloading or coming back does not open the form again.
+    if (suggested) navigate('.', { replace: true, state: null })
+  }
+
   async function handleSaveQueue() {
     setQueueError(null)
     const isNew = editQueue === ''
@@ -166,7 +173,7 @@ export default function Queues() {
     try {
       const res = isNew ? await createQueue(body) : await updateQueue(editQueue, body)
       setQueueNotice(res?.warning ?? null)
-      setEditQueue(null)
+      closeQueueForm()
       await loadAll()
     } catch (e) {
       setQueueError(e.message)
@@ -312,7 +319,7 @@ export default function Queues() {
               <button className="btn btn-primary btn-sm" onClick={handleSaveQueue}>
                 {editQueue === '' ? 'Create' : 'Save'}
               </button>
-              <button className="btn btn-secondary btn-sm" onClick={() => setEditQueue(null)}>Cancel</button>
+              <button className="btn btn-secondary btn-sm" onClick={closeQueueForm}>Cancel</button>
             </div>
           </div>
         )}

@@ -1,12 +1,10 @@
-import mermaid from 'mermaid'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { cancelDag, getDag, getDagResumeCheck, getTaskStatus, resumeDag } from '../api/client'
 import DagStatusBadge from '../components/DagStatusBadge'
 import StatusBadge from '../components/StatusBadge'
 import { VIEWS, buildPlan, mapTasks, renderView, runRootSpecs } from '../utils/dagViews'
-
-mermaid.initialize({ startOnLoad: false, theme: 'default' })
+import mermaid from '../utils/mermaid'
 
 const DAG_CANCELLABLE = new Set(['running', 'partial_failure', 'failed'])
 // Statuses where a run might have stuck (FAILED/STALLED/CANCELLED/DROPPED/CONTINUATION_FAILED) tasks to
