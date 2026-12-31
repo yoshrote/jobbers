@@ -586,3 +586,29 @@ A review of the rebuilt branch found ten issues; most shared four causes, each f
 - Smaller: one reserved-name check (`registry.check_not_reserved`) for tasks, routers and
   apps; `GET /apps/{name}` redacts `deploy_only` settings and the `migration_engine` URL as
   well as secrets; `tests/apps` uses the real Redis fixture instead of fakeredis.
+
+### 13.2 Sample DAGs, the email app and the read-only Apps page
+
+Built after the review fixes; the `csv` app (B2–B4), runtime settings (C1–C3) and
+app-mounted routes (C5) are not.
+
+- **Sample DAGs:** `JobbersApp(sample_dags={name: mermaid | SampleDag})`. Parsed when the
+  app is declared; at install, refused (before anything registers) if a diagram names a
+  task or router that is neither the app's own nor a `requires_apps` app's. Only those are
+  sure to be loaded beside it: a legacy task module loads after apps. Queues are not
+  checked. The walk over a DAG's names is now `jobbers.utils.dag_names`, shared with
+  `/submit-dag`, which used to have its own three walkers.
+- **`email` app (B1):** `jobbers/contrib/email`, entry point `email`, extra `jobbers[email]`
+  (aiosmtplib). As §8.1, with: `to` accepts a string or a list (a list in a mermaid label
+  needs base64); a recipients refusal where every code is 4xx (greylisting) retries rather
+  than failing; `local_hostname` and `message_id_domain` settings; caller headers may not
+  set the ones the task writes. Sample DAG `notify`. The made-up examples in
+  `docs/applications.md` that used `email` for things the real app lacks (a router, a
+  `jobbers-email` package) now use `sms`, so no doc implies a second `email` entry point.
+- **Apps page (C4, read-only part):** `Apps.jsx`, `AppDetail.jsx`, `MigrationStatusBadge`,
+  `getApps`/`getApp`. Sample DAGs render as diagrams with "Open in Submit DAG". Settings
+  show value, source, env var and flags; there is no settings form until runtime settings
+  exist. Tasks are listed, not linked: `SubmitTask` has no preselect yet.
+- **Found, not changed:** submit-time parameter validation (`Task.valid_task_params`)
+  skips missing parameters and any union containing a generic (`str | list[str]`), so
+  `email.send` with no `to` passes `/submit-task` and fails in the worker.

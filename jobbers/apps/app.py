@@ -45,6 +45,8 @@ RUNTIME_PROCESSES = PROCESS_NAMES - {"migrate"}
 Hook = Callable[[], Awaitable[None]]
 _HookT = TypeVar("_HookT", bound=Hook)
 
+_SAMPLE_DAG_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+
 
 class AppError(Exception):
     """Base class for application definition and loading errors."""
@@ -81,6 +83,21 @@ class AppRouter:
     local_name: str
     qualified_name: str
     version: int
+
+
+@dataclass(frozen=True)
+class SampleDag:
+    """
+    An example DAG showing how an app's tasks and routers fit together.
+
+    Documentation only: it is shown by ``GET /apps/{name}`` and never submitted or
+    scheduled by Jobbers. Its edge labels name example queues, which a deployment that
+    runs it replaces with its own.
+    """
+
+    name: str
+    diagram: str
+    description: str = ""
 
 
 @dataclass(frozen=True)
@@ -128,6 +145,7 @@ class JobbersApp:
         migrations: Sequence[Any] = (),
         migration_engine: str | None = None,
         description: str = "",
+        sample_dags: Mapping[str, str | SampleDag] | None = None,
     ) -> None:
         if not isinstance(name, str) or not APP_NAME_RE.match(name):
             raise AppDefinitionError(f"Invalid app name {name!r}: must match [a-z][a-z0-9_]*")
@@ -168,6 +186,9 @@ class JobbersApp:
                 f"App {name!r}: migration_engine={migration_engine!r} must name a field of its settings model"
             )
         self.migration_engine = migration_engine
+        self.sample_dags: list[SampleDag] = [
+            _sample_dag(name, key, value) for key, value in (sample_dags or {}).items()
+        ]
         self._tasks: dict[tuple[str, int], AppTask] = {}
         self._routers: dict[tuple[str, int], AppRouter] = {}
         self._hooks = _Hooks()
@@ -277,7 +298,8 @@ class JobbersApp:
         other = registry._installed_apps.get(self.name)
         if other is not None and other is not self:
             raise AppCollisionError(f"Another app named {self.name!r} is already installed: {other!r}")
-        # Check every task first so a collision leaves the registry untouched.
+        # Check sample DAGs and every task first, so a failure leaves the registry untouched.
+        self._check_sample_dags()
         for t in self._tasks.values():
             current = registry.get_task_config(t.qualified_name, t.version)
             if current is not None and current.function is not t.func:
@@ -300,6 +322,42 @@ class JobbersApp:
             if registry.get_router_config(r.qualified_name, r.version) is None:
                 registry.register_router(r.qualified_name, r.version)(r.func)
         registry._installed_apps[self.name] = self
+
+    def _check_sample_dags(self) -> None:
+        """
+        Refuse sample DAGs that name a task or router the app cannot count on.
+
+        A sample may use this app's own tasks and routers and those of the apps it
+        requires (installed before it, in dependency order): nothing else is sure to be
+        loaded beside it.
+        """
+        from jobbers.utils.dag_names import dag_names
+        from jobbers.utils.mermaid_dag import parse_mermaid_dag
+
+        own_tasks = {(t.qualified_name, t.version) for t in self._tasks.values()}
+        own_routers = {(r.qualified_name, r.version) for r in self._routers.values()}
+
+        def known(kind: str, name: str, version: int) -> bool:
+            if (name, version) in (own_tasks if kind == "task" else own_routers):
+                return True
+            if name.partition(".")[0] not in self.requires_apps:
+                return False
+            lookup = registry.get_task_config if kind == "task" else registry.get_router_config
+            return lookup(name, version) is not None
+
+        for sample in self.sample_dags:
+            missing = sorted(
+                {
+                    f"{ref.kind} {ref}"
+                    for ref in dag_names(parse_mermaid_dag(sample.diagram))
+                    if not known(ref.kind, ref.name, ref.version)
+                }
+            )
+            if missing:
+                raise AppDefinitionError(
+                    f"App {self.name!r}: sample DAG {sample.name!r} names {', '.join(missing)}, "
+                    "which is not one of its own or a required app's"
+                )
 
     @property
     def installed(self) -> bool:
@@ -423,6 +481,25 @@ class JobbersApp:
     def shutdown_hooks(self, process: str) -> list[Hook]:
         """Shutdown hooks that apply to *process*, in registration order."""
         return [h.func for h in self._hooks.shutdown if h.applies_to(process)]
+
+
+def _sample_dag(app: str, name: str, value: str | SampleDag) -> SampleDag:
+    """Normalise one ``sample_dags`` entry and check that its diagram parses."""
+    from jobbers.utils.mermaid_dag import MermaidParseError, parse_mermaid_dag
+
+    if not isinstance(name, str) or not _SAMPLE_DAG_NAME_RE.match(name):
+        raise AppDefinitionError(f"App {app!r}: invalid sample DAG name {name!r}: must match [a-z][a-z0-9_]*")
+    if isinstance(value, str):
+        sample = SampleDag(name=name, diagram=value)
+    elif isinstance(value, SampleDag):
+        sample = SampleDag(name=name, diagram=value.diagram, description=value.description)
+    else:
+        raise AppDefinitionError(f"App {app!r}: sample DAG {name!r} must be a mermaid string or a SampleDag")
+    try:
+        parse_mermaid_dag(sample.diagram)
+    except MermaidParseError as exc:
+        raise AppDefinitionError(f"App {app!r}: sample DAG {name!r} does not parse: {exc}") from exc
+    return sample
 
 
 def _parse_specifier(app: str, label: str, spec: str | None) -> SpecifierSet:

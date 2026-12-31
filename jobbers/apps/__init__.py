@@ -15,6 +15,7 @@ from jobbers.apps.app import (
     AppTask,
     JobbersApp,
     LifecycleHook,
+    SampleDag,
     get_installed_apps,
 )
 from jobbers.apps.settings import (
@@ -40,6 +41,7 @@ __all__ = [
     "JobbersApp",
     "LifecycleHook",
     "ResolvedSettings",
+    "SampleDag",
     "SecretStr",
     "SettingSource",
     "get_installed_apps",

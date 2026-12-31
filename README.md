@@ -283,7 +283,7 @@ jobbers_migrate --app email --app csv     # apply app migrations (--status, --dr
 jobbers_worker  --app email --app csv     # or JOBBERS_APPS=email,csv, or a JOBBERS_CONFIG file
 ```
 
-Every process checks at startup that each app's migrations have been applied, and by default refuses to start if they haven't. `GET /apps` shows what is loaded and its migration status. See [applications](docs/applications.md) for writing, packaging, deploying and testing apps.
+Every process checks at startup that each app's migrations have been applied, and by default refuses to start if they haven't. `GET /apps` shows what is loaded and its migration status. See [applications](docs/applications.md) for writing, packaging, deploying and testing apps. Jobbers ships one ready to load: [`email`](docs/email-app.md) (`pip install "jobbers[email]"`, then `--app email`), which sends email over SMTP.
 
 ## The four processes
 

@@ -2043,6 +2043,14 @@
             ],
             "title": "Settings",
             "description": "Effective settings by field name."
+          },
+          "sample_dags": {
+            "items": {
+              "$ref": "#/components/schemas/AppSampleDagInfo"
+            },
+            "type": "array",
+            "title": "Sample Dags",
+            "description": "Example DAGs showing how the app's tasks and routers fit together."
           }
         },
         "type": "object",
@@ -2147,6 +2155,31 @@
         ],
         "title": "AppRouterInfo",
         "description": "A router an app registers."
+      },
+      "AppSampleDagInfo": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description",
+            "default": ""
+          },
+          "diagram": {
+            "type": "string",
+            "title": "Diagram",
+            "description": "Mermaid flowchart. Its edge labels name example queues; replace them with your own to run it."
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "diagram"
+        ],
+        "title": "AppSampleDagInfo",
+        "description": "An example DAG the app ships. Documentation only: Jobbers never submits it."
       },
       "AppSettingInfo": {
         "properties": {

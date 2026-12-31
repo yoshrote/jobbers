@@ -1,6 +1,6 @@
 import mermaid from 'mermaid'
 import { useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import { submitDag } from '../api/client'
 
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
@@ -17,8 +17,10 @@ const PLACEHOLDER = `flowchart TD
     C --> D`
 
 export default function SubmitDAG() {
-  const [name, setName]           = useState('')
-  const [diagram, setDiagram]     = useState(PLACEHOLDER)
+  // An app's sample DAG opens here prefilled (AppDetail passes it as router state).
+  const { state: prefill } = useLocation()
+  const [name, setName]           = useState(prefill?.name ?? '')
+  const [diagram, setDiagram]     = useState(prefill?.diagram ?? PLACEHOLDER)
   const [svgHtml, setSvgHtml]     = useState('')
   const [parseError, setParseError] = useState(null)
   const [result, setResult]       = useState(null)

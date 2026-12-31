@@ -124,7 +124,7 @@ The task is registered as **`<app name>.<task name>`**, for example `email.send`
 
 `@app.router(name=..., version=...)` packages a [router](mermaid-dag-spec.md#router-nodes)
 the same way: it is registered as **`<app name>.<router name>`** when the app is installed,
-and a DAG names it in a rhombus node.
+and a DAG names it in a rhombus node. (This example is a made-up `sms` app.)
 
 ```python
 from jobbers.models.router import RouteTo
@@ -135,16 +135,16 @@ def pick_provider(results: dict, *, bulk_threshold: int = 100) -> str | RouteTo 
     if not results["recipients"]:
         return None                                  # end this path
     if len(results["recipients"]) >= bulk_threshold:
-        return RouteTo("email.send_bulk", queue="email_bulk")
-    return "email.send"
+        return RouteTo("sms.send_bulk", queue="sms_bulk")
+    return "sms.send"
 ```
 
 ```mermaid
 flowchart TD
-    start((start)) -->|default| P[email.prepare@1]
-    P --> R{"email.pick_provider@1(bulk_threshold=50)"}
-    R -->|email| S[email.send@1]
-    R -->|email_bulk| B[email.send_bulk@1]
+    start((start)) -->|default| P[sms.prepare@1]
+    P --> R{"sms.pick_provider@1(bulk_threshold=50)"}
+    R -->|sms| S[sms.send@1]
+    R -->|sms_bulk| B[sms.send_bulk@1]
 ```
 
 - The rules are the ones for `@register_router`: a plain `def` that does no I/O (an
@@ -155,6 +155,37 @@ flowchart TD
 - The decorator returns the function unchanged, so a unit test can call it directly.
 - A router name and version already registered to a different function fails the load,
   as for tasks, and registers nothing from that app.
+
+## Sample DAGs
+
+An app can ship example DAGs showing how its tasks and routers are meant to fit together.
+They are documentation: `GET /apps/{name}` and the Apps page show them, and Jobbers never
+submits or schedules one.
+
+```python
+from jobbers.apps import JobbersApp, SampleDag
+
+app = JobbersApp(
+    name="sms",
+    version="1.0.0",
+    sample_dags={
+        "bulk_or_single": SampleDag(
+            name="bulk_or_single",
+            description="Send to one recipient, or to many through the bulk provider.",
+            diagram=BULK_OR_SINGLE,   # the mermaid flowchart above
+        ),
+        "just_send": "flowchart TD\n    start((start)) -->|sms| S[sms.send@1]\n",
+    },
+)
+```
+
+- A value is a mermaid string, or a `SampleDag` to add a description. Names match
+  `[a-z][a-z0-9_]*`.
+- Each diagram must parse when the app is declared, and may name only the app's own tasks
+  and routers and those of the apps in its `requires_apps`: installing the app checks
+  that, before registering anything. Nothing else is sure to be loaded beside it.
+- Queues are not checked. A sample's edge labels name example queues; whoever runs it
+  replaces them with queues the deployment has.
 
 ## Settings
 
@@ -282,14 +313,16 @@ Publish an app by exposing it in the `jobbers.apps` entry-point group:
 ```toml
 # pyproject.toml of your package
 [project]
-name = "jobbers-email"
-dependencies = ["jobbers>=0.1", "aiosmtplib"]
+name = "jobbers-sms"
+dependencies = ["jobbers>=0.1", "httpx"]
 
 [project.entry-points."jobbers.apps"]
-email = "jobbers_email:app"
+sms = "jobbers_sms:app"
 ```
 
-After `pip install jobbers-email`, a deployment loads it by name: `--app email`. Declare
+After `pip install jobbers-sms`, a deployment loads it by name: `--app sms`. Entry-point
+names are app names, so they are unique per deployment: Jobbers' own reference apps take
+theirs (see [Reference apps](#reference-apps)). Declare
 compatibility on the app itself. `requires_jobbers` is checked against the installed
 Jobbers. `requires_apps` makes loading fail with a clear error if a required app isn't
 loaded, or is loaded at the wrong version. Apps are installed and started in dependency
@@ -362,6 +395,15 @@ exits 1 when any app is pending or unknown, the strict check's rule (a ledger ah
 code, as during a rollback, passes). An unreadable ledger shows `?` under
 APPLIED, with the error below the table.
 
+## Reference apps
+
+Jobbers ships apps under `jobbers/contrib/`, loaded by name like any packaged app, with
+their dependencies in an extra of the same name:
+
+| App | Install | What it does |
+| --- | --- | --- |
+| `email` | `pip install "jobbers[email]"` | `email.send`: send email over SMTP, retrying deferrals. See [the email app](email-app.md). |
+
 ## Inspecting loaded apps
 
 The Manager exposes what it loaded:
@@ -371,8 +413,11 @@ The Manager exposes what it loaded:
   it has settings.
 - `GET /apps/{name}` adds every migration with its state, `applied_at` and
   `checksum_mismatch`; ledger entries the code doesn't know; the settings JSON Schema; and
-  each setting's effective value, its source (`default`, `config` or `env`) and its env var.
-  Secret and deploy-only values are redacted.
+  each setting's effective value, its source (`default`, `config` or `env`) and its env var;
+  and the app's sample DAGs. Secret and deploy-only values are redacted.
+- The admin UI's **Apps** page shows the same, read-only: each app's tasks, routers,
+  migration status (with the `jobbers_migrate` command when something is pending), settings,
+  and its sample DAGs drawn as diagrams, each with a button that opens it in Submit DAG.
 
 ## Testing apps
 

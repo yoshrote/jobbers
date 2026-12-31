@@ -8,6 +8,7 @@ This is a UX built on top of the Jobbers API to enable:
 - The ability to resubmit tasks from the dead letter queue
 - The ability to define and update Queues and their Config
 - The ability to map queues to arbitrary roles while making it easy for a person to reuse existing roles
+- Visibility into the loaded applications (read-only): their tasks, routers, migration status, settings and sample DAGs
 
 ## Stack
 

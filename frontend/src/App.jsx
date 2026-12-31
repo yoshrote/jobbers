@@ -1,5 +1,7 @@
 import { BrowserRouter, NavLink, Route, Routes } from 'react-router-dom'
 import ActiveTasks from './pages/ActiveTasks'
+import AppDetail from './pages/AppDetail'
+import Apps from './pages/Apps'
 import CronDags from './pages/CronDags'
 import DagDetail from './pages/DagDetail'
 import DagList from './pages/DagList'
@@ -23,6 +25,7 @@ const NAV_LINKS = [
   { to: '/cron-dags', label: 'Cron DAGs' },
   { to: '/submit', label: 'Submit Task' },
   { to: '/submit-dag', label: 'Submit DAG' },
+  { to: '/apps', label: 'Apps' },
 ]
 
 export default function App() {
@@ -59,6 +62,8 @@ export default function App() {
           <Route path="/cron-dags" element={<CronDags />} />
           <Route path="/submit" element={<SubmitTask />} />
           <Route path="/submit-dag" element={<SubmitDAG />} />
+          <Route path="/apps" element={<Apps />} />
+          <Route path="/apps/:name" element={<AppDetail />} />
         </Routes>
       </main>
     </BrowserRouter>

@@ -95,6 +95,16 @@ class AppSettingInfo(BaseModel):
     secret: bool
 
 
+class AppSampleDagInfo(BaseModel):
+    """An example DAG the app ships. Documentation only: Jobbers never submits it."""
+
+    name: str
+    description: str = ""
+    diagram: str = Field(
+        description="Mermaid flowchart. Its edge labels name example queues; replace them with your own to run it."
+    )
+
+
 class AppDetail(AppSummary):
     """Everything about one loaded application, as returned by ``GET /apps/{name}``."""
 
@@ -110,6 +120,9 @@ class AppDetail(AppSummary):
         description="JSON Schema of the settings model, with deploy_only / restart_required / secret on each property."
     )
     settings: dict[str, AppSettingInfo] | None = Field(description="Effective settings by field name.")
+    sample_dags: list[AppSampleDagInfo] = Field(
+        default_factory=list, description="Example DAGs showing how the app's tasks and routers fit together."
+    )
 
 
 _migrator: AppMigrator | None = None
@@ -175,6 +188,10 @@ async def get_app(name: str, migrator: MigratorDep) -> AppDetail:
     described = app.describe_settings()
     return AppDetail(
         **_summary_fields(la, st),
+        sample_dags=[
+            AppSampleDagInfo(name=s.name, description=s.description, diagram=s.diagram)
+            for s in app.sample_dags
+        ],
         requires_jobbers=str(app.requires_jobbers),
         requires_apps={dep: str(spec) for dep, spec in app.requires_apps.items()},
         migrations=[

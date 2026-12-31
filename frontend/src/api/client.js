@@ -308,3 +308,53 @@ export const getDagResumeCheck = (dagRunId) => get(`/dags/${dagRunId}/resume-che
  * @returns {{ dag_run_id: string, resumed_task_ids: string[] }}
  */
 export const resumeDag = (dagRunId) => post(`/dags/${dagRunId}/resume`)
+
+// ── Applications ─────────────────────────────────────────────────────────────
+
+/**
+ * GET /apps
+ *
+ * Every application the Manager loaded, in load order.
+ * @returns {Array<{
+ *   name: string,
+ *   version: string,
+ *   ref: string,
+ *   description: string,
+ *   tasks: Array<{ name: string, version: number }>,
+ *   routers: Array<{ name: string, version: number }>,
+ *   schema_version_expected: number,
+ *   schema_version_applied: number | null,
+ *   migration_status: 'up_to_date' | 'pending' | 'ahead' | 'unknown',
+ *   has_settings: boolean,
+ *   settings_editable: boolean
+ * }>}
+ */
+export const getApps = () => get('/apps')
+
+/**
+ * GET /apps/{name}
+ *
+ * One loaded application: everything getApps returns, plus its migrations, settings and
+ * sample DAGs. Secret and deploy-only settings come back redacted ('**********').
+ * @param {string} name
+ * @returns {{
+ *   name: string, version: string, ref: string, description: string,
+ *   tasks: Array<{ name: string, version: number }>,
+ *   routers: Array<{ name: string, version: number }>,
+ *   schema_version_expected: number,
+ *   schema_version_applied: number | null,
+ *   migration_status: 'up_to_date' | 'pending' | 'ahead' | 'unknown',
+ *   has_settings: boolean,
+ *   settings_editable: boolean,
+ *   requires_jobbers: string,
+ *   requires_apps: Object<string, string>,
+ *   migrations: Array<{ id: number, name: string, target: string, state: 'applied' | 'pending' | 'unknown', applied_at: string | null, checksum_mismatch: boolean }>,
+ *   unknown_migrations: Array<{ id: number, name: string, applied_at: string | null, app_version: string }>,
+ *   migration_errors: string[],
+ *   migrate_command: string,
+ *   settings_schema: Object | null,
+ *   settings: Object<string, { value: any, source: string, env_var: string, is_set: boolean, deploy_only: boolean, restart_required: boolean, secret: boolean }> | null,
+ *   sample_dags: Array<{ name: string, description: string, diagram: string }>
+ * }}
+ */
+export const getApp = (name) => get(`/apps/${encodeURIComponent(name)}`)

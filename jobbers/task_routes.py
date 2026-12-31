@@ -21,10 +21,7 @@ from jobbers.models.dag import (
     DAGResumeReason,
     DAGRunPagination,
     DAGTaskSpec,
-    DynamicFanOutCallback,
     FanInCardinalityError,
-    RouterCallback,
-    RouterSpec,
 )
 from jobbers.models.queue_config import QUEUE_NAME_PATTERN, QueueConfig
 from jobbers.models.task import Task, TaskPagination
@@ -37,6 +34,7 @@ from jobbers.state_manager import (
     TaskRateLimitedError,
     UnknownQueueError,
 )
+from jobbers.utils.dag_names import dag_names
 from jobbers.utils.mermaid_dag import MermaidParseError, dag_spec_to_mermaid, parse_mermaid_dag
 from jobbers.validation import ValidationError, validate_task
 
@@ -524,64 +522,24 @@ def _require_registered_task(name: str, version: int) -> None:
         )
 
 
-def _validate_spec_against_registry(spec: DAGTaskSpec) -> None:
-    """Validate a serialised spec subtree -- used for router candidates and fan-out arms."""
-    seen: set[str] = set()
-    worklist: list[DAGTaskSpec] = [spec]
-    while worklist:
-        current = worklist.pop()
-        if str(current.id) in seen:
-            continue
-        seen.add(str(current.id))
-        _require_registered_task(current.name, current.version)
-        for cb in current.dag_callbacks:
-            if isinstance(cb, RouterCallback):
-                _validate_router_against_registry(cb.router)
-            elif isinstance(cb, DynamicFanOutCallback):
-                if cb.arm_router is not None:
-                    _validate_router_against_registry(cb.arm_router)
-                elif cb.arm_root is not None:
-                    worklist.append(cb.arm_root)
-                worklist.append(cb.collector)
-            else:
-                worklist.append(cb.task)
-
-
-def _validate_router_against_registry(router: RouterSpec) -> None:
-    if not registry.get_router_config(router.router, router.version):
+def _require_registered_router(name: str, version: int) -> None:
+    if not registry.get_router_config(name, version):
         raise HTTPException(
             status_code=400,
             detail=(
-                f"Unknown router '{router.router}@{router.version}'. "
+                f"Unknown router '{name}@{version}'. "
                 "Register it with @register_router (or an app's @app.router) before submitting."
             ),
         )
-    for candidate in router.candidates:
-        _validate_spec_against_registry(candidate)
 
 
 def _validate_dag_against_registry(roots: list[Any]) -> None:
-    """Walk all reachable nodes (not just roots) and validate each against the registry."""
-    visited: set[int] = set()
-    worklist: list[Any] = list(roots)
-    while worklist:
-        node = worklist.pop()
-        if id(node) in visited:
-            continue
-        visited.add(id(node))
-        _require_registered_task(node._name, node._version)
-        for successor, _ in node._successors:
-            worklist.append(successor)
-        # Declarative fan-outs and routers hang off the builder as serialised
-        # specs rather than DAGNode successors, so walk them separately.
-        for fanout_cb in node._fanout_callbacks:
-            if fanout_cb.arm_router is not None:
-                _validate_router_against_registry(fanout_cb.arm_router)
-            elif fanout_cb.arm_root is not None:
-                _validate_spec_against_registry(fanout_cb.arm_root)
-            _validate_spec_against_registry(fanout_cb.collector)
-        for router_cb in node._router_callbacks:
-            _validate_router_against_registry(router_cb.router)
+    """Refuse a DAG that names a task or router this process has not registered."""
+    for ref in dag_names(roots):
+        if ref.kind == "task":
+            _require_registered_task(ref.name, ref.version)
+        else:
+            _require_registered_router(ref.name, ref.version)
 
 
 async def _require_role(role_name: str, sm: StateManager) -> None:

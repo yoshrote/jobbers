@@ -254,3 +254,22 @@ async def test_lifespan_closes_db_when_app_startup_fails() -> None:
             pass  # pragma: no cover
     close_client.assert_awaited_once()
     close_sql.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_detail_lists_sample_dags(migrator) -> None:
+    from jobbers.apps import SampleDag
+
+    dag = "flowchart TD\n    start((start)) -->|mail| S[mail.send@1]\n"
+    app = JobbersApp(
+        name="mail", version="1.0", sample_dags={"just_send": SampleDag("x", dag, "Send one email")}
+    )
+
+    @app.task(name="send", version=1)
+    async def send() -> None:  # pragma: no cover
+        pass
+
+    _install(app)
+    body = (await _get("/apps/mail")).json()
+    assert body["sample_dags"] == [{"name": "just_send", "description": "Send one email", "diagram": dag}]
+    assert "sample_dags" not in (await _get("/apps")).json()[0]

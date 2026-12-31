@@ -34,6 +34,7 @@ describe('App', () => {
       'Cron DAGs',
       'Submit Task',
       'Submit DAG',
+      'Apps',
     ]
     for (const label of expectedLabels) {
       expect(screen.getByRole('link', { name: label })).toBeInTheDocument()

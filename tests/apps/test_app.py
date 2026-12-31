@@ -389,3 +389,91 @@ def test_bare_hooks_skip_migrate_and_named_ones_run_there() -> None:
 
     assert app.startup_hooks("migrate") == [prep]
     assert app.startup_hooks("worker") == [bare]
+
+
+# ── Sample DAGs ───────────────────────────────────────────────────────────────
+
+_PICK_DAG = """
+flowchart TD
+    start((start)) -->|default| A[email.fast@1]
+    A --> R{email.pick@1}
+    R -->|default| F[email.fast@1]
+    R -->|default| S[email.slow@1]
+"""
+
+
+def test_sample_dags_accept_a_string_or_a_sample_dag() -> None:
+    from jobbers.apps import SampleDag
+
+    app = JobbersApp(
+        name="email",
+        version="1.0",
+        sample_dags={"plain": _PICK_DAG, "described": SampleDag("ignored", _PICK_DAG, "Pick a speed")},
+    )
+    assert [(s.name, s.description) for s in app.sample_dags] == [
+        ("plain", ""),
+        ("described", "Pick a speed"),
+    ]
+
+
+def test_a_sample_dag_that_does_not_parse_is_refused_at_declaration() -> None:
+    with pytest.raises(AppDefinitionError, match="sample DAG 'broken' does not parse"):
+        JobbersApp(name="email", version="1.0", sample_dags={"broken": "flowchart TD\n    A -.-> B"})
+
+
+@pytest.mark.parametrize("name", ["Has-Dash", "", "1st"])
+def test_a_sample_dag_name_must_be_an_identifier(name: str) -> None:
+    with pytest.raises(AppDefinitionError, match="invalid sample DAG name"):
+        JobbersApp(name="email", version="1.0", sample_dags={name: _PICK_DAG})
+
+
+def test_a_sample_dag_using_the_apps_own_tasks_and_routers_installs() -> None:
+    app = JobbersApp(name="email", version="1.0", sample_dags={"pick": _PICK_DAG})
+    _routing_app_tasks(app)
+    app.install()
+    assert get_router_config("email.pick", 1) is not None
+
+
+def test_a_sample_dag_naming_an_unknown_task_installs_nothing() -> None:
+    dag = "flowchart TD\n    start((start)) -->|default| A[email.fast@1]\n    A --> B[email.missing@2]\n"
+    app = JobbersApp(name="email", version="1.0", sample_dags={"bad": dag})
+    _routing_app_tasks(app)
+    with pytest.raises(AppDefinitionError, match=r"sample DAG 'bad' names task email\.missing@2"):
+        app.install()
+    assert get_task_config("email.fast", 1) is None
+    assert not app.installed
+
+
+def test_a_sample_dag_may_not_rely_on_a_task_from_an_app_it_does_not_require() -> None:
+    other = JobbersApp(name="csv", version="1.0")
+
+    @other.task(name="export", version=1)
+    async def export() -> None:  # pragma: no cover
+        pass
+
+    other.install()
+    dag = "flowchart TD\n    start((start)) -->|default| E[csv.export@1]\n    E --> S[email.fast@1]\n"
+    loose = JobbersApp(name="email", version="1.0", sample_dags={"demo": dag})
+    _routing_app_tasks(loose)
+    with pytest.raises(AppDefinitionError, match=r"names task csv\.export@1"):
+        loose.install()
+
+    reset_registry()
+    other.install()
+    strict = JobbersApp(name="email", version="1.0", requires_apps={"csv": ">=1"}, sample_dags={"demo": dag})
+    _routing_app_tasks(strict)
+    strict.install()
+
+
+def _routing_app_tasks(app: JobbersApp) -> None:
+    @app.task(name="fast", version=1)
+    async def fast() -> None:  # pragma: no cover
+        pass
+
+    @app.task(name="slow", version=1)
+    async def slow() -> None:  # pragma: no cover
+        pass
+
+    @app.router(name="pick", version=1)
+    def pick(results: dict) -> str:  # pragma: no cover
+        return "email.fast"
