@@ -15,11 +15,13 @@ Everything here is synchronous, as fsspec's file API is: call it through ``async
 from __future__ import annotations
 
 import contextlib
+import csv
+import io
 import os
 import secrets
 import threading
 from importlib.metadata import version
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from packaging.version import Version
 
@@ -28,6 +30,9 @@ try:
     from fsspec.implementations.local import LocalFileSystem
 except ImportError as exc:  # pragma: no cover - exercised only without the extra
     raise ImportError('The csv app needs fsspec: pip install "jobbers[csv]"') from exc
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 __all__ = ["FileStore", "InvalidPathError", "PendingFile", "check_key", "check_storage_url"]
 
@@ -147,27 +152,47 @@ class PendingFile:
         self._failed = False
         self._lock = threading.Lock()
 
-    def write(self, data: bytes) -> None:
-        """Append *data*, creating the file on the first call."""
+    @contextlib.contextmanager
+    def _step(self) -> Iterator[None]:
+        """
+        Hold the lock for one step; once one has failed, refuse any other.
+
+        What a failed write left is unknown, and fsspec calls a file closed even if its last
+        upload failed, so going on would publish part of a file, or nothing, as if it were whole.
+        """
         with self._lock:
             if self._done:
-                raise ValueError("write to a file already committed or aborted")
-            if self._file is None:
-                if self._temp is not None:
-                    self._fs.makedirs(self._fs._parent(self._temp), exist_ok=True)
-                self._file = self._fs.open(self._temp or self._path, "wb")
-            self._file.write(data)
+                raise ValueError("the file is already committed or aborted")
+            if self._failed:
+                raise ValueError("an earlier write or commit of the file failed")
+            self._failed = True
+            yield
+            self._failed = False
+
+    def write(self, data: bytes) -> None:
+        """Append *data*, creating the file on the first call."""
+        with self._step():
+            self._write(data)
+
+    def write_rows(self, rows: Iterable[Iterable[str]]) -> None:
+        """Append *rows* of cells as UTF-8 CSV."""
+        with self._step():
+            buffer = io.StringIO(newline="")
+            csv.writer(buffer).writerows(rows)
+            self._write(buffer.getvalue().encode("utf-8"))
+
+    def _write(self, data: bytes) -> None:
+        if self._file is None:
+            if self._temp is not None:
+                self._fs.makedirs(self._fs._parent(self._temp), exist_ok=True)
+            self._file = self._fs.open(self._temp or self._path, "wb")
+        self._file.write(data)
 
     def commit(self) -> None:
         """Publish the file under its final name, replacing any file already there."""
-        with self._lock:
-            if self._done or self._file is None:
+        with self._step():
+            if self._file is None:
                 raise ValueError("nothing to commit")
-            if self._failed:
-                # fsspec calls a file closed even if its last upload failed, so closing it
-                # again would pass for success.
-                raise ValueError("an earlier commit failed")
-            self._failed = True
             self._file.close()
             if self._temp is not None:
                 if isinstance(self._fs, LocalFileSystem):
@@ -175,7 +200,6 @@ class PendingFile:
                     os.replace(self._temp, self._path)
                 else:
                     self._fs.mv(self._temp, self._path)
-            self._failed = False
             self._done = True
 
     def abort(self) -> None:

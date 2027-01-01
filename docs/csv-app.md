@@ -121,7 +121,7 @@ row was rejected.
 
 The file is UTF-8 with a header row, and its values are written as an export writes them. A time
 needs a UTC offset if its column has a time zone, and may not have one if it doesn't. A bare
-number, such as `20270101`, is not a date or time. A number with more decimal places than a
+number, such as `20270101`, is not a date or time, and nor are `tomorrow` and `01/02/2027`. A number with more decimal places than a
 PostgreSQL column keeps is rounded by PostgreSQL. SQLite can't store `NaN`, or more than about 15
 digits of a decimal, so a value that would change there is refused. Every
 header must be a column or be in `column_map`, or the import fails before it changes anything.
@@ -144,7 +144,10 @@ constraint) doesn't stop the import. It goes to `<path>.rejects.csv`, as it was,
 `null`.
 
 Only an error that blames the data rejects a row. Anything else the database reports, such as a
-timeout, a deadlock, a full disk or no permission, stops the import.
+timeout, a deadlock, a full disk or no permission, stops the import. So does a row that breaks a
+constraint checked only at the commit, where the database doesn't say which row it was: a deferred
+foreign key on SQLite, or on PostgreSQL one from the table to itself in an `atomic` or `replace`
+import, whose rows may refer to later ones.
 
 The task completes even so: check `rows_rejected`, in a router for example, if that matters. It
 fails only if every row was rejected, and then `replace` leaves the table as it was. An import
@@ -209,7 +212,9 @@ async def make_orders_importable() -> None:
 - What the fields hold is stored, whatever `model_dump` would give, and is checked against the
   column just as a cell is without a model. A key column may not become `None`.
 - Only the columns in the file are written. A model's default for a column the file lacks is not.
-- A table has one mapping; a second, different one stops the worker from starting. The deployment
+- The mapping applies however the deployment spells the table, `orders` or `public.orders`.
+- A table has one mapping; a second, different one stops the worker from starting, or fails the
+  import if the two spell the table differently. The deployment
   still has to list the table in `writable_tables`.
 - Exports don't use the model.
 

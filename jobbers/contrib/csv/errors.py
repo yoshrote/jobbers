@@ -29,9 +29,9 @@ class InterruptedImportError(Exception):
 _TRANSIENT_STATES = frozenset({"40001", "40P01", "53300", "55P03", "57P01", "57P02", "57P03"})
 
 #: What SQLSTATEs that blame the data start with: bad value, broken constraint, view check, a
-#: value too large (for an index, say), a trigger's RAISE EXCEPTION, and a syntax error, which is
+#: value too large or too deeply nested, a trigger's RAISE EXCEPTION, and a syntax error, which is
 #: how a malformed tsvector or jsonpath is reported (the app's own SQL does not vary with the data).
-_ROW_STATES = ("22", "23", "44", "54000", "P0001", "42601")
+_ROW_STATES = ("22", "23", "44", "54", "P0001", "42601")
 
 _UNREACHABLE = frozenset(
     getattr(errno, name)

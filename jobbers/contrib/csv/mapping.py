@@ -37,7 +37,7 @@ _mappings: dict[str, CsvMapping] = {}
 
 
 def add_mapping(mapping: CsvMapping) -> None:
-    """Use *mapping* for its table, named as in ``writable_tables``; a table can have only one."""
+    """Use *mapping* for its table, with or without its schema; a table can have only one."""
     current = _mappings.setdefault(mapping.table, mapping)
     if current != mapping:
         raise ValueError(
@@ -46,5 +46,22 @@ def add_mapping(mapping: CsvMapping) -> None:
         )
 
 
-def mapping_for(table: str) -> CsvMapping | None:
-    return _mappings.get(table)
+def mapping_for(
+    table: str, *, default_schema: str | None = None, any_case: bool = False
+) -> CsvMapping | None:
+    """
+    Return the mapping for *table*, however either spells it.
+
+    A name without a schema is in *default_schema*; *any_case* is for SQLite, which ignores case.
+    """
+
+    def _full(name: str) -> tuple[str | None, str]:
+        schema, _, bare = (name.lower() if any_case else name).rpartition(".")
+        return schema or default_schema, bare
+
+    found = [mapping for name, mapping in _mappings.items() if _full(name) == _full(table)]
+    if len({mapping.model for mapping in found}) > 1:
+        raise ValueError(
+            f"table {table!r} has more than one CsvMapping: {', '.join(repr(m.table) for m in found)}"
+        )
+    return found[0] if found else None

@@ -9,14 +9,22 @@ from sqlalchemy import Float, Integer, MetaData, Numeric, Table, inspect, text
 from sqlalchemy.dialects.postgresql import DOMAIN
 from sqlalchemy.exc import NoSuchTableError, SAWarning
 
-from jobbers.contrib.csv.codecs import PG_TYPE, SQLiteNumeric
+from jobbers.contrib.csv.codecs import PG_TYPE
+from jobbers.contrib.csv.values import SQLiteNumeric
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
     from sqlalchemy import Column, Connection
 
-__all__ = ["check_keys", "check_replaceable", "check_upsertable", "column_named", "reflect"]
+__all__ = [
+    "check_keys",
+    "check_replaceable",
+    "check_upsertable",
+    "column_named",
+    "deferrable_constraints",
+    "reflect",
+]
 
 
 def _quoted(conn: Connection, table: Table) -> str:
@@ -40,27 +48,32 @@ def reflect(conn: Connection, name: str) -> Table:
             if isinstance(column.type, Numeric) and not isinstance(column.type, Float):
                 column.type = SQLiteNumeric(column.type.scale)
     elif conn.dialect.name == "postgresql":
-        # -1: the type without its length, so that a value too long for the column is an
-        # error when it is stored, and is not cut short by the cast. A cast to a domain would cut
-        # it too, so a domain counts as the type under it.
-        types = conn.execute(
-            text(
-                "WITH RECURSIVE types AS ("
-                "SELECT attname, atttypid AS type FROM pg_attribute "
-                "WHERE attrelid = CAST(CAST(:name AS text) AS regclass) AND attnum > 0 AND NOT attisdropped "
-                "UNION ALL "
-                "SELECT attname, typbasetype FROM types JOIN pg_type ON oid = type WHERE typtype = 'd') "
-                "SELECT attname, format_type(type, -1) FROM types JOIN pg_type ON oid = type "
-                "WHERE typtype <> 'd'"
-            ),
-            {"name": _quoted(conn, table)},
-        )
-        for column_name, pg_type in types:
-            column = table.columns[column_name]
-            column.info[PG_TYPE] = pg_type
-            while isinstance(column.type, DOMAIN):
-                column.type = column.type.data_type
+        _note_postgres_types(conn, table)
     return table
+
+
+def _note_postgres_types(conn: Connection, table: Table) -> None:
+    """Put PostgreSQL's name for each column's type under ``PG_TYPE``, a domain's being its base type's."""
+    # -1: the type without its length, so that a value too long for the column is an
+    # error when it is stored, and is not cut short by the cast. A cast to a domain would cut
+    # it too, so a domain counts as the type under it.
+    types = conn.execute(
+        text(
+            "WITH RECURSIVE types AS ("
+            "SELECT attname, atttypid AS type FROM pg_attribute "
+            "WHERE attrelid = CAST(CAST(:name AS text) AS regclass) AND attnum > 0 AND NOT attisdropped "
+            "UNION ALL "
+            "SELECT attname, typbasetype FROM types JOIN pg_type ON oid = type WHERE typtype = 'd') "
+            "SELECT attname, format_type(type, -1) FROM types JOIN pg_type ON oid = type "
+            "WHERE typtype <> 'd'"
+        ),
+        {"name": _quoted(conn, table)},
+    )
+    for column_name, pg_type in types:
+        column = table.columns[column_name]
+        column.info[PG_TYPE] = pg_type
+        while isinstance(column.type, DOMAIN):
+            column.type = column.type.data_type
 
 
 def column_named(table: Table, name: str) -> Column[Any]:
@@ -68,6 +81,28 @@ def column_named(table: Table, name: str) -> Column[Any]:
     if column is None:
         raise ValueError(f"table {table.fullname!r} has no column {name!r}")
     return column
+
+
+def deferrable_constraints(conn: Connection, table: Table, *, to_itself: bool) -> list[str]:
+    """
+    Return the quoted names of *table*'s constraints that may be checked as late as the commit.
+
+    *to_itself* says whether to include foreign keys to *table* itself. SQLite does not say which
+    constraints are deferred, so for it the answer is none.
+    """
+    if conn.dialect.name != "postgresql":
+        return []
+    return list(
+        conn.scalars(
+            text(
+                "SELECT format('%I.%I', nspname, conname) FROM pg_constraint "
+                "JOIN pg_namespace ON pg_namespace.oid = connamespace "
+                "WHERE condeferrable AND conrelid = CAST(CAST(:name AS text) AS regclass) "
+                "AND (:to_itself OR conrelid <> confrelid)"
+            ),
+            {"name": _quoted(conn, table), "to_itself": to_itself},
+        )
+    )
 
 
 def check_keys(conn: Connection, table: Table, key_columns: Sequence[str]) -> None:

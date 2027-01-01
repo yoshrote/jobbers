@@ -54,15 +54,15 @@ from jobbers.apps.loader import load_apps
 from jobbers.apps.migrations import LEDGER_TABLE_NAME, AppMigrator
 from jobbers.context import _current_task
 from jobbers.contrib import csv as csv_app
-from jobbers.contrib.csv import CsvSettings, InterruptedImportError, TransientCsvError, app, files
+from jobbers.contrib.csv import CsvSettings, InterruptedImportError, TransientCsvError, app, files, importing
 from jobbers.contrib.csv import export as _export
 from jobbers.contrib.csv import import_ as _import
 from jobbers.contrib.csv import mapping as mapping_module
-from jobbers.contrib.csv.codecs import encode_value
 from jobbers.contrib.csv.errors import is_row_fault, is_transient
 from jobbers.contrib.csv.example import example_widgets
 from jobbers.contrib.csv.files import FileStore, InvalidPathError, PendingFile
-from jobbers.contrib.csv.tables import reflect
+from jobbers.contrib.csv.tables import check_keys, reflect
+from jobbers.contrib.csv.values import encode_value
 from jobbers.models.dag import DagRunStatus
 from jobbers.models.queue_config import QueueConfig
 from jobbers.models.task import Task
@@ -297,7 +297,7 @@ async def test_an_allowed_table_that_does_not_exist_fails(database) -> None:
 @pytest.mark.asyncio
 async def test_a_failed_export_leaves_the_previous_file(database, memory_store, monkeypatch) -> None:
     await _run(_settings(database), columns=["id"], filters={"id": 1})
-    write, calls = csv_app._write_rows, []
+    write, calls = PendingFile.write_rows, []
 
     def _fail_on_the_third(*args: Any) -> None:
         calls.append(args)
@@ -305,7 +305,7 @@ async def test_a_failed_export_leaves_the_previous_file(database, memory_store, 
             raise RuntimeError("boom")
         write(*args)
 
-    monkeypatch.setattr(csv_app, "_write_rows", _fail_on_the_third)
+    monkeypatch.setattr(PendingFile, "write_rows", _fail_on_the_third)
     with pytest.raises(RuntimeError, match="boom"):
         await _run(_settings(database, batch_size=1))
     assert _exported(memory_store) == [["id"], ["1"]]
@@ -383,7 +383,7 @@ async def test_a_connection_killed_while_streaming_is_retried(
                 "INSERT INTO csv_widgets (id, sku) SELECT g, repeat('x', 50) FROM generate_series(10, 5000) g"
             )
         )
-    write, calls, loop = csv_app._write_rows, [], asyncio.get_running_loop()
+    write, calls, loop = PendingFile.write_rows, [], asyncio.get_running_loop()
 
     async def _kill() -> None:
         async with engine.connect() as conn:
@@ -400,7 +400,7 @@ async def test_a_connection_killed_while_streaming_is_retried(
         if len(calls) == 2:  # the header, then a batch
             asyncio.run_coroutine_threadsafe(_kill(), loop).result(timeout=10)
 
-    monkeypatch.setattr(csv_app, "_write_rows", _kill_after_the_first_batch)
+    monkeypatch.setattr(PendingFile, "write_rows", _kill_after_the_first_batch)
     with pytest.raises(TransientCsvError):
         await _run(_settings(database, batch_size=5))
     assert memory_store == {}
@@ -447,7 +447,7 @@ async def test_sqlite_numbers_are_matched_exactly(sqlite_file, memory_store, fil
 async def test_no_sqlite_lock_is_held_while_waiting_for_storage(
     sqlite_file, memory_store, monkeypatch
 ) -> None:
-    write, calls = csv_app._write_rows, []
+    write, calls = PendingFile.write_rows, []
 
     def _write_while_another_writes(*args: Any) -> None:
         with contextlib.closing(sqlite3.connect(sqlite_file, timeout=0)) as conn:
@@ -455,7 +455,7 @@ async def test_no_sqlite_lock_is_held_while_waiting_for_storage(
         calls.append(args)
         write(*args)
 
-    monkeypatch.setattr(csv_app, "_write_rows", _write_while_another_writes)
+    monkeypatch.setattr(PendingFile, "write_rows", _write_while_another_writes)
     await _run(_settings(f"sqlite+aiosqlite:///{sqlite_file.as_posix()}", batch_size=2))
     assert len(calls) == 3
 
@@ -618,8 +618,8 @@ async def test_an_import_holds_no_sqlite_lock_while_using_storage(
 
         return _call
 
-    monkeypatch.setattr(csv_app, "_write_rows", _with_the_lock_free(csv_app._write_rows))
-    monkeypatch.setattr(csv_app.Source, "read", _with_the_lock_free(csv_app.Source.read))
+    monkeypatch.setattr(PendingFile, "write_rows", _with_the_lock_free(PendingFile.write_rows))
+    monkeypatch.setattr(importing.Source, "read", _with_the_lock_free(importing.Source.read))
     monkeypatch.setattr(PendingFile, "commit", _with_the_lock_free(PendingFile.commit))
     result = await _run_import(database, settings={"batch_size": 2}, atomic=atomic)
     assert (result["rows_written"], result["rows_rejected"]) == (2, 3)
@@ -739,7 +739,7 @@ _LOST = OperationalError("INSERT", {}, Exception("server closed the connection")
 
 
 def _fail_on_batch(monkeypatch, number: int, error: Exception = _LOST) -> None:
-    write, calls = csv_app.RowWriter.write, 0
+    write, calls = importing.RowWriter.write, 0
 
     async def _write(self, conn, rows):
         nonlocal calls
@@ -748,7 +748,7 @@ def _fail_on_batch(monkeypatch, number: int, error: Exception = _LOST) -> None:
             raise error
         return await write(self, conn, rows)
 
-    monkeypatch.setattr(csv_app.RowWriter, "write", _write)
+    monkeypatch.setattr(importing.RowWriter, "write", _write)
 
 
 @pytest.mark.asyncio
@@ -992,9 +992,9 @@ async def test_other_column_types_survive_a_round_trip(types_table) -> None:
 async def test_any_unique_constraint_can_key_an_upsert(types_table, keys) -> None:
     async with types_table.connect() as conn:
         table = await conn.run_sync(reflect, "csv_types")
-        await conn.run_sync(csv_app.check_keys, table, keys)
+        await conn.run_sync(check_keys, table, keys)
         with pytest.raises(ValueError, match="must be the primary key"):
-            await conn.run_sync(csv_app.check_keys, table, ["id", "name"])
+            await conn.run_sync(check_keys, table, ["id", "name"])
 
 
 @pytest.mark.asyncio
@@ -1711,6 +1711,17 @@ async def test_a_time_off_the_calendar_costs_only_its_row(example_url) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_stopped_insert_does_not_name_a_rejects_file_it_lacks(
+    database, widgets, memory_store, monkeypatch
+) -> None:
+    _put("id\n4\n5\n")
+    _fail_on_batch(monkeypatch, 2)
+    with pytest.raises(InterruptedImportError, match="stopped with 1 rows.* none had been rejected"):
+        await _run_import(database, settings={"batch_size": 1})
+    assert list(memory_store) == ["/exports/w.csv"]
+
+
+@pytest.mark.asyncio
 async def test_a_rejects_file_that_cannot_be_published_is_discarded_and_reported(
     database, widgets, object_store, monkeypatch, caplog
 ) -> None:
@@ -1727,6 +1738,154 @@ async def test_a_rejects_file_that_cannot_be_published_is_discarded_and_reported
     assert await widgets() == [1, 2, 3, 4]
     assert object_store.discarded == ["bucket/x/w.csv.rejects.csv"]
     assert "Could not publish the rows rejected" in caplog.text
+
+
+# ── Text PostgreSQL reads better than Python, and rows that fail late ─────────
+
+
+@pytest.mark.asyncio
+async def test_every_postgres_time_survives_a_round_trip(
+    postgres_only, database, session_factory, make_table, memory_store
+) -> None:
+    await make_table(
+        "csv_t",
+        "id INTEGER PRIMARY KEY, c time, cz timetz, d date, t timestamp, z timestamptz",
+        "INSERT INTO csv_t VALUES (1, '24:00', '12:30+00', '20000-01-31', '20000-01-31 00:00', '20000-01-31 00:00+00')",
+        "INSERT INTO csv_t VALUES (2, '00:00', '12:30:01.5-05:30', '0044-03-15 BC', '0044-03-15 12:00 BC', "
+        "'0044-03-15 12:00+00 BC')",
+    )
+    sql = "SELECT CAST(t AS TEXT) FROM csv_t AS t ORDER BY id"
+    before = await _query(session_factory, sql)
+    settings = _settings(database, **_for_table("csv_t"))
+    await _run(settings, table="csv_t", order_by=["id"])
+    header, *rows = _exported(memory_store)
+    assert rows[0][2] == "12:30:00+00:00"
+    result = await _run_import(database, settings=_for_table("csv_t"), table="csv_t", mode="replace")
+    assert result["rows_written"] == 2
+    assert await _query(session_factory, sql) == before
+    for row in rows:
+        for name, cell in zip(header[1:], row[1:], strict=True):
+            found = await _run(settings, table="csv_t", filters={name: cell})
+            assert (name, cell, found["rows"]) == (name, cell, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cell", ["now", "tomorrow", "01/02/2027", "Jan 2 2027", "2027-02-30", "20270102"])
+async def test_only_iso_dates_are_dates(types_table, cell) -> None:
+    # PostgreSQL would read most of these, some of them by its DateStyle.
+    url = types_table.url.render_as_string(hide_password=False)
+    _put(f"id,name,day\n1,a,{cell}\n2,b,2027-01-01\n")
+    result = await _run_import(url, settings=_for_table("csv_types"), table="csv_types")
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_rejected_rows_are_not_called_saved_after_a_failed_write(
+    database, widgets, memory_store, monkeypatch
+) -> None:
+    file_type, writes = type(MemoryFileSystem().open("/scratch", "wb")), []
+    memory_store.clear()
+    write = file_type.write
+
+    def _full(self: Any, data: bytes) -> int:
+        writes.append(data)
+        if len(writes) == 2:
+            raise OSError("no space left")
+        return write(self, data)
+
+    _put("id\n4\nx\ny\n")
+    monkeypatch.setattr(file_type, "write", _full)
+    with pytest.raises(InterruptedImportError, match="the 2 rejected so far could not be saved"):
+        await _run_import(database, settings={"batch_size": 1})
+    assert await widgets() == [1, 2, 3, 4]
+    assert list(memory_store) == ["/exports/w.csv"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", [{}, {"atomic": True}, {"mode": "replace"}])
+async def test_a_deferred_constraint_costs_only_its_row(
+    postgres_only, database, session_factory, make_table, memory_store, how
+) -> None:
+    await make_table("csv_parent", "id INTEGER PRIMARY KEY", "INSERT INTO csv_parent VALUES (1)")
+    await make_table(
+        "csv_t", "id INTEGER, p INTEGER REFERENCES csv_parent (id) DEFERRABLE INITIALLY DEFERRED"
+    )
+    result = await _import_into(database, "csv_t", "id,p\n1,1\n2,9\n3,1\n", **how)
+    assert (result["rows_written"], result["rows_rejected"]) == (2, 1)
+    assert await _query(session_factory, "SELECT id FROM csv_t ORDER BY id") == [(1,), (3,)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("how", "size"), [({}, 10), ({"atomic": True}, 1), ({"mode": "replace"}, 1)])
+async def test_rows_may_still_refer_to_later_rows(postgres_only, database, make_table, how, size) -> None:
+    await make_table(
+        "csv_t", "id INTEGER PRIMARY KEY, p INTEGER REFERENCES csv_t DEFERRABLE INITIALLY DEFERRED"
+    )
+    _put("id,p\n1,2\n2,\n")
+    settings = {**_for_table("csv_t"), "batch_size": size}
+    result = await _run_import(database, settings=settings, table="csv_t", **how)
+    assert result["rows_written"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_replace_may_restore_rows_others_refer_to(postgres_only, database, make_table) -> None:
+    await make_table("csv_t", "id INTEGER PRIMARY KEY", "INSERT INTO csv_t VALUES (1), (2)")
+    await make_table(
+        "csv_child",
+        "p INTEGER REFERENCES csv_t DEFERRABLE INITIALLY DEFERRED",
+        "INSERT INTO csv_child VALUES (2)",
+    )
+    _put("id\n1\n2\n")
+    settings = {**_for_table("csv_t"), "batch_size": 1}
+    assert (await _run_import(database, settings=settings, table="csv_t", mode="replace"))[
+        "rows_written"
+    ] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_number_outside_a_floats_range_is_rejected(types_table, session_factory) -> None:
+    url = types_table.url.render_as_string(hide_password=False)
+    _put("id,name,ratio\n1,a,1e400\n2,b,-1e-400\n3,c,0e5\n4,d,-inf\n5,e,1e-5\n")
+    result = await _run_import(url, settings=_for_table("csv_types"), table="csv_types")
+    assert result["rows_rejected"] == 2
+    assert await _query(session_factory, "SELECT id FROM csv_types ORDER BY id") == [(3,), (4,), (5,)]
+
+
+class _AnyDocument(BaseModel):
+    id: int
+    doc: Any
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [None, _AnyDocument])
+async def test_a_document_nested_too_deeply_costs_only_its_row(database, make_table, model) -> None:
+    await make_table("csv_t", "id INTEGER PRIMARY KEY, doc JSON")
+    if model:
+        csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=model))
+    result = await _import_into(database, "csv_t", f"id,doc\n1,{'[' * 50_000}{']' * 50_000}\n2,[]\n")
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("qualify", ["mapping", "task"])
+async def test_a_mapping_applies_however_its_table_is_spelled(
+    database, session_factory, widgets, qualify
+) -> None:
+    bare = "csv_widgets"
+    full = f"{'main' if _is_sqlite(session_factory) else 'public'}.{bare}"
+    mapped, asked = (full, bare) if qualify == "mapping" else (bare, full)
+    csv_app.add_mapping(csv_app.CsvMapping(table=mapped, model=_Loud))
+    result = await _import_into(database, asked, "id,sku\n4,rude\n5,a\n")
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_two_mappings_for_one_table_are_refused(database, session_factory, widgets) -> None:
+    schema = "main" if _is_sqlite(session_factory) else "public"
+    csv_app.add_mapping(csv_app.CsvMapping(table="csv_widgets", model=_Loud))
+    csv_app.add_mapping(csv_app.CsvMapping(table=f"{schema}.csv_widgets", model=_Timed))
+    with pytest.raises(ValueError, match="more than one CsvMapping"):
+        await _import_into(database, "csv_widgets", "id\n4\n")
 
 
 # ── With the email app ────────────────────────────────────────────────────────

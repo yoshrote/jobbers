@@ -754,6 +754,20 @@ Separately: `replace` is refused on a table others inherit from; `PendingFile` r
 since fsspec reports such a file as closed; a model sees empty cells of NOT NULL columns; parameter
 names avoid the table's columns; and an arithmetic error in a model's validator rejects the row.
 
+### 13.5.4 A fifth review, and the app's complexity
+
+`import_` had grown to a complexity of 20 with seven levels of nesting, and most methods of the codecs branched
+on both the database and the type. Most findings of the last reviews were in those two places, so they
+were taken apart: `ImportRun`, `Rejects` and `ImportRequest` in `importing.py`, and one codec class per
+kind of column, with the database's part (`_as_column`) in one place. `values.py` has the types and text
+functions below them.
+
+The six findings: PostgreSQL reads the text of a time itself once it is plainly ISO 8601, since it knows
+times Python doesn't; a failed write to a rejects file can no longer be followed by a commit; deferred
+constraints are checked per savepoint on PostgreSQL (foreign keys from a table to itself are left to the commit in a
+one-transaction import, and SQLite cannot do it); a float out of range and a document nested too deeply
+are rejected; and a mapping is found whether or not its table is written with the schema.
+
 ### 13.6 The `csv` example, `CsvMapping` and the two-app DAG (B4, B5)
 
 Phase B is complete.
