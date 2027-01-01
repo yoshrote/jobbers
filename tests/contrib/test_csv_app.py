@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import csv
 import datetime as dt
 import gc
 import io
 import os
+import sqlite3
 import threading
+import time
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -17,17 +21,18 @@ import pytest_asyncio
 from fsspec.implementations.memory import MemoryFileSystem
 from fsspec.registry import _registry
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, MetaData, Numeric, String, Table
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, MetaData, Numeric, String, Table, text
+from sqlalchemy.exc import DBAPIError, OperationalError
 from ulid import ULID
 
 from jobbers.apps import AppSettingsError
 from jobbers.apps.loader import load_apps
 from jobbers.context import _current_task
 from jobbers.contrib import csv as csv_app
-from jobbers.contrib.csv import CsvSettings, TransientCsvError, app
+from jobbers.contrib.csv import CsvSettings, TransientCsvError, app, files
 from jobbers.contrib.csv import export as _export
-from jobbers.contrib.csv.files import FileStore, InvalidPathError
+from jobbers.contrib.csv.files import FileStore, InvalidPathError, PendingFile
+from jobbers.contrib.csv.tables import is_transient, reflect
 from jobbers.models.task import Task
 from jobbers.models.task_config import DeadLetterPolicy
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
@@ -145,7 +150,7 @@ def _exported(store: dict[str, Any], path: str = "/exports/w.csv") -> list[list[
 async def test_exports_a_table_with_a_header(database, memory_store) -> None:
     result = await _run(_settings(database), order_by=["id"])
     header = ["id", "sku", "price", "active", "created_at", "owner_id"]
-    assert result == {"url": "memory:///exports/w.csv", "rows": 3, "columns": header}
+    assert result == {"url": "memory://exports/w.csv", "rows": 3, "columns": header}
     assert _exported(memory_store) == [
         header,
         ["1", "100", "1.50", "true", "2027-01-01T12:30:00", "7"],
@@ -175,11 +180,29 @@ async def test_filters_match_equal_values(database, memory_store, filters, ids) 
 
 
 @pytest.mark.asyncio
-async def test_heartbeats_once_per_batch(database, memory_store) -> None:
-    beats = _Beats()
-    await _run(_settings(database, batch_size=2), beats, columns=["sku", "id"], order_by=["id"])
-    assert beats.count == 2
+async def test_writes_in_batches(database, memory_store) -> None:
+    await _run(_settings(database, batch_size=2), columns=["sku", "id"], order_by=["id"])
     assert [r[1] for r in _exported(memory_store)] == ["id", "1", "2", "3"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [None, RuntimeError("store is down")], ids=["beats", "a-beat-fails"])
+async def test_heartbeats_while_waiting_for_one_slow_step(database, memory_store, monkeypatch, error) -> None:
+    commit = PendingFile.commit
+
+    def _slow_commit(self: PendingFile) -> None:
+        time.sleep(0.3)
+        commit(self)
+
+    monkeypatch.setattr(PendingFile, "commit", _slow_commit)
+    monkeypatch.setattr(csv_app, "HEARTBEAT_INTERVAL", 0.02)
+    beats = _Beats(error)
+    await _run(_settings(database), beats)
+    assert beats.count >= 2
+    assert len(_exported(memory_store)) == 4
+    stopped_at = beats.count
+    await asyncio.sleep(0.06)
+    assert beats.count == stopped_at
 
 
 @pytest.mark.asyncio
@@ -226,7 +249,7 @@ async def test_a_table_not_allowed_is_refused_before_the_database_is_touched(mon
 @pytest.mark.asyncio
 async def test_reflection_does_not_follow_foreign_keys(session_factory, database) -> None:
     async with session_factory.kw["bind"].connect() as conn:
-        table = await conn.run_sync(csv_app._reflect, "csv_widgets")
+        table = await conn.run_sync(reflect, "csv_widgets")
     assert list(table.metadata.tables) == ["csv_widgets"]
 
 
@@ -240,10 +263,19 @@ async def test_an_allowed_table_that_does_not_exist_fails(database) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_failed_export_leaves_the_previous_file(database, memory_store) -> None:
+async def test_a_failed_export_leaves_the_previous_file(database, memory_store, monkeypatch) -> None:
     await _run(_settings(database), columns=["id"], filters={"id": 1})
+    write, calls = csv_app._write_rows, []
+
+    def _fail_on_the_third(*args: Any) -> None:
+        calls.append(args)
+        if len(calls) == 3:
+            raise RuntimeError("boom")
+        write(*args)
+
+    monkeypatch.setattr(csv_app, "_write_rows", _fail_on_the_third)
     with pytest.raises(RuntimeError, match="boom"):
-        await _run(_settings(database, batch_size=1), _Beats(RuntimeError("boom")))
+        await _run(_settings(database, batch_size=1))
     assert _exported(memory_store) == [["id"], ["1"]]
 
 
@@ -252,9 +284,147 @@ async def test_a_lost_database_is_retried(database, memory_store, monkeypatch) -
     def _fail(*args: Any) -> None:
         raise OperationalError("SELECT", {}, Exception("server closed the connection"))
 
-    monkeypatch.setattr(csv_app, "_reflect", _fail)
+    monkeypatch.setattr(csv_app, "reflect", _fail)
     with pytest.raises(TransientCsvError, match="server closed"):
         await _run(_settings(database))
+
+
+class _PostgresError(Exception):
+    """Like an asyncpg error: none of SQLAlchemy's classes, but with a SQLSTATE."""
+
+    def __init__(self, sqlstate: str | None) -> None:
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (ConnectionResetError(), True),
+        (_PostgresError("08003"), True),  # connection does not exist
+        (_PostgresError("53300"), True),  # too many connections
+        (_PostgresError("57P03"), True),  # cannot connect now: starting up
+        (DBAPIError("SELECT", {}, _PostgresError("57P01")), True),  # shut down by an administrator
+        (DBAPIError("SELECT", {}, _PostgresError("42501")), False),  # no permission
+        (_PostgresError(None), False),
+        (ValueError(), False),
+        (FileNotFoundError(), False),
+    ],
+)
+def test_which_errors_are_lost_connections(error, expected) -> None:
+    assert is_transient(error) is expected
+
+
+@pytest.mark.asyncio
+async def test_a_connection_killed_while_streaming_is_retried(
+    database, session_factory, memory_store, monkeypatch
+) -> None:
+    engine = session_factory.kw["bind"]
+    if engine.dialect.name != "postgresql":
+        pytest.skip("SQLite has no connection to kill")
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO csv_widgets (id, sku) SELECT g, repeat('x', 50) FROM generate_series(10, 5000) g"
+            )
+        )
+    write, calls, loop = csv_app._write_rows, [], asyncio.get_running_loop()
+
+    async def _kill() -> None:
+        async with engine.connect() as conn:
+            await conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND pid <> pg_backend_pid()"
+                )
+            )
+
+    def _kill_after_the_first_batch(*args: Any) -> None:
+        write(*args)
+        calls.append(args)
+        if len(calls) == 2:  # the header, then a batch
+            asyncio.run_coroutine_threadsafe(_kill(), loop).result(timeout=10)
+
+    monkeypatch.setattr(csv_app, "_write_rows", _kill_after_the_first_batch)
+    with pytest.raises(TransientCsvError):
+        await _run(_settings(database, batch_size=5))
+    assert memory_store == {}
+
+
+# ── What a database stores ────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def sqlite_file(tmp_path):
+    path = tmp_path / "data.db"
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE csv_widgets (id INTEGER PRIMARY KEY, n NUMERIC, price NUMERIC(10, 2))")
+        conn.executemany(
+            "INSERT INTO csv_widgets (n, price) VALUES (?, ?)",
+            [(12345678901234567, 1.5), (1.2e-11, 2), (-1.5, 0.125), (None, None)],
+        )
+        conn.commit()
+    return path
+
+
+@pytest.mark.asyncio
+async def test_sqlite_numbers_are_exported_as_stored(sqlite_file, memory_store) -> None:
+    await _run(_settings(f"sqlite+aiosqlite:///{sqlite_file.as_posix()}"), columns=["n", "price"])
+    assert _exported(memory_store)[1:] == [
+        ["12345678901234567", "1.50"],
+        ["0.000000000012", "2.00"],
+        ["-1.5", "0.125"],  # more digits than the column declares, but they are there
+        ["", ""],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "filters", [{"n": 12345678901234567}, {"n": "12345678901234567"}, {"price": "1.50"}, {"price": 1.5}]
+)
+async def test_sqlite_numbers_are_matched_exactly(sqlite_file, memory_store, filters) -> None:
+    url = f"sqlite+aiosqlite:///{sqlite_file.as_posix()}"
+    await _run(_settings(url), columns=["id"], filters=filters)
+    assert _exported(memory_store)[1:] == [["1"]]
+
+
+@pytest.mark.asyncio
+async def test_no_sqlite_lock_is_held_while_waiting_for_storage(
+    sqlite_file, memory_store, monkeypatch
+) -> None:
+    write, calls = csv_app._write_rows, []
+
+    def _write_while_another_writes(*args: Any) -> None:
+        with contextlib.closing(sqlite3.connect(sqlite_file, timeout=0)) as conn:
+            conn.execute("BEGIN IMMEDIATE")  # raises "database is locked" if the export holds it
+        calls.append(args)
+        write(*args)
+
+    monkeypatch.setattr(csv_app, "_write_rows", _write_while_another_writes)
+    await _run(_settings(f"sqlite+aiosqlite:///{sqlite_file.as_posix()}", batch_size=2))
+    assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_time_with_an_offset_is_refused_where_the_column_has_no_time_zone(database) -> None:
+    with pytest.raises(ValueError, match="may not have a UTC offset"):
+        await _run(_settings(database), filters={"created_at": "2027-01-02T05:00:00+05:00"})
+
+
+@pytest.mark.asyncio
+async def test_a_time_zone_column_needs_an_offset(database, session_factory, memory_store) -> None:
+    engine = session_factory.kw["bind"]
+    if engine.dialect.name != "postgresql":
+        pytest.skip("SQLite has no time zone columns")
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "ALTER TABLE csv_widgets ALTER created_at TYPE timestamptz USING created_at AT TIME ZONE 'UTC'"
+            )
+        )
+    with pytest.raises(ValueError, match="needs a UTC offset"):
+        await _run(_settings(database), filters={"created_at": "2027-01-02T00:00:00"})
+    await _run(_settings(database), columns=["id"], filters={"created_at": "2027-01-02T05:00:00+05:00"})
+    assert _exported(memory_store)[1:] == [["2"]]
 
 
 def test_the_task_retries_lost_connections_and_keeps_failures() -> None:
@@ -262,9 +432,7 @@ def test_the_task_retries_lost_connections_and_keeps_failures() -> None:
     config = get_task_config("csv.export", 1)
     assert config is not None
     assert config.expected_exceptions is not None
-    assert issubclass(ConnectionRefusedError, config.expected_exceptions)
-    assert issubclass(TransientCsvError, config.expected_exceptions)
-    assert not issubclass(ValueError, config.expected_exceptions)
+    assert config.expected_exceptions == (TransientCsvError,)
     assert config.dead_letter_policy == DeadLetterPolicy.SAVE
     assert config.on_shutdown == TaskShutdownPolicy.RESUBMIT
 
@@ -273,7 +441,7 @@ def test_the_task_retries_lost_connections_and_keeps_failures() -> None:
 async def test_a_worker_exports_from_the_database_that_holds_its_own_tasks(
     database, state_manager_sql, memory_store
 ) -> None:
-    # The default database_url. On SQLite a read left open would block the heartbeat's write.
+    # The default database_url.
     sm = state_manager_sql
     load_apps(
         "worker",
@@ -451,6 +619,18 @@ def test_an_upload_goes_straight_to_its_final_name(object_store) -> None:
     assert object_store.objects == {"bucket/exports/w.csv": b"first part, second"}
 
 
+def test_the_url_is_under_the_storage_url(object_store) -> None:
+    assert FileStore("s3://bucket/exports/").url("a/w.csv") == "s3://bucket/exports/a/w.csv"
+
+
+@pytest.mark.parametrize(("installed", "ok"), [("2024.7.0", False), ("2024.12.0", True), ("2026.8.0", True)])
+def test_an_adlfs_that_deletes_the_old_file_first_is_refused(monkeypatch, installed, ok) -> None:
+    monkeypatch.setattr(fsspec, "get_filesystem_class", lambda protocol: None)
+    monkeypatch.setattr(files, "version", lambda package: installed)
+    with contextlib.nullcontext() if ok else pytest.raises(ValueError, match=r"needs adlfs 2024\.12\.0"):
+        files.check_storage_url("abfs://container/exports")
+
+
 def test_an_aborted_upload_is_never_published(object_store) -> None:
     pending = FileStore("s3://bucket/exports").open_write("w.csv", tag="t")
     pending.write(b"first part")
@@ -480,6 +660,7 @@ def test_loads_by_name_and_hides_what_may_hold_credentials() -> None:
     described = app.describe_settings()
     assert described is not None
     assert "hunter2" not in repr(described)
+    assert "hunter2" not in repr(app.settings)
     assert described["storage_options"]["deploy_only"]
     assert described["database_url"]["restart_required"]
     assert described["storage_url"]["restart_required"]
@@ -492,7 +673,7 @@ def test_loads_by_name_and_hides_what_may_hold_credentials() -> None:
         ({"JOBBERS_APP_CSV__STORAGE_URL": "/data/csv"}, "must be one fsspec URL"),
         ({"JOBBERS_APP_CSV__STORAGE_URL": "file:///"}, "must name a directory"),
         ({"JOBBERS_APP_CSV__STORAGE_URL": "simplecache::s3://bucket"}, "must be one fsspec URL"),
-        ({"JOBBERS_APP_CSV__STORAGE_URL": "nope://x"}, "Protocol not known"),
+        ({"JOBBERS_APP_CSV__STORAGE_URL": "sftp://host/exports"}, "sftp:// is not supported"),
     ],
 )
 def test_refuses_to_load_with_bad_settings(env, match) -> None:
