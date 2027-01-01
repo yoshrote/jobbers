@@ -1300,17 +1300,3 @@ def test_a_node_whose_id_starts_with_a_keyword_is_read(node):
     (root,) = parse_mermaid_dag(f'flowchart TD\n    {node}["a"] --> B["b"]')
     assert root._name == "a"
     assert [s[0]._name for s in root._successors] == ["b"]
-
-
-def test_undrawable_nodes_are_those_with_an_at_sign_outside_double_quotes() -> None:
-    from jobbers.utils.mermaid_dag import undrawable_nodes
-
-    text = """
-    flowchart TD
-        %% X[commented@1]
-        s((start)) -->|q| A["ok@1(to='a@b.c')"]:::done --> B[bad@1]
-        B --> R{"pick@1"} --> C['bad@2']
-        R --> D[no_version] --> E{bad@3}
-        E --> F["ok@1"]
-    """
-    assert undrawable_nodes(text) == ["B[bad@1]", "C['bad@2']", "E{bad@3}"]

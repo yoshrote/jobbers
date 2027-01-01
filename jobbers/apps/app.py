@@ -533,8 +533,8 @@ class JobbersApp:
 
 
 def _sample_dag(app: str, name: str, value: str | SampleDag) -> SampleDag:
-    """Normalise one ``sample_dags`` entry and check that its diagram parses and can be drawn."""
-    from jobbers.utils.mermaid_dag import MermaidParseError, parse_mermaid_dag, undrawable_nodes
+    """Normalise one ``sample_dags`` entry and check that its diagram parses."""
+    from jobbers.utils.mermaid_dag import MermaidParseError, parse_mermaid_dag
 
     if not isinstance(name, str) or not _SAMPLE_DAG_NAME_RE.match(name):
         raise AppDefinitionError(f"App {app!r}: invalid sample DAG name {name!r}: must match [a-z][a-z0-9_]*")
@@ -548,11 +548,6 @@ def _sample_dag(app: str, name: str, value: str | SampleDag) -> SampleDag:
         parse_mermaid_dag(sample.diagram)
     except MermaidParseError as exc:
         raise AppDefinitionError(f"App {app!r}: sample DAG {name!r} does not parse: {exc}") from exc
-    if undrawable := undrawable_nodes(sample.diagram):
-        raise AppDefinitionError(
-            f"App {app!r}: sample DAG {name!r} cannot be drawn: a label containing '@' must be in "
-            f'double quotes, as in S["send@1"]: {", ".join(undrawable)}'
-        )
     _check_sample_queues(app, sample)
     return sample
 

@@ -636,8 +636,5 @@ on, not config the app writes: the rule that apps define no queues stands.
 - **`default` with unlabelled edges is not offered.** Replacing it would move only the tasks
   whose edges say `|default|`. Refusing such samples was tried first and was too strict: a
   labelled start marker followed by unlabelled edges is an ordinary diagram.
-- **A label containing `@` must be in double quotes**, or declaring the app fails. Jobbers'
-  parser reads `S[sms.send@1]`, but mermaid can't draw it, so its author would only have found
-  out on the Apps page.
 - **Not built:** filling in task parameters (`to='ops@example.com'`). They need types and
   validation; the user edits them in Submit DAG.
