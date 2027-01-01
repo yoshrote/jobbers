@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PostgresType",
     "SQLiteNumeric",
+    "SQLiteOther",
     "encode_value",
     "postgres_text",
     "same_sqlite_time",
@@ -148,6 +149,20 @@ class SQLiteNumeric(UserDefinedType[Decimal]):
             return scaled if scaled == number else number
 
         return _result
+
+
+class SQLiteOther(UserDefinedType[Any]):
+    """
+    A SQLite column of a type SQLite has no meaning for, such as UUID.
+
+    It keeps text, except that text which looks like a number becomes one.
+    """
+
+    cache_ok = True
+
+    @property
+    def python_type(self) -> type[Any]:
+        return str
 
 
 class PostgresType(UserDefinedType[Any]):

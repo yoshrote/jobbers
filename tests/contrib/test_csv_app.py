@@ -1888,6 +1888,159 @@ async def test_two_mappings_for_one_table_are_refused(database, session_factory,
         await _import_into(database, "csv_widgets", "id\n4\n")
 
 
+# ── What a write depends on and what else it changes ─────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cell", ["20270101", "0", "1.5"])
+async def test_a_number_is_not_a_date_for_a_model_either(example_url, cell) -> None:
+    await _load_example(example_url)
+    _put(
+        "id,sku,name,price,quantity,active,created_at\n"
+        f"1,W-1,ok,1.50,1,true,{cell}\n2,W-2,ok,1.50,1,true,2027-01-01T00:00:00Z\n"
+    )
+    result = await _run_import(example_url, settings=_EXAMPLE_TABLES, table="example_widgets")
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 1)
+
+
+class _Ratio(BaseModel):
+    id: int
+    ratio: float
+
+
+@pytest.mark.asyncio
+async def test_a_model_does_not_hide_a_number_out_of_range(database, make_table) -> None:
+    await make_table("csv_t", "id INTEGER PRIMARY KEY, ratio FLOAT")
+    csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=_Ratio))
+    result = await _import_into(database, "csv_t", "id,ratio\n1,1e400\n2,1e5\n3,inf\n")
+    assert (result["rows_written"], result["rows_rejected"]) == (2, 1)
+
+
+_SELF = "id INTEGER PRIMARY KEY, p INTEGER REFERENCES csv_t DEFERRABLE INITIALLY {}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initially", ["IMMEDIATE", "DEFERRED"])
+@pytest.mark.parametrize(
+    ("how", "size"), [({}, 10), ({"atomic": True}, 10), ({"atomic": True}, 1), ({"mode": "replace"}, 1)]
+)
+@pytest.mark.parametrize(
+    ("rows", "ids"),
+    [
+        ("1,2\n2,\n", [1, 2]),
+        ("1,2\n2,\n2,\n", [1, 2]),  # the duplicate must not cost row 1 its place
+        ("1,2\n2,1\n2,1\n", [1, 2]),  # nor a pair that refers to each other
+    ],
+    ids=["valid", "a-duplicate", "a-cycle"],
+)
+async def test_a_bad_row_does_not_cost_one_that_refers_to_a_later_row(
+    postgres_only, database, session_factory, make_table, initially, how, size, rows, ids
+) -> None:
+    await make_table("csv_t", _SELF.format(initially))
+    _put(f"id,p\n{rows}")
+    settings = {**_for_table("csv_t"), "batch_size": size}
+    result = await _run_import(database, settings=settings, table="csv_t", **how)
+    assert result["rows_rejected"] == rows.count("\n") - len(ids)
+    assert await _query(session_factory, "SELECT id FROM csv_t ORDER BY id") == [(i,) for i in ids]
+
+
+@pytest.mark.asyncio
+async def test_a_broken_reference_within_the_table_costs_only_the_rows_that_need_it(
+    postgres_only, database, session_factory, make_table, memory_store
+) -> None:
+    await make_table("csv_t", _SELF.format("DEFERRED"))
+    # 1 to 40 each refer to the next, 40 to a row that is not there; 41 to 80 likewise, but 80 is whole.
+    lines = [f"{i},{i + 1 if i not in (40, 80) else ('99' if i == 40 else '')}" for i in range(1, 81)]
+    result = await _import_into(database, "csv_t", "id,p\n" + "\n".join(lines) + "\n")
+    assert (result["rows_written"], result["rows_rejected"]) == (40, 40)
+    assert await _query(session_factory, "SELECT min(id), count(*) FROM csv_t") == [(41, 40)]
+    rejected = _rows(memory_store["/exports/w.csv.rejects.csv"].getvalue())[1:]
+    assert [int(row[0]) for row in rejected] == list(range(1, 41))
+
+
+@pytest.mark.asyncio
+async def test_a_lone_row_is_written_without_reading_its_key_back(
+    postgres_only, database, session_factory, make_table
+) -> None:
+    # asyncpg cannot read this date, and a role may be allowed to insert but not to select.
+    await make_table("csv_t", "day DATE PRIMARY KEY")
+    await _import_into(database, "csv_t", "day\n10000-01-01\n")
+    how = {"mode": "upsert", "key_columns": ["day"]}
+    await _import_into(database, "csv_t", "day\n10000-01-02\n", **how)
+    assert await _query(session_factory, "SELECT count(*) FROM csv_t") == [(2,)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [
+        ("UUID", "a1f2661e-77e0-4dba-905d-075e5982f42a"),
+        ("STRING", "a b"),
+        ("STRING", "12"),
+        ("TIMESTAMP WITH TIME ZONE", "2027-01-01 00:00:00+00:00"),
+        ("MONEY", "1.5"),
+        ("NUMBER(10, 2)", "1.5"),
+    ],
+)
+async def test_sqlite_types_sqlalchemy_does_not_know_survive_a_round_trip(
+    database, session_factory, make_table, kind, value
+) -> None:
+    if not _is_sqlite(session_factory):
+        pytest.skip("only SQLite takes any word for a type")
+    await make_table("csv_t", f"id INTEGER PRIMARY KEY, v {kind}", f"INSERT INTO csv_t VALUES (1, '{value}')")
+    sql = "SELECT v, typeof(v) FROM csv_t"
+    before = await _query(session_factory, sql)
+    settings = _settings(database, **_for_table("csv_t"))
+    assert (await _run(settings, table="csv_t", filters={"v": value}))["rows"] == 1
+    result = await _run_import(database, settings=_for_table("csv_t"), table="csv_t", mode="replace")
+    assert result["rows_written"] == 1
+    assert await _query(session_factory, sql) == before
+
+
+@pytest.mark.asyncio
+async def test_text_sqlite_would_turn_into_another_number_is_rejected(
+    database, session_factory, make_table
+) -> None:
+    if not _is_sqlite(session_factory):
+        pytest.skip("only SQLite takes any word for a type")
+    await make_table("csv_t", "id INTEGER PRIMARY KEY, code STRING, price MONEY")
+    result = await _import_into(database, "csv_t", "id,code,price\n1,007,1\n2,7,1.50\n3,nan,1\n")
+    assert (result["rows_written"], result["rows_rejected"]) == (2, 1)
+    assert await _query(session_factory, "SELECT id, code FROM csv_t ORDER BY id") == [(2, 7), (3, "nan")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["CASCADE", "SET NULL", None])
+@pytest.mark.parametrize("target", ["sku", "id"])
+async def test_an_upsert_may_not_change_other_tables(
+    database, session_factory, make_table, action, target
+) -> None:
+    kind, value, new = ("INTEGER", 1, 2) if target == "id" else ("VARCHAR(9)", "'A'", "B")
+    await make_table(
+        "csv_parent",
+        "id INTEGER PRIMARY KEY, sku VARCHAR(9) UNIQUE",
+        "INSERT INTO csv_parent VALUES (1, 'A')",
+    )
+    on_update = f"ON UPDATE {action}" if action else ""
+    await make_table(
+        "csv_child",
+        f"r {kind} REFERENCES csv_parent ({target}) {on_update}",
+        *([f"INSERT INTO csv_child VALUES ({value})"] if action else []),
+    )
+    key = "id" if target == "sku" else "sku"
+    content = "id,sku\n1,B\n" if target == "sku" else "id,sku\n2,A\n"
+    upsert = _import_into(database, "csv_parent", content, mode="upsert", key_columns=[key])
+    if action is None:
+        assert (await upsert)["rows_written"] == 1
+        assert await _query(session_factory, f"SELECT {target} FROM csv_parent") == [(new,)]
+        return
+    with pytest.raises(ValueError, match="foreign keys of csv_child"):
+        await upsert
+    # The column they refer to may still be the key (id) or left out (sku).
+    how = {"mode": "upsert", "key_columns": ["id"], "column_map": {"sku": None}}
+    assert (await _import_into(database, "csv_parent", "id,sku\n1,A\n", **how))["rows_written"] == 1
+
+
 # ── With the email app ────────────────────────────────────────────────────────
 
 

@@ -59,7 +59,9 @@ missing or too old, the process refuses to start and names it; that includes the
 Put credentials in `storage_options`, not in `storage_url`, which the API shows.
 
 Anyone who can submit a task can export any table in `allowed_tables`, with every column, and can
-change or delete any row of a table in `writable_tables`.
+change or delete any row of a table in `writable_tables`. An import that would change another table
+through a foreign key is refused, but the app doesn't look at triggers: one on a writable table can
+change anything its owner allows.
 
 ## `csv.export` version 1
 
@@ -110,7 +112,7 @@ lifecycle rule for incomplete multipart uploads.
 | --- | --- | --- |
 | `table` | `str` | The table, written as it is in `writable_tables`. |
 | `path` | `str` | The file, relative to `storage_url`, with the same rules as for an export. |
-| `mode` | `str` | `insert` (the default) adds rows. `upsert` updates the rows whose `key_columns` match and adds the rest. `replace` deletes the table's rows first; it is refused if another table's foreign key would delete or change that table's rows too (`ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`), or if other tables inherit from it. |
+| `mode` | `str` | `insert` (the default) adds rows. `upsert` updates the rows whose `key_columns` match and adds the rest; it is refused if it would update a column that another table follows with a foreign key (`ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`). `replace` deletes the table's rows first; it is refused if another table's foreign key would delete or change that table's rows too (`ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`), or if other tables inherit from it. |
 | `key_columns` | `list[str]` | For `upsert` only, and required there: the primary key, or the columns of a unique constraint. |
 | `column_map` | `dict` | The column for each header that isn't named after one, as in `{"SKU code": "sku"}`. `null` ignores that header. |
 | `atomic` | `bool` | Import in one transaction. By default each batch of `batch_size` rows is committed on its own. `replace` is always one transaction. |
@@ -123,7 +125,8 @@ The file is UTF-8 with a header row, and its values are written as an export wri
 needs a UTC offset if its column has a time zone, and may not have one if it doesn't. A bare
 number, such as `20270101`, is not a date or time, and nor are `tomorrow` and `01/02/2027`. A number with more decimal places than a
 PostgreSQL column keeps is rounded by PostgreSQL. SQLite can't store `NaN`, or more than about 15
-digits of a decimal, so a value that would change there is refused. Every
+digits of a decimal, so a value that would change there is refused. Nor can a SQLite column of a type such as `STRING` or
+`UUID` hold text that looks like a number, such as `007`, which SQLite would store as 7. Every
 header must be a column or be in `column_map`, or the import fails before it changes anything.
 Columns the file leaves out get their default, or in an `upsert` keep their value. With the
 default `null_value`, an empty cell is NULL, or an empty string in a text column that can't be
@@ -146,8 +149,9 @@ constraint) doesn't stop the import. It goes to `<path>.rejects.csv`, as it was,
 Only an error that blames the data rejects a row. Anything else the database reports, such as a
 timeout, a deadlock, a full disk or no permission, stops the import. So does a row that breaks a
 constraint checked only at the commit, where the database doesn't say which row it was: a deferred
-foreign key on SQLite, or on PostgreSQL one from the table to itself in an `atomic` or `replace`
-import, whose rows may refer to later ones.
+foreign key on SQLite, or on PostgreSQL a deferrable one from the table to itself in an `atomic` or
+`replace` import, whose rows may refer to any later one. In other imports they may refer to later
+rows of the same batch.
 
 The task completes even so: check `rows_rejected`, in a router for example, if that matters. It
 fails only if every row was rejected, and then `replace` leaves the table as it was. An import
@@ -209,6 +213,8 @@ async def make_orders_importable() -> None:
   (`dict[str, int]`, a nested model, `Any`), not as `Base64Bytes` or `Json`. JSON's own null arrives as
   `None` too, and is stored as NULL. An empty cell reaches the model even if the column can't be
   NULL, so a validator can fill it in. A row the model refuses is rejected with its message.
+- A bare number in a date or time column, or one too big for a float column, is rejected before the
+  model sees it.
 - What the fields hold is stored, whatever `model_dump` would give, and is checked against the
   column just as a cell is without a model. A key column may not become `None`.
 - Only the columns in the file are written. A model's default for a column the file lacks is not.

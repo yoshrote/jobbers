@@ -29,7 +29,7 @@ from jobbers.contrib.csv.files import check_key
 from jobbers.contrib.csv.mapping import mapping_for
 from jobbers.contrib.csv.tables import (
     check_keys,
-    check_replaceable,
+    check_no_side_effects,
     check_upsertable,
     column_named,
     deferrable_constraints,
@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 
     from jobbers.contrib.csv.codecs import Codec
     from jobbers.contrib.csv.files import FileStore, PendingFile
+    from jobbers.contrib.csv.tables import Deferrable
 
 __all__ = ["REASON_COLUMN", "ImportRequest", "ImportRun", "Mode", "RowWriter", "Source", "open_import"]
 
@@ -270,12 +271,14 @@ class RowWriter:
         request: ImportRequest,
         *,
         dialect: str,
-        deferrable: Sequence[str] = (),
+        deferrable: Deferrable,
     ) -> None:
         statement: Any = insert(table)
         if request.mode == "upsert":
             statement = self._upsert(table, list(codecs), request.key_columns, dialect)
-        self._deferrable = ", ".join(deferrable)
+        self._deferrable = deferrable
+        # In one transaction a row may refer to one in a later batch, so the commit checks that.
+        self._check_itself = bool(deferrable.to_itself) and not request.one_transaction
         # Parameters by position, since a column's name may not be one SQL can use for them; and
         # not like any column's, which SQLAlchemy would take for a value of that column.
         prefix = "v"
@@ -284,7 +287,7 @@ class RowWriter:
         self._parameters = {name: f"{prefix}{i}" for i, name in enumerate(codecs)}
         self._statement = statement.values(
             {name: codec.parameter(self._parameters[name]) for name, codec in codecs.items()}
-        )
+        ).inline()  # or SQLAlchemy reads back the key of a row written alone, which may not be readable
 
     @staticmethod
     def _upsert(table: Table, names: Sequence[str], key_columns: Sequence[str], dialect: str) -> Any:
@@ -307,33 +310,68 @@ class RowWriter:
         They go as one batch. If the database refuses it, they go again one at a time, so a
         duplicate or a broken constraint costs only its own row.
         """
-        if not rows:
+        if not rows or await self._try(conn, rows) is None:
             return []
-        if await self._try(conn, [r.values for r in rows]) is None:
-            return []
+        if not self._check_itself:
+            refused = await self._one_by_one(conn, rows)
+        else:
+            refused = await self._with_later_rows(conn, rows)
+        return [Rejected(row.raw, why) for row, why in refused]
+
+    async def _one_by_one(
+        self, conn: AsyncConnection, rows: list[ParsedRow], *, check_itself: bool = True
+    ) -> list[tuple[ParsedRow, str]]:
+        """Write each of *rows* by itself; return those refused, and why."""
         refused = []
         for row in rows:
-            if (why := await self._try(conn, [row.values])) is not None:
-                refused.append(Rejected(row.raw, why))
+            if (why := await self._try(conn, [row], check_itself=check_itself)) is not None:
+                refused.append((row, why))
         return refused
 
-    async def _try(self, conn: AsyncConnection, values: list[dict[str, Any]]) -> str | None:
-        """Write *values* in a savepoint; return why the database refused them, or None."""
-        parameters = [{self._parameters[name]: v for name, v in row.items()} for row in values]
+    async def _with_later_rows(
+        self, conn: AsyncConnection, rows: list[ParsedRow]
+    ) -> list[tuple[ParsedRow, str]]:
+        """Write *rows* one by one where each may refer to a later one; return those refused, and why."""
+        async with conn.begin_nested() as together:
+            refused = await self._one_by_one(conn, rows, check_itself=False)
+            if await self._try(conn, []) is None:
+                return refused
+            await together.rollback()
+        # Some row refers to none there is, and the database doesn't say which. So try each, and
+        # those refused again once others are in, until that helps no more. Each pass goes the
+        # other way, or a long chain of rows would take as many passes.
+        refused = [(row, "") for row in rows]
+        while refused:
+            again = await self._one_by_one(conn, [row for row, _ in refused])
+            settled = len(again) in (0, len(refused))
+            refused = again[::-1]
+            if settled:
+                break
+        return sorted(refused, key=lambda item: item[0].raw.line)
+
+    async def _try(
+        self, conn: AsyncConnection, rows: list[ParsedRow], *, check_itself: bool = True
+    ) -> str | None:
+        """Write *rows* in a savepoint; return why the database refused them, or None."""
+        parameters = [{self._parameters[name]: v for name, v in row.values.items()} for row in rows]
+        late, now = self._deferrable.to_itself, self._deferrable.others
+        if check_itself and self._check_itself:
+            late, now = (), (*late, *now)
         try:
             async with conn.begin_nested():
-                await self._set_constraints(conn, "DEFERRED")  # rows may refer to later ones
-                await conn.execute(self._statement, parameters)
-                await self._set_constraints(conn, "IMMEDIATE")  # not at the commit, which blames no row
+                if parameters:
+                    await self._set_constraints(conn, (*late, *now), "DEFERRED")
+                    await conn.execute(self._statement, parameters)
+                await self._set_constraints(conn, now, "IMMEDIATE")  # not at the commit, which blames no row
         except (DBAPIError, OverflowError) as exc:
             if not is_row_fault(exc):
                 raise  # no row is to blame: a lost connection, a deadlock, a full disk, no permission
             return reason(exc)
         return None
 
-    async def _set_constraints(self, conn: AsyncConnection, when: str) -> None:
-        if self._deferrable:
-            await conn.exec_driver_sql(f"SET CONSTRAINTS {self._deferrable} {when}")
+    async def _set_constraints(self, conn: AsyncConnection, names: Sequence[str], when: str) -> None:
+        if names:
+            await conn.exec_driver_sql(f"SET CONSTRAINTS {', '.join(names)} {when}")
 
 
 class Rejects:
@@ -452,23 +490,20 @@ class ImportRun:
         """Make everything the import needs, refusing what cannot work before anything is written."""
         request, dialect = self._request, conn.dialect.name
         target = await conn.run_sync(reflect, request.table)
-        if request.mode == "upsert":
-            await conn.run_sync(check_keys, target, request.key_columns)
-        if request.mode == "replace":
-            await conn.run_sync(check_replaceable, target)
-        # In one transaction a row may refer to one in a later batch, so leave that to the commit.
-        deferrable = await conn.run_sync(
-            deferrable_constraints, target, to_itself=not request.one_transaction
-        )
-        await conn.rollback()
         mapping = mapping_for(
             request.table, default_schema=conn.dialect.default_schema_name, any_case=dialect == "sqlite"
         )
         parser = RowParser(
             target, self._source.header, request, dialect=dialect, model=mapping.model if mapping else None
         )
+        updated: set[str] = set()
         if request.mode == "upsert":
+            await conn.run_sync(check_keys, target, request.key_columns)
             check_upsertable(target, parser.names, dialect)
+            updated = set(parser.names) - set(request.key_columns)
+        await conn.run_sync(check_no_side_effects, target, replace=request.mode == "replace", updated=updated)
+        deferrable = await conn.run_sync(deferrable_constraints, target)
+        await conn.rollback()
         return (
             target,
             parser,

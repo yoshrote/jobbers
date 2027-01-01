@@ -50,6 +50,7 @@ from sqlalchemy.types import NullType
 from jobbers.contrib.csv.values import (
     PostgresType,
     SQLiteNumeric,
+    SQLiteOther,
     encode_value,
     postgres_text,
     same_sqlite_time,
@@ -141,16 +142,25 @@ class Codec:
 class NumberCodec(Codec):
     """A column of floats or decimals, either of which may not hold the number it is given."""
 
+    def for_model(self, cell: str) -> Any:
+        if _is_number(cell) and isinstance(self.column.type, Float):
+            self._check_range(cell, float(cell))  # the model's own float would not show it
+        return cell
+
+    @staticmethod
+    def _check_range(value: Any, number: float) -> None:
+        digits = str(value).lower().partition("e")[0]
+        became_infinite = math.isinf(number) and re.search("[0-9]", digits)
+        became_zero = number == 0 and re.search("[1-9]", digits)
+        if became_infinite or became_zero:
+            raise ValueError(f"is outside the range of a float: it would become {number}")
+
     def _checked(self, value: Any) -> Any:
         number = super()._checked(value)
         if self._sqlite and math.isnan(number):
             raise ValueError("may not be NaN, which SQLite stores as NULL")
         if isinstance(number, float):
-            digits = str(value).lower().partition("e")[0]
-            if (math.isinf(number) and re.search("[0-9]", digits)) or (
-                number == 0 and re.search("[1-9]", digits)
-            ):
-                raise ValueError(f"is outside the range of a float: it would become {number}")
+            self._check_range(value, number)
         elif isinstance(self.column.type, SQLiteNumeric):
             stored = sqlite_number(number)
             if Decimal(repr(stored)) != number:
@@ -195,6 +205,10 @@ class TimeCodec(Codec):
             text = func.regexp_replace(text, r"([+-]\d\d)$", r"\1:00")
         return text.label(self.column.name)
 
+    def for_model(self, cell: str) -> Any:
+        self._refuse_number(cell)  # the model would make a time of it, and nothing would show that
+        return cell
+
     def from_model(self, value: Any) -> Any:
         if self._sqlite and isinstance(value, dt.datetime) and value.utcoffset() == dt.timedelta(0):
             # SQLite has no time zone columns, so a model that keeps its times in UTC says so here.
@@ -215,12 +229,16 @@ class TimeCodec(Codec):
             if match := self._iso.fullmatch(value):
                 self._check_offset(bool(match.groupdict().get("offset")))
                 return value
-        if _is_number(value):
-            # Pydantic reads it as a Unix timestamp: 20270101 is a day in 1970.
-            raise ValueError("must be in ISO 8601 form, such as 2027-01-31 or 12:30:00, not a number")
+        self._refuse_number(value)
         time = super()._checked(value)
         self._check_offset(getattr(time, "tzinfo", None) is not None)
         return time
+
+    @staticmethod
+    def _refuse_number(value: Any) -> None:
+        if _is_number(value):
+            # Pydantic reads it as a Unix timestamp: 20270101 is a day in 1970.
+            raise ValueError("must be in ISO 8601 form, such as 2027-01-31 or 12:30:00, not a number")
 
     def _check_offset(self, given: bool) -> None:
         # Left alone, SQLite drops an offset, and PostgreSQL takes a time without one to be in
@@ -244,6 +262,22 @@ class TextCodec(Codec):
             raise ValueError(
                 f"needs PostgreSQL's text for a {self._pg_type}, not a {type(value).__name__}"
             ) from exc
+
+
+class SQLiteOtherCodec(Codec):
+    """A SQLite column of a type only its users know, carried as text."""
+
+    _NUMBER = re.compile(r"\s*[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?\s*", re.IGNORECASE | re.ASCII)
+
+    def _checked(self, value: Any) -> Any:
+        if isinstance(value, (bytes, memoryview)):
+            raise ValueError("may not be binary")
+        text = encode_value(value)
+        if self._NUMBER.fullmatch(text):
+            stored = encode_value(sqlite_number(Decimal(text.strip())))
+            if stored != text:
+                raise ValueError(f"is not stored as it is by SQLite: it would become {stored}")
+        return text
 
 
 class JsonCodec(Codec):
@@ -315,6 +349,7 @@ _CODECS: tuple[tuple[tuple[type[TypeEngine[Any]], ...], type[Codec]], ...] = (
     ((LargeBinary,), BinaryCodec),
     ((Date, DateTime, Time), TimeCodec),
     ((Float, Numeric, SQLiteNumeric), NumberCodec),
+    ((SQLiteOther,), SQLiteOtherCodec),
     ((Boolean, Integer, String, Uuid), Codec),
 )
 

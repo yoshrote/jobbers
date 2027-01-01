@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import re
 import warnings
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import Float, Integer, MetaData, Numeric, Table, inspect, text
 from sqlalchemy.dialects.postgresql import DOMAIN
 from sqlalchemy.exc import NoSuchTableError, SAWarning
 
 from jobbers.contrib.csv.codecs import PG_TYPE
-from jobbers.contrib.csv.values import SQLiteNumeric
+from jobbers.contrib.csv.values import SQLiteNumeric, SQLiteOther
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -18,8 +20,9 @@ if TYPE_CHECKING:
     from sqlalchemy import Column, Connection
 
 __all__ = [
+    "Deferrable",
     "check_keys",
-    "check_replaceable",
+    "check_no_side_effects",
     "check_upsertable",
     "column_named",
     "deferrable_constraints",
@@ -44,12 +47,28 @@ def reflect(conn: Connection, name: str) -> Table:
     except NoSuchTableError as exc:
         raise ValueError(f"table {name!r} is in allowed_tables but not in the database") from exc
     if conn.dialect.name == "sqlite":
-        for column in table.columns:
-            if isinstance(column.type, Numeric) and not isinstance(column.type, Float):
-                column.type = SQLiteNumeric(column.type.scale)
+        _note_sqlite_types(conn, table)
     elif conn.dialect.name == "postgresql":
         _note_postgres_types(conn, table)
     return table
+
+
+def _note_sqlite_types(conn: Connection, table: Table) -> None:
+    """
+    Tell the decimal columns from those SQLAlchemy only calls so.
+
+    SQLite takes any word for a type, such as UUID, and SQLAlchemy calls what it doesn't know NUMERIC.
+    """
+    declared = conn.execute(
+        text("SELECT name, type FROM pragma_table_xinfo(:name, :schema)"),
+        {"name": table.name, "schema": table.schema or "main"},
+    )
+    for name, kind in declared:
+        column = table.columns.get(name)
+        if column is None or not isinstance(column.type, Numeric) or isinstance(column.type, Float):
+            continue
+        decimal = re.search("NUM|DEC|MONEY|CURR|FIXED", kind.upper())
+        column.type = SQLiteNumeric(column.type.scale) if decimal else SQLiteOther()
 
 
 def _note_postgres_types(conn: Connection, table: Table) -> None:
@@ -83,25 +102,30 @@ def column_named(table: Table, name: str) -> Column[Any]:
     return column
 
 
-def deferrable_constraints(conn: Connection, table: Table, *, to_itself: bool) -> list[str]:
-    """
-    Return the quoted names of *table*'s constraints that may be checked as late as the commit.
+@dataclass(frozen=True)
+class Deferrable:
+    """The quoted names of a table's constraints that may be checked as late as the commit."""
 
-    *to_itself* says whether to include foreign keys to *table* itself. SQLite does not say which
-    constraints are deferred, so for it the answer is none.
-    """
+    #: Foreign keys from the table to itself, whose rows may refer to later ones.
+    to_itself: tuple[str, ...] = ()
+    others: tuple[str, ...] = ()
+
+
+def deferrable_constraints(conn: Connection, table: Table) -> Deferrable:
+    """Return *table*'s deferrable constraints; none on SQLite, which does not say which are."""
     if conn.dialect.name != "postgresql":
-        return []
-    return list(
-        conn.scalars(
-            text(
-                "SELECT format('%I.%I', nspname, conname) FROM pg_constraint "
-                "JOIN pg_namespace ON pg_namespace.oid = connamespace "
-                "WHERE condeferrable AND conrelid = CAST(CAST(:name AS text) AS regclass) "
-                "AND (:to_itself OR conrelid <> confrelid)"
-            ),
-            {"name": _quoted(conn, table), "to_itself": to_itself},
-        )
+        return Deferrable()
+    found = conn.execute(
+        text(
+            "SELECT format('%I.%I', nspname, conname), conrelid = confrelid FROM pg_constraint "
+            "JOIN pg_namespace ON pg_namespace.oid = connamespace "
+            "WHERE condeferrable AND conrelid = CAST(CAST(:name AS text) AS regclass) ORDER BY 1"
+        ),
+        {"name": _quoted(conn, table)},
+    ).all()
+    return Deferrable(
+        to_itself=tuple(name for name, to_itself in found if to_itself),
+        others=tuple(name for name, to_itself in found if not to_itself),
     )
 
 
@@ -156,10 +180,41 @@ def check_upsertable(table: Table, names: Collection[str], dialect: str) -> None
         )
 
 
-def check_replaceable(conn: Connection, table: Table) -> None:
-    """Refuse a replace whose delete would also delete or change rows of another table."""
-    if conn.dialect.name == "postgresql":
-        heirs = conn.scalars(
+def check_no_side_effects(conn: Connection, table: Table, *, replace: bool, updated: Collection[str]) -> None:
+    """
+    Refuse an import that would change another table, which may not be writable.
+
+    *replace* says that it deletes *table*'s rows first; *updated* names the columns it updates.
+    """
+    if replace:
+        if heirs := ", ".join(sorted(_heirs(conn, table))):
+            raise ValueError(
+                f"mode 'replace' deletes the rows of {table.fullname!r} first, and with them those of "
+                f"{heirs}, which inherit from it"
+            )
+        if affected := ", ".join(sorted({name for name, _ in _followers(conn, table, "delete")})):
+            raise ValueError(
+                f"mode 'replace' deletes the rows of {table.fullname!r} first, and the foreign keys of "
+                f"{affected} would delete or change theirs with them; use 'upsert'"
+            )
+    if updated:
+        # A generated column may follow from any other.
+        names = {*updated, *(c.name for c in table.columns if c.computed is not None)}
+        hit = {(name, column) for name, column in _followers(conn, table, "update") if column in names}
+        if hit:
+            raise ValueError(
+                f"this upsert updates {', '.join(sorted({column for _, column in hit}))}, and the foreign "
+                f"keys of {', '.join(sorted({name for name, _ in hit}))} would change theirs with it; leave "
+                "it out with column_map, or make it the key"
+            )
+
+
+def _heirs(conn: Connection, table: Table) -> list[str]:
+    """Return the tables that inherit from *table*, other than as its partitions."""
+    if conn.dialect.name != "postgresql":
+        return []
+    return list(
+        conn.scalars(
             text(
                 "SELECT CAST(CAST(inhrelid AS regclass) AS text) FROM pg_inherits "
                 "JOIN pg_class ON oid = inhparent "
@@ -167,49 +222,52 @@ def check_replaceable(conn: Connection, table: Table) -> None:
             ),
             {"name": _quoted(conn, table)},
         )
-        if names := ", ".join(sorted(heirs)):
-            raise ValueError(
-                f"mode 'replace' deletes the rows of {table.fullname!r} first, and with them those of "
-                f"{names}, which inherit from it"
-            )
-        affected = list(
-            conn.scalars(
+    )
+
+
+def _followers(conn: Connection, table: Table, event: Literal["delete", "update"]) -> list[tuple[str, str]]:
+    """
+    Return the tables whose rows change on *event* in *table*, each with a column of it they refer to.
+
+    That is, those with a foreign key ON DELETE or ON UPDATE CASCADE, SET NULL or SET DEFAULT.
+    """
+    if conn.dialect.name == "postgresql":
+        action = {"delete": "confdeltype", "update": "confupdtype"}[event]
+        return [
+            (name, column)
+            for name, column in conn.execute(
                 text(
-                    "SELECT DISTINCT CAST(CAST(conrelid AS regclass) AS text) FROM pg_constraint "
-                    "WHERE contype = 'f' AND confdeltype IN ('c', 'n', 'd') AND conrelid <> confrelid "
+                    "SELECT CAST(CAST(conrelid AS regclass) AS text), attname FROM pg_constraint "
+                    "JOIN pg_attribute ON attrelid = confrelid AND attnum = ANY (confkey) "
+                    f"WHERE contype = 'f' AND {action} IN ('c', 'n', 'd') AND conrelid <> confrelid "
                     "AND confrelid = CAST(CAST(:name AS text) AS regclass)"
                 ),
                 {"name": _quoted(conn, table)},
             )
-        )
-    elif conn.dialect.name == "sqlite":
-        # SQLAlchemy leaves out ON DELETE for a key declared on its column.
-        master = f"{conn.dialect.identifier_preparer.quote(table.schema or 'main')}.sqlite_master"
-        affected = list(
-            conn.scalars(
-                text(
-                    f"SELECT DISTINCT m.name FROM {master} AS m, pragma_foreign_key_list(m.name, :schema) AS k "
-                    "WHERE m.type = 'table' AND lower(k.\"table\") = lower(:name) "
-                    "AND lower(m.name) <> lower(:name) "
-                    "AND k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT')"
-                ),
-                {"name": table.name, "schema": table.schema or "main"},
-            )
-        )
-    else:
-        target = (table.name.lower(), table.schema)
-        affected = [
-            name
-            for (schema, name), keys in inspect(conn).get_multi_foreign_keys(schema=table.schema).items()
-            if (name.lower(), schema) != target
-            and any(
-                (k["referred_table"].lower(), k["referred_schema"]) == target
-                and (k["options"].get("ondelete") or "").upper() in ("CASCADE", "SET NULL", "SET DEFAULT")
-                for k in keys
-            )
         ]
-    if affected:
-        raise ValueError(
-            f"mode 'replace' deletes the rows of {table.fullname!r} first, and the foreign keys of "
-            f"{', '.join(sorted(affected))} would delete or change theirs with them; use 'upsert'"
+    if conn.dialect.name == "sqlite":
+        # SQLAlchemy leaves out the actions of a key declared on its column.
+        master = f"{conn.dialect.identifier_preparer.quote(table.schema or 'main')}.sqlite_master"
+        found = conn.execute(
+            text(
+                f'SELECT m.name, k.seq, k."to" FROM {master} AS m, '
+                "pragma_foreign_key_list(m.name, :schema) AS k "
+                "WHERE m.type = 'table' AND lower(k.\"table\") = lower(:name) "
+                f"AND lower(m.name) <> lower(:name) AND k.on_{event} IN ('CASCADE', 'SET NULL', 'SET DEFAULT')"
+            ),
+            {"name": table.name, "schema": table.schema or "main"},
         )
+        # A key that names no column refers to the primary key.
+        key = table.primary_key.columns.keys()
+        spelled = {name.lower(): name for name in table.columns.keys()}
+        return [(name, spelled[to.lower()] if to else key[seq]) for name, seq, to in found]
+    keys = inspect(conn).get_multi_foreign_keys(schema=table.schema)
+    return [
+        (name, column)
+        for (schema, name), references in keys.items()
+        for k in references
+        if (name, schema) != (table.name, table.schema)
+        and (k["referred_table"], k["referred_schema"]) == (table.name, table.schema)
+        and (k["options"].get(f"on{event}") or "").upper() in ("CASCADE", "SET NULL", "SET DEFAULT")
+        for column in k["referred_columns"]
+    ]

@@ -768,6 +768,18 @@ constraints are checked per savepoint on PostgreSQL (foreign keys from a table t
 one-transaction import, and SQLite cannot do it); a float out of range and a document nested too deeply
 are rejected; and a mapping is found whether or not its table is written with the schema.
 
+### 13.5.5 A sixth review
+
+- **What a write touches or depends on.** An `upsert` could change another table through `ON UPDATE`, as a
+  `replace` could through `ON DELETE`; one check, `check_no_side_effects`, now covers both. Foreign keys
+  from a table to itself are their own kind (`Deferrable.to_itself`): a batch the database refuses is written
+  row by row with them deferred and checked together, and only if that fails is each row tried alone,
+  in passes. A group of rows that refer to each other is then refused along with a broken one in the same batch.
+- **A model hid what its cell was**: a bare number became a 1970 date, and `1e400` infinity. `for_model`
+  refuses those before the model runs.
+- **SQLAlchemy's additions**: a `RETURNING` on single-row inserts, and `NUMERIC` for any SQLite type it
+  doesn't know, which are now carried as text (`SQLiteOther`).
+
 ### 13.6 The `csv` example, `CsvMapping` and the two-app DAG (B4, B5)
 
 Phase B is complete.
