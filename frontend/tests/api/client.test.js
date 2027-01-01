@@ -8,7 +8,7 @@ const mockFetch = vi.fn()
 globalThis.fetch = mockFetch
 
 // Re-import after stub is in place.
-const { getTaskList, submitTask, getDLQ, cancelTask } = await import('../../src/api/client.js')
+const { getTaskList, submitTask, getDLQ, cancelTask, getApps, getApp } = await import('../../src/api/client.js')
 
 function makeResponse(data, ok = true, status = 200) {
   return {
@@ -22,6 +22,14 @@ describe('api/client', () => {
   beforeEach(() => mockFetch.mockReset())
 
   describe('URL construction', () => {
+    it('gets the app list and one app by its encoded name', async () => {
+      mockFetch.mockResolvedValue(makeResponse([]))
+      await getApps()
+      await getApp('email')
+      expect(mockFetch.mock.calls[0][0]).toMatch(/\/apps$/)
+      expect(mockFetch.mock.calls[1][0]).toMatch(/\/apps\/email$/)
+    })
+
     it('appends non-empty, non-null params as a query string', async () => {
       mockFetch.mockResolvedValue(makeResponse({ tasks: [] }))
       await getTaskList({ queue: 'default', limit: 20 })

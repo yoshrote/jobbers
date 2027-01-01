@@ -155,7 +155,7 @@ from jobbers.models.queue_config import QUEUE_NAME_RE
 from jobbers.models.task_status import TaskStatus
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
 
 class MermaidParseError(ValueError):
@@ -213,10 +213,13 @@ class _Arm(NamedTuple):
 # Strip trailing reserved {status_info} from a label before grammar parsing.
 _STATUS_SUFFIX_RE = re.compile(r"\{[^}]*\}\s*$")
 
+# A task name: one or more identifiers joined by dots (``my_task``, ``email.send``).
+TASK_NAME_PATTERN = r"[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*"
+
 # Parses: task_name[@version][(params)]. The retired :queue segment is still matched, so
 # it can be rejected with a message naming its replacement rather than as a bad label.
 _LABEL_RE = re.compile(
-    r"^(?P<name>[a-zA-Z_][a-zA-Z0-9_]*)(?:@(?P<version>\d+))?(?::(?P<queue>[a-zA-Z_][a-zA-Z0-9_]*))?(?:\((?P<params>[^)]*)\))?$"
+    rf"^(?P<name>{TASK_NAME_PATTERN})(?:@(?P<version>\d+))?(?::(?P<queue>[a-zA-Z_][a-zA-Z0-9_]*))?(?:\((?P<params>[^)]*)\))?$"
 )
 
 # Start marker (mermaid circle): not a task. Its labelled '-->' edges set root queues.
@@ -240,6 +243,9 @@ _ARROWISH_RE = re.compile(r"--|==|->|<-|-\.|~~~")
 
 # The retired fan-out spellings, which now fail as unknown arrows with a pointer to '==>'.
 _LEGACY_FANOUT_RE = re.compile(r'-->>|--"[^"]*">>')
+
+# What mermaid cannot read in a label outside double quotes (undrawable_nodes).
+_NEEDS_QUOTES_RE = re.compile(r"[@()]")
 
 # Strip :::classname suffixes that remain after node-label removal.
 _CLASS_SUFFIX_RE = re.compile(r":::\w+")
@@ -329,40 +335,35 @@ def _parse_param_value(raw: str) -> Any:
     return s
 
 
-def _parse_params(raw: str) -> dict[str, Any]:
+def _iter_param_spans(raw: str) -> Iterator[tuple[str, int, int]]:
     """
-    Parse ``'key=val, key=val, ...'`` into a dict with type-coerced values.
+    Yield each ``key=val`` in *raw* as ``(key, start, end)``: its raw value is ``raw[start:end]``.
 
-    Handles quoted values that contain commas or spaces.
+    Handles quoted values that contain commas or spaces; a span includes the quotes.
     """
-    result: dict[str, Any] = {}
     pos = 0
-    s = raw.strip()
-    while pos < len(s):
+    while pos < len(raw):
         # Skip whitespace / comma separators.
-        while pos < len(s) and s[pos] in " \t,":
+        while pos < len(raw) and raw[pos] in " \t,":
             pos += 1
-        if pos >= len(s):
-            break
-        key_m = re.match(r"([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*", s[pos:])
+        key_m = re.match(r"([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*", raw[pos:])
         if not key_m:
-            break
-        key = key_m.group(1)
-        pos += key_m.end()
+            return
+        start = pos + key_m.end()
         # Read value: quoted or up to next comma.
-        if pos < len(s) and s[pos] in ('"', "'"):
-            quote = s[pos]
-            end = s.find(quote, pos + 1)
-            val_raw = s[pos : end + 1] if end != -1 else s[pos:]
-            pos = end + 1 if end != -1 else len(s)
+        if start < len(raw) and raw[start] in ('"', "'"):
+            closing = raw.find(raw[start], start + 1)
+            end = pos = closing + 1 if closing != -1 else len(raw)
         else:
-            comma = s.find(",", pos)
-            if comma == -1:
-                val_raw, pos = s[pos:], len(s)
-            else:
-                val_raw, pos = s[pos:comma], comma + 1
-        result[key] = _parse_param_value(val_raw)
-    return result
+            comma = raw.find(",", start)
+            end = comma if comma != -1 else len(raw)
+            pos = end + 1
+        yield key_m.group(1), start, end
+
+
+def _parse_params(raw: str) -> dict[str, Any]:
+    """Parse ``'key=val, key=val, ...'`` into a dict with type-coerced values."""
+    return {key: _parse_param_value(raw[start:end]) for key, start, end in _iter_param_spans(raw)}
 
 
 def _parse_label(label: str) -> ParsedLabel:
@@ -551,6 +552,30 @@ def _lex_mermaid(text: str) -> LexedDiagram:
         _extract_edges_from_line(cleaned, success_edges, fanout_edges, fanin_edges)
 
     return LexedDiagram(node_labels, router_labels, success_edges, fanout_edges, fanin_edges, start_ids)
+
+
+def undrawable_nodes(text: str) -> list[str]:
+    """
+    Return the nodes in *text*, as written, whose label needs double quotes and lacks them.
+
+    This parser reads an ``@`` or parentheses in any label, but outside double quotes mermaid
+    takes them for its own syntax and cannot draw the diagram: ``S[send@1]`` and
+    ``S['send(x=1)']`` fail, ``S["send@1(x=1)"]`` works.
+    """
+    found: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if _SKIP_LINE_RE.match(line):
+            continue
+        # Task nodes come out before routers are looked for, as in _lex_mermaid.
+        for pattern in (_NODE_RE, _ROUTER_NODE_RE):
+            found += [
+                m.group(0)
+                for m in pattern.finditer(line)
+                if _NEEDS_QUOTES_RE.search(m.group(3) or m.group(4) or "")
+            ]
+            line = pattern.sub(lambda m: m.group(1), line)
+    return found
 
 
 def _take_start_edges(lexed: LexedDiagram) -> dict[str, str]:

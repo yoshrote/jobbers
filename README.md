@@ -274,6 +274,17 @@ The worker hot path (enqueue, dequeue, state transitions) is equivalent across R
 
 ---
 
+## Applications
+
+Tasks and routers can be packaged as **applications**, so DAG authors can use them: an app bundles its tasks and routers (namespaced, like `email.send`) with typed settings read from a config file and `JOBBERS_APP_<APP>__<FIELD>` env vars, versioned migrations for the SQL tables or Redis keys it needs, and startup/shutdown hooks. An app defines no queues: the deployment owns those, and DAG edges name them. Apps can be published as pip packages through the `jobbers.apps` entry-point group, and a deployment picks which ones to load:
+
+```bash
+jobbers_migrate --app email --app csv     # apply app migrations (--status, --dry-run)
+jobbers_worker  --app email --app csv     # or JOBBERS_APPS=email,csv, or a JOBBERS_CONFIG file
+```
+
+Every process checks at startup that each app's migrations have been applied, and by default refuses to start if they haven't. `GET /apps` shows what is loaded and its migration status. See [applications](docs/applications.md) for writing, packaging, deploying and testing apps. Jobbers ships one ready to load: [`email`](docs/email-app.md) (`pip install "jobbers[email]"`, then `--app email`), which sends email over SMTP.
+
 ## The four processes
 
 | Process | Role |

@@ -49,6 +49,7 @@ dependencies = [
     "msgpack-types",
     "types-croniter",
     "croniter>=6.2.2",
+    "packaging",
 ]
 
 [project.optional-dependencies]
@@ -62,9 +63,14 @@ test = [
     "ruff",
     "mypy",
     "typing_extensions>=4.6.0",
+    "aiosmtplib>=3",
+    "aiosmtpd",
 ]
 postgres = [
     "asyncpg",
+]
+email = [
+    "aiosmtplib>=3",
 ]
 uvloop = [
     "uvloop; sys_platform != 'win32'",
@@ -83,6 +89,11 @@ jobbers_cleaner = 'jobbers.runners.cleaner_proc:run'
 jobbers_scheduler = 'jobbers.runners.scheduler_proc:run'
 jobbers_openapi = 'jobbers.runners.openapi_proc:run'
 jobbers_migrate = 'jobbers.migrations.runner:main'
+
+# Reference apps shipped in jobbers/contrib/, loaded by name (`--app email`). Each one's
+# third-party dependencies are an extra: `pip install "jobbers[email]"`.
+[project.entry-points."jobbers.apps"]
+email = "jobbers.contrib.email:app"
 
 ## ruff settings ##
 [tool.ruff]

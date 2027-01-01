@@ -34,9 +34,19 @@ jobbers/
 │   │   └── static/            # Read-only in-process adapters
 │   │       ├── routing_backend.py    # StaticRoutingBackend
 │   │       └── cron_dag_scheduler.py # StaticCronDAGScheduler
+│   ├── apps/                  # Applications: JobbersApp, loader, settings, migrations + ledger, /apps routes
+│   │   ├── app.py             # JobbersApp (deferred task registration, hooks, schema_version)
+│   │   ├── loader.py          # --app / JOBBERS_APPS / JOBBERS_CONFIG resolution, AppRuntime, legacy task module
+│   │   ├── settings.py        # AppSettings deploy tier (defaults <- config <- JOBBERS_APP_<APP>__<FIELD>)
+│   │   ├── migrations.py      # SQLMigration, RedisMigration, ledgers, AppMigrator, migration checksums
+│   │   ├── schema_check.py    # Startup schema check (strict | warn | off)
+│   │   ├── environment.py     # AppMigrator wired to SQL_PATH / REDIS_URL
+│   │   └── routes.py          # GET /apps, GET /apps/{name}
+│   ├── contrib/               # Reference apps, loaded by name through `jobbers.apps` entry points
+│   │   └── email/             # `email.send` over SMTP (extra `jobbers[email]`: aiosmtplib)
 │   ├── protocols.py           # Protocol definitions
 │   ├── models/                # Pydantic models + enums
-│   ├── utils/                 # OpenTelemetry, serialization, dependency injection resolver
+│   ├── utils/                 # OpenTelemetry, serialization, DI resolver, mermaid parser, dag_names (a DAG's task and router refs), dag_queues (fills a sample DAG's queues in)
 │   ├── state_manager.py       # Central Redis/SQL state management
 │   ├── unit_of_work.py        # UnitOfWork: stages a change's writes into the transaction or runs them after it
 │   ├── cleaner.py             # Cleaner + CleanerOptions: the Cleaner process's checks and sweeps
@@ -52,7 +62,7 @@ jobbers/
 │   └── src/
 │       ├── api/client.js      # All API calls (no direct fetch in components)
 │       ├── pages/             # One component per route
-│       └── components/        # Reusable UI (StatusBadge, TaskNameSelect)
+│       └── components/        # Reusable UI (StatusBadge, MigrationStatusBadge, TaskNameSelect)
 ├── tests/                     # pytest suite
 │   ├── adapters/              # Adapter-specific tests
 │   ├── models/                # Model unit tests
@@ -72,7 +82,7 @@ Plans and design records are in `.claude/plans/`, named `YYYY-MM-DD-<topic>.md` 
 | **Cleaner** | `runners/cleaner_proc.py` | Maintenance: prunes stale Redis state, rate-limit entries, DLQ entries, detects stalled tasks |
 | **Scheduler** | `runners/scheduler_proc.py` | Polls Redis sorted sets for due scheduled tasks and cron DAGs; promotes them back into queues |
 
-All four run as separate processes (separate Docker containers in production).
+All four run as separate processes (separate Docker containers in production). Each takes `--app NAME_OR_REF` (repeatable) and an optional legacy positional task module; see Applications below.
 
 ## Tech Stack
 
@@ -174,6 +184,19 @@ There is deliberately no logical-destination layer above the queue. The indirect
 
 Queue names must match the identifier rule described under Queue & Role System, so that any queue can be named from a mermaid label. Operational procedures for changing queue config on a running system — draining, retiring, replacing a queue, and what to check before deleting one — are in [docs/queue-operations.md](docs/queue-operations.md).
 
+## Applications
+
+An app (`jobbers.apps.JobbersApp`) packages task and router functions for DAG authors, with `AppSettings`, migrations for its own state and lifecycle hooks; see [docs/applications.md](docs/applications.md).
+
+- `@app.task` and `@app.router` only *record*; `app.install()` (called by the loader) registers them as `<app>.<name>`, checking every task and router for a collision before registering any. `registry.reset_registry()` also clears installed apps.
+- `jobbers.apps.loader.load_apps(process, cli_apps, task_module)` resolves apps (`--app` > `JOBBERS_APPS` > `JOBBERS_CONFIG`; entry points in group `jobbers.apps` or `module:attr`), checks `requires_jobbers`/`requires_apps`, builds settings, installs in dependency order, and stores the process-wide `AppRuntime` (`get_current_runtime()`). It fails closed (`check_deployment`): a worker given no app and no task module refuses to start, and so does an app whose `migration_engine` setting is unset. `runtime.startup()` runs the schema check and then startup hooks; runners call it via `main_with_apps()` (Worker/Scheduler), the FastAPI lifespan (Manager) or around the clean pass (Cleaner). A hook with no `processes=` runs in those four only (`RUNTIME_PROCESSES`); one that names `migrate` runs in `jobbers_migrate` before the migrations apply. `tests/conftest.py` resets the runtime between tests.
+- Migration ledgers live in the store each migration targets (`jobbers_app_migrations` table / `jobbers:app_migrations:{app}` hash). `AppMigrator.status()` never raises for ledger errors (status `unknown`); `apply()` is locked and idempotent; the SQL ledger table is created once, under a lock over every app, before any per-app lock is taken. A migration's checksum is its source plus the data its function captures (`checksum_material_of`: a `Table` as its DDL, so `create_table`/`drop_table` changes are detected). `jobbers_migrate --status` is a deploy gate with the strict schema check's rule: exit 1 when an app is pending or its ledger unreadable, 0 when up to date or ahead. A migration targets `sql` or `redis` only: an app defines no queues, roles or routing; queues belong to the deployment, and whoever submits a task names its queue.
+- `GET /apps/{name}` redacts secret and `deploy_only` settings and the `migration_engine` URL (`JobbersApp.describe_settings`). App, task and router names are checked against the reserved `jobbers__` prefix by one function, `registry.check_not_reserved`.
+- **Sample DAGs** (`JobbersApp(sample_dags={name: mermaid | SampleDag})`) are shown by `GET /apps/{name}` and the Apps page, never submitted. Each must parse when the app is declared, with any label containing `@` or parentheses in double quotes (mermaid can't draw it otherwise: `undrawable_nodes`), and install refuses one naming a task or router that is not the app's own or a `requires_apps` app's, before registering anything. That check and `/submit-dag`'s share one walk, `jobbers.utils.dag_names.dag_names`. A sample is a template for its queues: `SampleDag(queues={name: SampleQueue(purpose, ...suggested config)})` describes them (advice; nothing is created), a parameter refers to one as `$name`, and `jobbers/utils/dag_queues.py` replaces the edge labels and `$name` values together (`POST /apps/{name}/sample-dags/{sample}/fill`), reading the text with the mermaid parser's own patterns and re-parsing the result. `GET /apps/{name}` returns the diagram already filled with the sample's own names, so no caller sees a `$name`. Whether a queue exists is checked only at submit.
+- **Reference apps** live in `jobbers/contrib/<app>/`, registered as `jobbers.apps` entry points in `pyproject.toml` with an extra for their dependencies, so they load by name like a third-party app. `email` (`docs/email-app.md`) is the first; its tests (`tests/contrib/`) run against an in-process `aiosmtpd` server, given fixed hostnames because looking up this host's FQDN costs most of a second per connection on Windows.
+- The admin UI's Apps page (`/apps`, `/apps/:name`) is read-only: settings come from the deploy tier. A sample DAG's "Open in Submit DAG" passes the filled-in diagram as router state, which `SubmitDAG` reads; "Create it" beside a missing queue passes the suggested config to `Queues` the same way.
+- Tests for apps live in `tests/apps/` and use the real Redis fixture, like the rest of the suite; `tests/test_docs_applications.py` runs the minimal example from `docs/applications.md`, so keep it runnable.
+
 ## Queue & Role System
 
 - **Queues**: named buckets with per-queue concurrency limit and optional rate limiting. Storage backend depends on `ROUTING_BACKEND`. Queue names must match `^[a-zA-Z_][a-zA-Z0-9_]*$` (`QUEUE_NAME_PATTERN` in `jobbers/models/queue_config.py`) so a queue is nameable from a mermaid label — **no hyphens**; use underscores. Enforced by a `QueueConfig.name` validator and by the `PUT /queues/{queue_name}` path pattern.
@@ -218,7 +241,7 @@ All metrics use the OTLP exporter (configured in `jobbers/utils/otel.py`) and ar
 
 Tasks jobbers registers itself live under the reserved `jobbers__` prefix (`SYSTEM_TASK_PREFIX` in `jobbers/constants.py`), defined in `jobbers/system_tasks.py` and registered by `register_system_tasks()`. `register_task` rejects a user task that claims the prefix, and `get_tasks()` hides them from the default listing (`get_tasks(include_system=True)` to see them) so they never appear in an API task list or a UI dropdown.
 
-Registration happens eagerly in two places: `_load_task_module` in the Worker and Manager runners, and the end of `registry.reset_registry()` — which is named *reset*, not *clear*, precisely because the baseline it restores is not empty.
+Registration happens eagerly in two places: `load_apps` (`jobbers/apps/loader.py`), which every runner calls, and the end of `registry.reset_registry()` — which is named *reset*, not *clear*, precisely because the baseline it restores is not empty.
 
 | Task | Role |
 | --- | --- |
@@ -410,6 +433,10 @@ Tables are defined in `jobbers/migrations/schema.py` and created by `run_migrati
 | `SQL_PATH` | `sqlite+aiosqlite:///jobbers.db` | All (used when any backend is `"sql"`; use PostgreSQL for multi-worker deployments). Every engine is built by `create_sql_engine` (`jobbers/utils/sql_engine.py`), which on SQLite turns the driver's own transaction handling off and sends `BEGIN IMMEDIATE` itself (immediate, so transactions take turns for the write lock: under a deferred `BEGIN`, two that read and then write had SQLite refuse the second with `database is locked`): the driver sends none before a `SAVEPOINT`, so a savepoint that ran first opened the transaction and committed it when it ended, and a transaction that then failed kept everything written up to there. Accepts `?pool_size=...&max_overflow=...&pool_timeout=...` query params (non-SQLite DSNs only — SQLite's pool class rejects these kwargs). SQLAlchemy doesn't support this natively; `db.py` pops these params off the URL itself before constructing the engine, so the DBAPI driver never sees them. Combined connection ceiling is `pool_size + max_overflow` (defaults 5 + 10 = 15), well below redis-py's 100-connection default for `REDIS_URL`. |
 | `STATIC_CONFIG_FILE` | — | All (path to JSON/YAML routing config; requires `ROUTING_BACKEND=static`) |
 | `CONFIG_POLL_INTERVAL` | `5.0` | All (`jobbers/state_manager.py`); seconds between checks of the shared `config:version` key before a process trusts its cached queue config. Bounds how long a queue-config edit can be served stale by a process that did not make the change. Workers bypass the throttle and check once per loop iteration. |
+| `JOBBERS_APPS` | — | All (comma-separated apps to load when no `--app` is given) |
+| `JOBBERS_CONFIG` | — | All (JSON/YAML file with `apps`, `app_settings`, `schema_check`) |
+| `JOBBERS_SCHEMA_CHECK` | `"strict"` | Manager, Worker, Scheduler, Cleaner (`strict`, `warn`, or `off`; overrides the config file) |
+| `JOBBERS_APP_<APP>__<FIELD>` | — | All (app settings; JSON for list/dict fields) |
 | `ASYNCIO_DEBUG` | `"false"` | Worker, Scheduler, Cleaner (`jobbers/utils/asyncio_config.py`); enables asyncio debug mode (slow-callback logging, extra coroutine-origin tracking). Adds real overhead — leave off outside local debugging. |
 
 ## Testing

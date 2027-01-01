@@ -1,8 +1,6 @@
-import mermaid from 'mermaid'
 import { useEffect, useRef, useState } from 'react'
 import { createCronDag, deleteCronDag, getCronDags, updateCronDag } from '../api/client'
-
-mermaid.initialize({ startOnLoad: false, theme: 'default' })
+import mermaid from '../utils/mermaid'
 
 const EMPTY_FORM = {
   name: '',

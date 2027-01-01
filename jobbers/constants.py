@@ -2,10 +2,10 @@ import datetime as dt
 
 TIME_ZERO = dt.datetime.fromtimestamp(0, dt.UTC)
 
-# Reserved prefix for tasks jobbers ships and registers itself. User tasks may not claim
-# it (enforced in registry.register_task). A double underscore rather than a dot because
-# mermaid node labels constrain task names to [a-zA-Z_][a-zA-Z0-9_]* -- a dotted name
-# would be unparseable as a label and would break diagram round-tripping.
+# Reserved prefix for tasks jobbers ships and registers itself. No user task, router or
+# app may claim it (registry.check_not_reserved). A double underscore rather than a dot
+# because a dotted name is an app's namespace (`<app>.<name>`): `jobbers.x` would read as
+# a task of an app called `jobbers`.
 SYSTEM_TASK_PREFIX = "jobbers__"
 
 # The queue a task or DAG node lands on when none is named, and the role a worker takes

@@ -174,6 +174,20 @@ async def _get_or_create_sql(features: set[str]) -> async_sessionmaker[AsyncSess
         return _session_factory
 
     db_path = os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
+    _engine = build_sql_engine(db_path)
+    await run_migrations(_engine, features=features)
+    _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
+    return _session_factory
+
+
+def build_sql_engine(db_path: str | None = None) -> AsyncEngine:
+    """
+    Build an async engine for *db_path* (default ``$SQL_PATH``), honouring pool URL params.
+
+    The one engine setup for Jobbers' own database and an app's migration engine: pool
+    params parsed off the URL, then ``jobbers.utils.sql_engine.create_sql_engine``.
+    """
+    db_path = db_path or os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
     # SQLAlchemy's async engine pool (AsyncAdaptedQueuePool) defaults to pool_size=5,
     # max_overflow=10 -- a ceiling of 15 connections per process, far tighter than
     # redis-py's 100-connection default. Unlike redis-py, SQLAlchemy doesn't natively
@@ -192,12 +206,8 @@ async def _get_or_create_sql(features: set[str]) -> async_sessionmaker[AsyncSess
             if param in remaining_query:
                 engine_kwargs[param] = cast(remaining_query.pop(param))  # type: ignore[arg-type]
         url = url.set(query=remaining_query)
-    # SQLite gets an explicit BEGIN, so a savepoint cannot commit early (see create_sql_engine).
-    _engine = create_sql_engine(url, **engine_kwargs)
-
-    await run_migrations(_engine, features=features)
-    _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
-    return _session_factory
+    # SQLite gets an explicit BEGIN IMMEDIATE and foreign keys (jobbers.utils.sql_engine).
+    return create_sql_engine(url, **engine_kwargs)
 
 
 async def _create_routing_backend(client: redis.Redis) -> RoutingBackendProtocol:

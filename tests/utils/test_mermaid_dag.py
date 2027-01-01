@@ -126,6 +126,71 @@ def test_parse_label_invalid() -> None:
         _parse_label("123invalid")
 
 
+# ── Dotted (application-namespaced) task names ───────────────────────────────
+
+
+def test_parse_label_dotted_name_version_params() -> None:
+    name, version, params = _parse_label("email.send@1(to=a)")
+    assert name == "email.send"
+    assert version == 1
+    assert params == {"to": "a"}
+
+
+def test_parse_label_multi_dot_name() -> None:
+    assert tuple(_parse_label("acme.reports.build")) == ("acme.reports.build", 0, {})
+
+
+def test_parse_label_dotted_name_strips_status_suffix() -> None:
+    name, version, _ = _parse_label("csv.export@2{completed}")
+    assert (name, version) == ("csv.export", 2)
+
+
+def test_parse_label_dotted_name_still_rejects_a_queue_segment() -> None:
+    """A dotted name does not reopen the retired ``:queue`` segment."""
+    with pytest.raises(MermaidParseError, match="names a queue"):
+        _parse_label("email.send@1:email")
+
+
+@pytest.mark.parametrize("label", ["bad..name", ".lead", "trail.", "email.1send", "a.b.", "email.send.@1"])
+def test_parse_label_rejects_malformed_dotted_names(label: str) -> None:
+    with pytest.raises(MermaidParseError, match="Invalid node label"):
+        _parse_label(label)
+
+
+def test_round_trip_dotted_names_with_status() -> None:
+    """Parse → render (with status annotations) → parse is stable for dotted names."""
+    original = """
+    flowchart TD
+        A["csv.export@1(table=example_widgets, path=widgets.csv)"]
+        start((start)) -->|heavy| A
+        B["email.send@1(to=ops@example.com)"]
+        A -->|email| B
+    """
+    roots = parse_mermaid_dag(original)
+    spec = roots[0].to_spec()  # type: ignore[attr-defined]
+    child = spec.dag_callbacks[0].task  # type: ignore[union-attr]
+    statuses = {str(spec.id): TaskStatus.COMPLETED, str(child.id): TaskStatus.STARTED}
+    diagram = dag_spec_to_mermaid(spec, task_statuses=statuses)
+    assert "csv.export@1(" in diagram
+    assert "{completed}" in diagram
+
+    roots2 = parse_mermaid_dag(diagram)
+    assert len(roots2) == 1
+    root2 = roots2[0]
+    assert root2._name == "csv.export"  # type: ignore[attr-defined]
+    assert root2._version == 1  # type: ignore[attr-defined]
+    assert root2._queue == "heavy"  # type: ignore[attr-defined]
+    assert root2._parameters == {"table": "example_widgets", "path": "widgets.csv"}  # type: ignore[attr-defined]
+    succ = root2._successors[0][0]  # type: ignore[attr-defined]
+    assert (succ._name, succ._version, succ._queue) == ("email.send", 1, "email")
+    assert succ._parameters == {"to": "ops@example.com"}
+
+    # A second render of the re-parsed DAG is identical modulo node ids.
+    spec2 = root2.to_spec()  # type: ignore[attr-defined]
+    diagram2 = dag_spec_to_mermaid(spec2)
+    assert parse_mermaid_dag(diagram2)[0]._name == "csv.export"  # type: ignore[attr-defined]
+
+
 # ── _serialize_params ─────────────────────────────────────────────────────────
 
 
@@ -1235,3 +1300,17 @@ def test_a_node_whose_id_starts_with_a_keyword_is_read(node):
     (root,) = parse_mermaid_dag(f'flowchart TD\n    {node}["a"] --> B["b"]')
     assert root._name == "a"
     assert [s[0]._name for s in root._successors] == ["b"]
+
+
+def test_undrawable_nodes_are_those_that_need_double_quotes_and_lack_them() -> None:
+    from jobbers.utils.mermaid_dag import undrawable_nodes
+
+    text = """
+    flowchart TD
+        %% X[commented@1]
+        s((start)) -->|q| A["ok@1(to='a@b.c')"]:::done --> B[bad@1]
+        B --> R{"pick@1"} --> C['bad@2']
+        R --> D[no_version] --> E{bad@3}
+        E --> F["ok@1"] --> G['bad(x=1)'] --> H[bad(x=1)] --> I['no_version']
+    """
+    assert undrawable_nodes(text) == ["B[bad@1]", "C['bad@2']", "E{bad@3}", "G['bad(x=1)']", "H[bad(x=1)]"]

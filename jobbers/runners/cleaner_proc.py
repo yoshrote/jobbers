@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 import asyncio
 import datetime as dt
@@ -6,6 +8,7 @@ import sys
 
 from jobbers import db
 from jobbers.adapters.static import StaticRoutingBackend
+from jobbers.apps.loader import add_app_arguments, get_current_runtime, load_apps
 from jobbers.cleaner import Cleaner, CleanerError, CleanerOptions
 from jobbers.utils.asyncio_config import asyncio_debug_enabled, install_uvloop
 from jobbers.utils.otel import enable_otel, shutdown_otel
@@ -13,6 +16,7 @@ from jobbers.utils.otel import enable_otel, shutdown_otel
 logger = logging.getLogger(__name__)
 
 parser = argparse.ArgumentParser(description="Jobbers Cleaner")
+add_app_arguments(parser)
 parser.add_argument(
     "--static-config",
     metavar="FILE",
@@ -143,8 +147,15 @@ async def cleaner(args: argparse.Namespace) -> None:
     if args.static_config:
         db.register_routing_backend(StaticRoutingBackend.from_file(args.static_config))
 
+    runtime = get_current_runtime()
     state_manager = await db.init_state_manager()
-    await Cleaner(state_manager).run(CleanerOptions.from_args(args))
+    if runtime is not None:
+        await runtime.startup()
+    try:
+        await Cleaner(state_manager).run(CleanerOptions.from_args(args))
+    finally:
+        if runtime is not None:
+            await runtime.shutdown()
 
 
 def run() -> None:
@@ -155,6 +166,7 @@ def run() -> None:
     logging.getLogger("jobbers").setLevel(logging.DEBUG)
 
     args = parser.parse_args()
+    load_apps("cleaner", args.apps, args.task_module)
 
     if install_uvloop():
         logger.info("uvloop installed as the event loop policy")

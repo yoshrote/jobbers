@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import {
   getAllQueues, getRoles, getRole,
   createQueue, getQueueConfig, updateQueue, deleteQueue,
@@ -8,7 +9,23 @@ import {
 const RATE_PERIODS = ['', 'second', 'minute', 'hour', 'day']
 const emptyQueueForm = { name: '', max_concurrent: '10', rate_numerator: '', rate_denominator: '', rate_period: '', paused: false, priority: '0' }
 
+// A QueueConfig as the form holds it: text inputs, blank for null.
+function toForm(cfg) {
+  return {
+    name:             cfg.name,
+    max_concurrent:   cfg.max_concurrent   ?? '',
+    rate_numerator:   cfg.rate_numerator   ?? '',
+    rate_denominator: cfg.rate_denominator ?? '',
+    rate_period:      cfg.rate_period      ?? '',
+    paused:           cfg.paused           ?? false,
+    priority:         String(cfg.priority  ?? 0),
+  }
+}
+
 export default function Queues() {
+  // An app page's "Create it" link opens the new-queue form with the app's suggested config.
+  const suggested = useLocation().state?.newQueue
+  const navigate = useNavigate()
   // ── data ──
   const [roles, setRoles]               = useState([])
   const [allQueueNames, setAllQueueNames] = useState([])
@@ -28,8 +45,8 @@ export default function Queues() {
   const [newRoleError, setNewRoleError]   = useState(null)
 
   // ── queue config editing: null = closed, '' = new, else queue name ──
-  const [editQueue, setEditQueue] = useState(null)
-  const [queueForm, setQueueForm] = useState(emptyQueueForm)
+  const [editQueue, setEditQueue] = useState(suggested ? '' : null)
+  const [queueForm, setQueueForm] = useState(suggested ? toForm({ max_concurrent: 10, ...suggested }) : emptyQueueForm)
   const [queueError, setQueueError] = useState(null)
   const [queueNotice, setQueueNotice] = useState(null) // e.g. "no role holds this queue"
 
@@ -115,24 +132,21 @@ export default function Queues() {
   // ── queue config handlers ─────────────────────────────────────────────────
 
   function startEditQueue(name) {
-    const cfg = queueConfigs[name]
     setEditQueue(name)
     setQueueError(null)
-    setQueueForm({
-      name,
-      max_concurrent:  cfg?.max_concurrent  ?? '',
-      rate_numerator:  cfg?.rate_numerator  ?? '',
-      rate_denominator: cfg?.rate_denominator ?? '',
-      rate_period:     cfg?.rate_period     ?? '',
-      paused:          cfg?.paused          ?? false,
-      priority:        String(cfg?.priority ?? 0),
-    })
+    setQueueForm(toForm({ ...queueConfigs[name], name }))
   }
 
   function startNewQueue() {
     setEditQueue('')
     setQueueError(null)
     setQueueForm(emptyQueueForm)
+  }
+
+  function closeQueueForm() {
+    setEditQueue(null)
+    // Done with the suggestion, so reloading or coming back does not open the form again.
+    if (suggested) navigate('.', { replace: true, state: null })
   }
 
   async function handleSaveQueue() {
@@ -159,7 +173,7 @@ export default function Queues() {
     try {
       const res = isNew ? await createQueue(body) : await updateQueue(editQueue, body)
       setQueueNotice(res?.warning ?? null)
-      setEditQueue(null)
+      closeQueueForm()
       await loadAll()
     } catch (e) {
       setQueueError(e.message)
@@ -305,7 +319,7 @@ export default function Queues() {
               <button className="btn btn-primary btn-sm" onClick={handleSaveQueue}>
                 {editQueue === '' ? 'Create' : 'Save'}
               </button>
-              <button className="btn btn-secondary btn-sm" onClick={() => setEditQueue(null)}>Cancel</button>
+              <button className="btn btn-secondary btn-sm" onClick={closeQueueForm}>Cancel</button>
             </div>
           </div>
         )}
