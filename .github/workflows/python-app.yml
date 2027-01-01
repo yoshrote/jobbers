@@ -20,6 +20,19 @@ jobs:
 
     runs-on: ubuntu-latest
 
+    # The whole suite runs once per SQL database. Each entry is its own job with its own
+    # Redis, because two test runs cannot share one (every test flushes it).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - database: sqlite
+            sql_url: ""
+          - database: postgres
+            sql_url: postgresql+asyncpg://jobbers:jobbers@localhost:5432/jobbers_test
+
+    name: test (${{ matrix.database }})
+
     services:
       redis:
         image: redis/redis-stack:7.4.0-v2
@@ -28,6 +41,20 @@ jobs:
         # Wait until redis is healthy before starting steps
         options: >-
           --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      # Only the postgres entry uses it; the sqlite one starts it and leaves it idle.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: jobbers
+          POSTGRES_PASSWORD: jobbers
+          POSTGRES_DB: jobbers_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U jobbers -d jobbers_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -41,7 +68,10 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -r ./requirements.txt
+        pip install -r ./requirements.txt -e ".[test,postgres]"
     - name: Test with pytest
+      env:
+        # Empty means SQLite (see session_factory in tests/conftest.py)
+        JOBBERS_TEST_SQL_URL: ${{ matrix.sql_url }}
       run: |
         pytest
