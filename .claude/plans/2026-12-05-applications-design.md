@@ -641,3 +641,25 @@ on, not config the app writes: the rule that apps define no queues stands.
   out on the Apps page.
 - **Not built:** filling in task parameters (`to='ops@example.com'`). They need types and
   validation; the user edits them in Submit DAG.
+
+### 13.4 The `csv` app: `FileStore` and export (B2)
+
+As §8.2, in `jobbers/contrib/csv` (`files.py` holds `FileStore`), with these decisions. Import
+(B3), the example model and `CsvMapping` (B4) and the two-app demo (B5) are not built.
+
+- **`max_rows` fails the export** and writes no file. A truncated file would look complete.
+- **`allowed_tables` may not be empty**, and entries may be `schema.table`. Reflection uses
+  `resolve_fks=False`: by default SQLAlchemy also reflects every table a foreign key names.
+- **SQLite reads everything, then writes.** Jobbers' SQLite engine sends `BEGIN IMMEDIATE`, so
+  streaming inside the transaction locked out the task's own heartbeat (`database is locked`)
+  when the tables and the task state share a file, as the default `database_url` makes them.
+- **Aborting an upload never closes it:** fsspec publishes on close, and closes on garbage
+  collection. Only S3, GCS and Azure are written under their final name; every other protocol
+  uses a temporary file and a rename.
+- **The temporary name has a random part** after the task id, so an attempt the Cleaner gave up
+  on cannot write into the next attempt's file. A killed worker's leftover is not cleaned up.
+- **The sandbox also refuses** any `:`, backslash or glob character, names Windows would trim
+  (`'.. '`), and a local link that leads out of `storage_url`.
+- **For B3/B4:** NULL and an empty string are both an empty cell, so importing an export cannot
+  tell them apart without a convention. An app whose `migration_engine` is unset refuses to
+  load, so B4 needs `database_url` to resolve to `SQL_PATH` itself instead of staying `None`.

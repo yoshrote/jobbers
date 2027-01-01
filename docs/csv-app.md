@@ -1,0 +1,121 @@
+# The `csv` app
+
+`csv` is a [Jobbers application](applications.md) that Jobbers ships: one task,
+`csv.export`, that writes a database table to a CSV file on local disk or an object store.
+
+## Install and load
+
+```bash
+pip install "jobbers[csv]"            # adds fsspec
+pip install s3fs                      # only for s3://; see storage_url below
+jobbers_worker --app csv              # or JOBBERS_APPS=csv
+```
+
+Load it in every process that should know the task: the worker that runs it, and the
+Manager, so `/submit-task` and `/submit-dag` accept `csv.export`. The app has no
+migrations, so `jobbers_migrate` has nothing to apply for it.
+
+## Settings
+
+`allowed_tables` and `storage_url` are required: a process loading the app without them
+refuses to start, naming the missing fields.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `allowed_tables` | (required) | Tables a task may name, as `table` or `schema.table`. The app looks at no other table, not even one a foreign key points to. |
+| `storage_url` | (required) | [fsspec](https://filesystem-spec.readthedocs.io/) URL that every file goes under, such as `file:///data/csv` or `s3://bucket/exports`. |
+| `storage_options` | `{}` | Arguments for the fsspec filesystem, such as credentials or an endpoint URL. Redacted by the API and the Apps page. |
+| `database_url` | `SQL_PATH` | SQLAlchemy async URL of the database holding the tables. A secret, so redacted too. |
+| `batch_size` | `1000` | Rows read and written at a time. The task heartbeats after each batch. |
+| `max_rows` | unset | Fail an export of more rows than this, writing no file. |
+
+```yaml
+# JOBBERS_CONFIG
+apps: [csv]
+app_settings:
+  csv:
+    allowed_tables: [widgets, sales.orders]
+    storage_url: s3://my-bucket/exports
+    # credentials come from the environment:
+    # JOBBERS_APP_CSV__STORAGE_OPTIONS='{"key": "...", "secret": "..."}'
+```
+
+Put credentials in `storage_options`, not in `storage_url`, which the API shows. Each storage
+protocol may need its own package (`s3fs`, `gcsfs`, `adlfs`). If it isn't installed, the
+process refuses to start and names it; that includes the Manager.
+
+Anyone who can submit a task can export any table in `allowed_tables`, with every column.
+
+## `csv.export` version 1
+
+| Parameter | Type | Meaning |
+| --- | --- | --- |
+| `table` | `str` | The table, written as it is in `allowed_tables`. |
+| `path` | `str` | Where to write, relative to `storage_url`, such as `2027/widgets.csv`. An existing file is replaced. |
+| `columns` | `list[str]` | Columns to write, in order. Defaults to all of them. |
+| `filters` | `dict` | Keep only rows whose columns equal these values; `null` matches NULL. Values are converted to the column's type, so dates are ISO strings. |
+| `order_by` | `list[str]` | Columns to sort by, ascending. Without it, the order is whatever the database gives. |
+
+It returns the file's `url`, the number of `rows` (without the header) and the `columns` written.
+
+`path` must be a plain relative path. An absolute path, a protocol, a `.` or `..` segment, and
+any of `: \ * ? [ ] " < > |` are refused, as is a local path that follows a link out of
+`storage_url`.
+
+### The file
+
+UTF-8 with a header row. NULL is an empty cell, and so is an empty string. Booleans are
+`true` and `false`, dates and times ISO 8601, binary values base64, and JSON columns JSON.
+
+Cells hold exactly what the table does. A value that starts with `=`, `+`, `-` or `@` is a
+formula to a spreadsheet program, so take care opening an export of text that users typed.
+
+The file appears under its name only once it is complete. Locally it is written beside its
+final name as `<path>.tmp-<task id>-<random>` and renamed; S3, Google Cloud Storage and Azure
+publish an upload only when it finishes. A worker killed outright can leave a temporary file,
+or an unfinished upload, behind. Delete old `.tmp-` files yourself, and give a bucket a
+lifecycle rule for incomplete multipart uploads.
+
+## Queues
+
+The app defines no queues. Run `csv.export` on a queue of your own, named on the DAG edge into
+it or in `submit(queue=...)`. An export can run for a long time and holds a database
+connection until it ends, so keep it off the queue your short tasks use.
+
+## Retries and failures
+
+| What happened | Outcome |
+| --- | --- |
+| The database can't be reached, or the connection drops | Retried, up to 3 times, backing off from 30 s |
+| Storage can't be reached | Retried the same way if the fsspec package raises Python's `ConnectionError`. Some, such as `s3fs`, retry by themselves and then raise an error of their own, which fails the task |
+| A table that isn't allowed or doesn't exist, an unknown column, a bad `path` or filter value, or more than `max_rows` rows | Fails at once (`ValueError`) |
+| Any other storage or database error, such as no permission | Fails at once |
+| The worker shuts down | Goes back in its queue and starts again |
+
+A failed export leaves any earlier file as it was. The task is kept in the dead letter queue
+(`dead_letter_policy=SAVE`), so it can be resubmitted once the cause is fixed.
+
+## SQLite
+
+On SQLite the app reads the whole result into memory before writing any of it, because an open
+read would block every other writer to the file, the worker's heartbeat included. Set
+`max_rows` if a table could be too big for that. Other databases stream a batch at a time.
+
+## Sample DAG
+
+The app ships one [sample DAG](applications.md#sample-dags), `export_table`, shown on the Apps
+page:
+
+```mermaid
+flowchart TD
+    E["csv.export@1(table='widgets', path='widgets.csv')"]
+    start((start)) -->|csv| E
+```
+
+Choose which of your queues to use for `csv` there; it suggests one that runs 2 exports at a
+time. A task after it reads the file's `url` from the export's results.
+
+## Testing a DAG that exports
+
+Set `storage_url` to `memory://exports`, which fsspec keeps in the process. Jobbers' own tests
+do this (`tests/contrib/test_csv_app.py`).
