@@ -20,23 +20,21 @@ An import is safe to run again unless its mode is ``insert``: see :func:`import_
 from __future__ import annotations
 
 import asyncio
-import base64
 import csv
 import datetime as dt
-import enum
 import io
-import json
 import logging
 from contextlib import aclosing, asynccontextmanager
-from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any
 
-from pydantic import Field, TypeAdapter, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from sqlalchemy import delete, select
 
 from jobbers.apps import AppSettings, JobbersApp, SampleDag, SampleQueue, SecretStr, setting
 from jobbers.apps.migrations import SQLMigration, create_table
 from jobbers.context import get_current_task
+from jobbers.contrib.csv.codecs import codec_for
+from jobbers.contrib.csv.errors import InterruptedImportError, TransientCsvError, is_transient
 from jobbers.contrib.csv.example import EXAMPLE_MAPPING, example_widgets
 from jobbers.contrib.csv.files import FileStore, InvalidPathError, check_key, check_storage_url
 from jobbers.contrib.csv.importing import (
@@ -47,10 +45,15 @@ from jobbers.contrib.csv.importing import (
     RowParser,
     RowWriter,
     Source,
-    check_keys,
 )
 from jobbers.contrib.csv.mapping import CsvMapping, add_mapping, mapping_for
-from jobbers.contrib.csv.tables import coerce, column_named, is_transient, reflect
+from jobbers.contrib.csv.tables import (
+    check_keys,
+    check_replaceable,
+    check_upsertable,
+    column_named,
+    reflect,
+)
 from jobbers.db import build_sql_engine
 from jobbers.models.task_config import BackoffStrategy, DeadLetterPolicy
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
@@ -63,6 +66,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Select, Table
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+    from jobbers.contrib.csv.codecs import Codec
     from jobbers.contrib.csv.files import PendingFile
 
 logger = logging.getLogger(__name__)
@@ -135,14 +139,6 @@ class CsvSettings(AppSettings):
         return self
 
 
-class TransientCsvError(Exception):
-    """A lost or refused connection to the database or the storage: the task retries it."""
-
-
-class InterruptedImportError(Exception):
-    """An ``insert`` import stopped after it may have written rows: retrying could write them twice."""
-
-
 app = JobbersApp(
     name="csv",
     version="1.0.0",
@@ -191,18 +187,22 @@ app.on_startup(_map_example_table, processes={"worker"})
 
 
 def _build_query(
+    codecs: Sequence[Codec],
     table: Table,
-    columns: list[str] | None,
     filters: dict[str, Any] | None,
     order_by: list[str] | None,
+    dialect: str,
 ) -> Select[Any]:
-    """Build the export's ``SELECT``; every name must be a column of *table*."""
-    if columns is not None and (not columns or len(set(columns)) != len(columns)):
-        raise ValueError("columns must name at least one column, each once")
-    query = select(*([column_named(table, c) for c in columns] if columns is not None else table.columns))
+    """Build the export's ``SELECT`` of *codecs*' columns; every name must be a column of *table*."""
+    query = select(*(codec.selected() for codec in codecs))
     for name, value in (filters or {}).items():
         column = column_named(table, name)
-        query = query.where(column.is_(None) if value is None else column == coerce(column, value))
+        try:
+            query = query.where(
+                column.is_(None) if value is None else codec_for(column, dialect).equals(value)
+            )
+        except ValueError as exc:
+            raise ValueError(f"filter on {name!r}: {value!r} does not fit the column: {exc}") from exc
     return query.order_by(*[column_named(table, c) for c in order_by or []])
 
 
@@ -226,39 +226,28 @@ async def _read_batches(
 # ── CSV ───────────────────────────────────────────────────────────────────────
 
 
-def _cell(value: Any) -> Any:
-    """Return *value*, which is not None, as it is written to a cell."""
-    match value:
-        case str():
-            return value
-        case enum.Enum():
-            return _cell(value.value)
-        case bool():
-            return "true" if value else "false"
-        case Decimal():
-            return format(value, "f")  # str() gives 1E+2 for some
-        case dt.date() | dt.time():  # a datetime is a date
-            return value.isoformat()
-        case dt.timedelta():  # str() of a negative one reads back as another value
-            return TypeAdapter(dt.timedelta).dump_python(value, mode="json")
-        case bytes() | memoryview():
-            return base64.b64encode(value).decode("ascii")
-        case dict() | list():
-            return json.dumps(value, default=str)
-        case _:
-            return str(value)
-
-
-def _encode(rows: Iterable[Iterable[Any]], null_value: str = "") -> bytes:
-    """Encode *rows* as UTF-8 CSV, writing ``None`` as *null_value*."""
+def _encode(rows: Iterable[Iterable[str]]) -> bytes:
+    """Encode *rows* of cells as UTF-8 CSV."""
     buffer = io.StringIO(newline="")
-    writer = csv.writer(buffer)
-    writer.writerows([null_value if v is None else _cell(v) for v in row] for row in rows)
+    csv.writer(buffer).writerows(rows)
     return buffer.getvalue().encode("utf-8")
 
 
-def _write_rows(pending: PendingFile, rows: Iterable[Iterable[Any]], null_value: str = "") -> None:
-    pending.write(_encode(rows, null_value))
+def _write_rows(pending: PendingFile, rows: Iterable[Iterable[str]]) -> None:
+    pending.write(_encode(rows))
+
+
+def _write_values(
+    pending: PendingFile, rows: Iterable[Iterable[Any]], codecs: Sequence[Codec], null_value: str
+) -> None:
+    """Write *rows* of selected values, each through its column's codec."""
+    _write_rows(
+        pending,
+        (
+            [null_value if v is None else codec.encode(v) for codec, v in zip(codecs, row, strict=True)]
+            for row in rows
+        ),
+    )
 
 
 # ── Running ───────────────────────────────────────────────────────────────────
@@ -279,7 +268,7 @@ async def _beat() -> None:
 @asynccontextmanager
 async def _running(settings: CsvSettings) -> AsyncGenerator[AsyncEngine, None]:
     """
-    Run the body with an engine on the app's database; heartbeat throughout, and retry lost connections.
+    Run the body with an engine on the app's database; heartbeat throughout, and have passing faults retried.
 
     The heartbeat does not wait for a batch to be done, because the longest waits are
     elsewhere: a query sorting before its first row, or the last of an upload.
@@ -342,10 +331,13 @@ async def export(
                 # On SQLite a transaction locks out every other writer, so none may be open
                 # while this waits for the storage.
                 await conn.rollback()
-                query = _build_query(source, columns, filters, order_by)
+                header = columns if columns is not None else source.columns.keys()
+                if not header or len(set(header)) != len(header):
+                    raise ValueError("columns must name at least one column, each once")
+                codecs = [codec_for(column_named(source, c), conn.dialect.name) for c in header]
+                query = _build_query(codecs, source, filters, order_by, conn.dialect.name)
                 if settings.max_rows is not None:
                     query = query.limit(settings.max_rows + 1)
-                header = [c.name for c in query.selected_columns]
                 await asyncio.to_thread(_write_rows, pending, [header])
                 async with aclosing(_read_batches(conn, query, settings.batch_size)) as batches:
                     async for batch in batches:
@@ -354,7 +346,7 @@ async def export(
                             raise ValueError(
                                 f"table {table!r} has more than max_rows={settings.max_rows} rows"
                             )
-                        await asyncio.to_thread(_write_rows, pending, batch, null_value)
+                        await asyncio.to_thread(_write_values, pending, batch, codecs, null_value)
             await asyncio.to_thread(pending.commit)
         finally:
             # After a commit this does nothing. It must not replace the error that got us here.
@@ -375,16 +367,24 @@ class _ImportRun:
         self._batch_size = batch_size
         self.rows_read = 0
         self.rows_rejected = 0
+        self._unreported: list[Rejected] = []
+        self._published = False
 
-    async def reject(self, rows: list[Rejected]) -> None:
-        """Add *rows* to the rejects file, which the first one starts."""
-        if not rows:
+    def refuse(self, rows: list[Rejected]) -> None:
+        """Note *rows* the database refused; ``report`` writes them, once no transaction is open."""
+        self._unreported += rows
+
+    async def report(self, rows: list[Rejected] | None = None) -> None:
+        """Add *rows* and those noted by ``refuse`` to the rejects file, which the first starts."""
+        rejected = [*(rows or []), *self._unreported]
+        self._unreported = []
+        if not rejected:
             return
         header = self._source.header
-        lines = [r.cells(len(header)) for r in rows]
+        lines = [r.cells(len(header)) for r in rejected]
         if not self.rows_rejected:
             lines.insert(0, [*header, REASON_COLUMN])
-        self.rows_rejected += len(rows)
+        self.rows_rejected += len(rejected)
         await asyncio.to_thread(_write_rows, self._rejects, lines)
 
     async def batches(self) -> AsyncGenerator[list[ParsedRow], None]:
@@ -392,19 +392,20 @@ class _ImportRun:
         while rows := await asyncio.to_thread(self._source.read, self._batch_size):
             self.rows_read += len(rows)
             good, bad = await asyncio.to_thread(self._parser.parse, rows)
-            await self.reject(bad)
+            await self.report(bad)
             yield good
 
-    def nothing_usable(self, refused: int) -> bool:
-        """Whether every row was rejected, counting *refused* not yet passed to ``reject``."""
-        return 0 < self.rows_read == self.rows_rejected + refused
+    @property
+    def nothing_usable(self) -> bool:
+        """Whether there were rows and every one was rejected."""
+        return 0 < self.rows_read == self.rows_rejected + len(self._unreported)
 
-    async def finish(self) -> None:
-        """Publish the rejects file, if any row was rejected; fail if every row was."""
-        if self.rows_rejected:
+    async def publish(self) -> None:
+        """Make the rejects file visible, if any row was rejected."""
+        await self.report()
+        if self.rows_rejected and not self._published:
             await asyncio.to_thread(self._rejects.commit)
-        if self.nothing_usable(0):
-            raise ValueError(f"all {self.rows_read} rows were rejected; the rejects file says why")
+            self._published = True
 
 
 async def _replay(batches: list[list[ParsedRow]]) -> AsyncGenerator[list[ParsedRow], None]:
@@ -444,8 +445,8 @@ async def import_(
     column for a header that is not named after one, or ``None`` to ignore it.
 
     A row that does not fit the table goes to ``<path>.rejects.csv`` and the import carries on;
-    it fails if every row does. A lost connection is retried, except in an ``insert`` that may
-    already have written rows, which raises :class:`InterruptedImportError`.
+    it fails if every row does. A lost connection is retried. But an ``insert`` that may already
+    have written rows raises :class:`InterruptedImportError`, whatever stopped it.
 
     Returns ``rows_read``, ``rows_written``, ``rows_rejected`` and ``rejects_path`` (``None`` if
     no row was rejected).
@@ -465,14 +466,17 @@ async def import_(
         may_have_written = False
         source: Source | None = None
         rejects: PendingFile | None = None
+        run: _ImportRun | None = None
         try:
             store = await asyncio.to_thread(FileStore, settings.storage_url, settings.storage_options)
             rejects = await asyncio.to_thread(store.open_write, rejects_path, tag=str(get_current_task().id))
             source = await asyncio.to_thread(Source, store, path)
             async with engine.connect() as conn:
                 target = await conn.run_sync(reflect, table)
-                if keys:
+                if mode == "upsert":
                     await conn.run_sync(check_keys, target, keys)
+                if mode == "replace":
+                    await conn.run_sync(check_replaceable, target)
                 await conn.rollback()
                 mapping = mapping_for(table)
                 parser = RowParser(
@@ -481,10 +485,13 @@ async def import_(
                     column_map=column_map,
                     key_columns=keys,
                     null_value=null_value,
+                    dialect=conn.dialect.name,
                     model=mapping.model if mapping is not None else None,
                 )
+                if mode == "upsert":
+                    check_upsertable(target, parser.names, conn.dialect.name)
                 writer = RowWriter(
-                    target, parser.names, mode=mode, key_columns=keys, dialect=conn.dialect.name
+                    target, parser.codecs, mode=mode, key_columns=keys, dialect=conn.dialect.name
                 )
                 run = _ImportRun(source, parser, rejects, settings.batch_size)
                 # On SQLite a transaction locks out every other writer, so no storage is read or
@@ -494,38 +501,49 @@ async def import_(
                         rows = batches
                         if conn.dialect.name == "sqlite":
                             rows = _replay([b async for b in batches])
-                        refused: list[Rejected] = []
                         async with conn.begin() as transaction:
                             if mode == "replace":
                                 await conn.execute(delete(target))
                             async for batch in rows:
-                                batch_refused = await writer.write(conn, batch)
-                                refused += batch_refused
-                                written += len(batch) - len(batch_refused)
-                            if run.nothing_usable(len(refused)):
+                                refused = await writer.write(conn, batch)
+                                run.refuse(refused)
+                                written += len(batch) - len(refused)
+                            if run.nothing_usable:
                                 await transaction.rollback()
                             else:
                                 may_have_written = True
-                        await run.reject(refused)
                     else:
                         async for batch in batches:
                             async with conn.begin():
                                 refused = await writer.write(conn, batch)
+                                run.refuse(refused)
                                 may_have_written = may_have_written or len(refused) < len(batch)
                             written += len(batch) - len(refused)
-                            await run.reject(refused)
-                    await run.finish()
+                            await run.report()
+                await run.publish()
+                if run.nothing_usable:
+                    raise ValueError(f"all {run.rows_read} rows were rejected; the rejects file says why")
         except Exception as exc:
-            if mode == "insert" and may_have_written and is_transient(exc):
+            if mode == "insert" and may_have_written:
+                # Whatever it was: the worker retries some errors, such as a timeout, by itself.
+                wrote = (
+                    f"all {written} rows or none" if atomic else f"{written} rows, perhaps one batch more,"
+                )
                 raise InterruptedImportError(
-                    f"lost the connection with up to {written} rows written to {table!r}; not retried, "
-                    f"because that could write them twice: {exc}"
+                    f"stopped with {wrote} written to {table!r}, and not retried, because that could write "
+                    f"them twice. Rows rejected so far are in {rejects_path}, if any. {type(exc).__name__}: {exc}"
                 ) from exc
             raise
         finally:
             try:
                 if source is not None:
                     await asyncio.to_thread(source.close)
+                if run is not None and may_have_written:
+                    # The batches these came from are in the table, so nothing else will tell.
+                    await run.publish()
+            except Exception:
+                logger.warning("Could not publish the rows rejected from %s", path, exc_info=True)
+            try:
                 if rejects is not None:
                     await asyncio.to_thread(rejects.abort)  # does nothing once published
             except Exception:

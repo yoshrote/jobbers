@@ -703,6 +703,25 @@ As §8.2 (`importing.py`), with these decisions:
 - **Upsert keys** must be a primary key or unique constraint, checked first: SQLite reports a
   wrong one as an `OperationalError`, which would look like a lost connection and be retried.
 
+### 13.5.1 Review fixes to the import (by cause)
+
+A second review found eleven more issues, with four causes:
+
+- **Errors were sorted in three places, by class.** Any database error that wasn't a lost connection
+  counted against the row, so a statement timeout or deadlock dropped good rows. `errors.py` now
+  decides for both tasks: a row is rejected only for an error that blames the data.
+- **Cells were converted by Python type, separately in each direction.** JSON strings lost their
+  quotes, `20270101` was read as a Unix time, and arrays, `bit` and `point` came out as Python
+  reprs. `codecs.py` has one codec per column for export, import and filters. Types that aren't basic are
+  PostgreSQL's own text, cast by the server, rather than a Python form for each.
+- **An import that stopped part-way** could be retried (the worker retries `TimeoutError` whatever
+  `expected_exceptions` says) and lost its rejects file. Any error in an `insert` that may have
+  written rows is now an `InterruptedImportError`, and the rejects are published.
+- **Effects of the SQL outside the rows named**: a `replace` could cascade into a table not in
+  `writable_tables`, and is refused. An `upsert` lacking a required column rejected every row; it
+  now fails first, naming the column. Updating by key instead was passed over, since a file mixing
+  new and existing rows would still need the column.
+
 ### 13.6 The `csv` example, `CsvMapping` and the two-app DAG (B4, B5)
 
 Phase B is complete.

@@ -7,29 +7,30 @@ How ``csv.import`` reads a file and writes its rows.
 
 from __future__ import annotations
 
-import base64
 import csv
 import io
-import json
 import threading
 from dataclasses import dataclass
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
-from sqlalchemy import JSON, LargeBinary, String, insert, inspect
+from sqlalchemy import String, insert
 from sqlalchemy.dialects import postgresql, sqlite
-from sqlalchemy.exc import DBAPIError, ProgrammingError
+from sqlalchemy.exc import DBAPIError
 
-from jobbers.contrib.csv.tables import check_offset, column_named, is_transient, type_adapter
+from jobbers.contrib.csv.codecs import codec_for
+from jobbers.contrib.csv.errors import is_row_fault, reason
+from jobbers.contrib.csv.tables import column_named
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from pydantic import BaseModel
-    from sqlalchemy import Column, Connection, Table
+    from sqlalchemy import Column, Table
     from sqlalchemy.ext.asyncio import AsyncConnection
 
+    from jobbers.contrib.csv.codecs import Codec
     from jobbers.contrib.csv.files import FileStore
 
 __all__ = ["REASON_COLUMN", "Mode", "ParsedRow", "Rejected", "RowParser", "RowWriter", "Source"]
@@ -101,20 +102,6 @@ class Source:
             self._file.close()
 
 
-def _decoder(column: Column[Any]) -> Callable[[str], Any]:
-    """Return what reads a non-empty cell of *column*: the reverse of what an export writes."""
-    if isinstance(column.type, LargeBinary):
-        return lambda cell: base64.b64decode(cell, validate=True)
-    if isinstance(column.type, JSON):
-        return json.loads
-    adapter = type_adapter(column)
-    if adapter is None:
-        return lambda cell: cell
-    if column.type.python_type in (list, dict):
-        return lambda cell: adapter.validate_python(json.loads(cell))
-    return adapter.validate_python
-
-
 class RowParser:
     """Turns a file's rows into values for the columns its header names."""
 
@@ -126,6 +113,7 @@ class RowParser:
         column_map: dict[str, str | None] | None,
         key_columns: Sequence[str],
         null_value: str,
+        dialect: str,
         model: type[BaseModel] | None = None,
     ) -> None:
         column_map = column_map or {}
@@ -150,7 +138,7 @@ class RowParser:
         self._width = len(header)
         self._keys = frozenset(key_columns)
         self._null_value = null_value
-        self._decoders = {c.name: _decoder(c) for _, c in self._columns}
+        self.codecs = {c.name: codec_for(c, dialect) for _, c in self._columns}
 
     def parse(self, rows: list[RawRow]) -> tuple[list[ParsedRow], list[Rejected]]:
         """Split *rows* into those with a value for every column and those without."""
@@ -176,7 +164,18 @@ class RowParser:
             problems = (": ".join([*map(str, e["loc"]), e["msg"]]) for e in exc.errors())
             raise ValueError("; ".join(problems)) from exc
         # Only the file's own columns: a default the model filled in must not overwrite a row.
-        return {name: row[name] for name in self.names}
+        return {
+            name: None if row[name] is None else self._named(name, self.codecs[name].accept, row[name])
+            for name in self.names
+        }
+
+    @staticmethod
+    def _named(name: str, convert: Callable[[Any], Any], value: Any) -> Any:
+        """Return ``convert(value)``, naming the column in any ValueError."""
+        try:
+            return convert(value)
+        except ValueError as exc:
+            raise ValueError(f"{name}: {exc}") from exc
 
     def _value(self, column: Column[Any], cell: str) -> Any:
         if cell == self._null_value:
@@ -190,50 +189,29 @@ class RowParser:
             return ""
         if self._model is not None:
             return cell
-        try:
-            return check_offset(column, self._decoders[column.name](cell))
-        except ValidationError as exc:
-            raise ValueError(f"{column.name}: {exc.errors()[0]['msg']}") from exc
-        except ValueError as exc:  # bad JSON or base64, or an offset the column cannot take
-            raise ValueError(f"{column.name}: {exc}") from exc
-
-
-def check_keys(conn: Connection, table: Table, key_columns: Sequence[str]) -> None:
-    """Refuse *key_columns* unless the database keeps them unique together, as an upsert needs."""
-    inspector = inspect(conn)
-    unique = [set(table.primary_key.columns.keys())]
-    unique += [
-        set(u["column_names"]) for u in inspector.get_unique_constraints(table.name, schema=table.schema)
-    ]
-    unique += [
-        {c for c in index["column_names"] if c is not None}
-        for index in inspector.get_indexes(table.name, schema=table.schema)
-        # A partial index or one on an expression does not match a plain ON CONFLICT.
-        if index["unique"]
-        and None not in index["column_names"]
-        and not any(
-            k.endswith("_where") and v is not None for k, v in index.get("dialect_options", {}).items()
-        )
-    ]
-    if set(key_columns) not in unique:
-        raise ValueError(
-            f"key_columns {', '.join(key_columns)} must be the primary key or a unique constraint of "
-            f"{table.fullname!r}"
-        )
+        return self._named(column.name, self.codecs[column.name].decode, cell)
 
 
 class RowWriter:
     """Writes parsed rows to a table."""
 
     def __init__(
-        self, table: Table, names: Sequence[str], *, mode: Mode, key_columns: Sequence[str], dialect: str
+        self,
+        table: Table,
+        codecs: Mapping[str, Codec],
+        *,
+        mode: Mode,
+        key_columns: Sequence[str],
+        dialect: str,
     ) -> None:
-        for column in table.columns:
-            if isinstance(column.type, JSON):
-                column.type.none_as_null = True  # else None is stored as JSON's null, not as NULL
-        self._statement: Any = insert(table)
+        statement: Any = insert(table)
         if mode == "upsert":
-            self._statement = self._upsert(table, names, key_columns, dialect)
+            statement = self._upsert(table, list(codecs), key_columns, dialect)
+        # Parameters by position, since a column's name may not be one SQL can use for them.
+        self._parameters = {name: f"v{i}" for i, name in enumerate(codecs)}
+        self._statement = statement.values(
+            {name: codec.parameter(self._parameters[name]) for name, codec in codecs.items()}
+        )
 
     @staticmethod
     def _upsert(table: Table, names: Sequence[str], key_columns: Sequence[str], dialect: str) -> Any:
@@ -262,20 +240,18 @@ class RowWriter:
             return []
         refused = []
         for row in rows:
-            if reason := await self._try(conn, [row.values]):
-                refused.append(Rejected(row.raw, reason))
+            if why := await self._try(conn, [row.values]):
+                refused.append(Rejected(row.raw, why))
         return refused
 
     async def _try(self, conn: AsyncConnection, values: list[dict[str, Any]]) -> str | None:
         """Write *values* in a savepoint; return why the database refused them, or None."""
+        parameters = [{self._parameters[name]: v for name, v in row.items()} for row in values]
         try:
             async with conn.begin_nested():
-                await conn.execute(self._statement, values)
-        except OverflowError as exc:  # sqlite3, for an integer over 64 bits
-            return str(exc)
-        except DBAPIError as exc:
-            # A lost connection, or a fault no row is to blame for, such as no permission.
-            if is_transient(exc) or isinstance(exc, ProgrammingError):
-                raise
-            return " ".join(str(exc.orig).split())
+                await conn.execute(self._statement, parameters)
+        except (DBAPIError, OverflowError) as exc:
+            if not is_row_fault(exc):
+                raise  # no row is to blame: a lost connection, a deadlock, a full disk, no permission
+            return reason(exc)
         return None

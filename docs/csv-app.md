@@ -81,8 +81,14 @@ any of `: \ * ? [ ] " < > |` are refused, as is a local path that follows a link
 ### The file
 
 UTF-8 with a header row. NULL is an empty cell, and so is an empty string; set
-`null_value` (to `\N`, say) to tell them apart. Booleans are `true` and `false`, dates, times
-and durations ISO 8601, binary values base64, and JSON columns JSON.
+`null_value` (to `\N`, say) to tell them apart. Booleans are `true` and `false`, dates and times
+ISO 8601, binary values base64, and JSON columns JSON: a JSON string keeps its quotes, and JSON's
+own null is `null`.
+
+Every other PostgreSQL type (arrays, intervals, ranges, `inet`, `bit`, `point` and so on) is written
+as PostgreSQL's own text for it, such as `{1,2}` or `1 mon 2 days`, and an import reads that text
+back. A column of a type the app can't write, such as a SQLite column declared without one, fails
+the task by name; leave it out with `columns`.
 
 Cells hold exactly what the table does. A value that starts with `=`, `+`, `-` or `@` is a
 formula to a spreadsheet program, so take care opening an export of text that users typed.
@@ -99,7 +105,7 @@ lifecycle rule for incomplete multipart uploads.
 | --- | --- | --- |
 | `table` | `str` | The table, written as it is in `writable_tables`. |
 | `path` | `str` | The file, relative to `storage_url`, with the same rules as for an export. |
-| `mode` | `str` | `insert` (the default) adds rows. `upsert` updates the rows whose `key_columns` match and adds the rest. `replace` deletes the table's rows first. |
+| `mode` | `str` | `insert` (the default) adds rows. `upsert` updates the rows whose `key_columns` match and adds the rest. `replace` deletes the table's rows first; it is refused if another table's foreign key would delete or change that table's rows too (`ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`). |
 | `key_columns` | `list[str]` | For `upsert` only, and required there: the primary key, or the columns of a unique constraint. |
 | `column_map` | `dict` | The column for each header that isn't named after one, as in `{"SKU code": "sku"}`. `null` ignores that header. |
 | `atomic` | `bool` | Import in one transaction. By default each batch of `batch_size` rows is committed on its own. `replace` is always one transaction. |
@@ -109,11 +115,15 @@ It returns `rows_read`, `rows_written`, `rows_rejected` and `rejects_path`, whic
 row was rejected.
 
 The file is UTF-8 with a header row, and its values are written as an export writes them. A time
-needs a UTC offset if its column has a time zone, and may not have one if it doesn't. Every
+needs a UTC offset if its column has a time zone, and may not have one if it doesn't. A bare
+number, such as `20270101`, is not a date or time. SQLite can't store `NaN`, so it is refused there. Every
 header must be a column or be in `column_map`, or the import fails before it changes anything.
 Columns the file leaves out get their default, or in an `upsert` keep their value. With the
 default `null_value`, an empty cell is NULL, or an empty string in a text column that can't be
-NULL. `upsert` works on PostgreSQL and SQLite.
+NULL.
+
+`upsert` works on PostgreSQL and SQLite. Its file must have every column that can't be NULL and has
+no default, even to update rows that exist, because the database checks each row as a new one first.
 
 ### Rejected rows
 
@@ -121,6 +131,9 @@ A row that doesn't fit the table (a bad value, the wrong number of cells, a dupl
 constraint) doesn't stop the import. It goes to `<path>.rejects.csv`, as it was, with a
 `reject_reason` column after it. Correct the file and import it with `reject_reason` mapped to
 `null`.
+
+Only an error that blames the data rejects a row. Anything else the database reports, such as a
+timeout, a deadlock, a full disk or no permission, stops the import.
 
 The task completes even so: check `rows_rejected`, in a router for example, if that matters. It
 fails only if every row was rejected, and then `replace` leaves the table as it was. An import
@@ -132,8 +145,11 @@ with no rejected rows doesn't remove a rejects file left by an earlier one, so g
 `upsert` and `replace` can safely run again. `insert` can't once it has written something: the rows
 would be added twice, or rejected as duplicates. So:
 
-- A lost database connection is retried, but not for an `insert` that may already have written rows.
-  That one fails with `InterruptedImportError`.
+- A lost database connection or a deadlock is retried. But an `insert` that may already have written
+  rows is never retried, whatever stopped it: it fails with `InterruptedImportError`, which says how
+  many rows it wrote.
+- An import that stops after writing rows still leaves its rejects file, holding the rows rejected
+  up to then.
 - A worker shutting down stops an import, whatever its mode, and leaves it `STALLED`.
 - Resuming or resubmitting a stopped or failed import starts it from the top of the file. For an
   `insert`, look at the table first. With `atomic` it holds all of the rows or none.
@@ -170,8 +186,10 @@ async def make_orders_importable() -> None:
 ```
 
 - The model's field names are column names. Aliases are ignored.
-- A time the model returns is written as it is, so match the column: with a UTC offset if it has a
-  time zone, without one if not.
+- A time the model returns must match the column: with a UTC offset if it has a time zone, without
+  one if not. SQLite has no time zones, so there a time in UTC is fine too.
+- For a PostgreSQL array, interval or network address the model may return a list, a `timedelta` or
+  an `ipaddress` object. For other types without a Python equivalent, return PostgreSQL's text.
 - Each cell arrives as text, or `None` for NULL, and pydantic converts it. A row the model refuses
   is rejected with its message.
 - Only the columns in the file are written. A model's default for a column the file lacks is not.
@@ -199,7 +217,7 @@ connection until it ends, so keep it off the queue your short tasks use.
 
 | What happened | Outcome |
 | --- | --- |
-| The database can't be reached, has no free connection or is starting up, or the connection drops | Retried, up to 3 times, backing off from 30 s |
+| The database can't be reached, has no free connection or is starting up, the connection drops, or a deadlock or lock timeout stops it | Retried, up to 3 times, backing off from 30 s |
 | Storage can't be reached | Retried the same way if the fsspec package raises Python's `ConnectionError`. Some, such as `s3fs`, retry by themselves and then raise an error of their own, which fails the task |
 | A table that isn't allowed or doesn't exist, an unknown column, a bad `path` or filter value, or more than `max_rows` rows | Fails at once (`ValueError`) |
 | Any other storage or database error, such as no permission | Fails at once |
