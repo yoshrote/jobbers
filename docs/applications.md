@@ -446,7 +446,7 @@ their dependencies in an extra of the same name:
 | App | Install | What it does |
 | --- | --- | --- |
 | `email` | `pip install "jobbers[email]"` | `email.send`: send email over SMTP, retrying deferrals. See [the email app](email-app.md). |
-| `csv` | `pip install "jobbers[csv]"` | `csv.export`: write a database table to a CSV file, on local disk or an object store. See [the csv app](csv-app.md). |
+| `csv` | `pip install "jobbers[csv]"` | `csv.export` and `csv.import`: write a database table to a CSV file on local disk or an object store, and load one into a table. See [the csv app](csv-app.md). |
 
 ## Inspecting loaded apps
 

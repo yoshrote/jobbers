@@ -663,3 +663,20 @@ As §8.2, in `jobbers/contrib/csv` (`files.py` holds `FileStore`), with these de
 - **For B3/B4:** NULL and an empty string are both an empty cell, so importing an export cannot
   tell them apart without a convention. An app whose `migration_engine` is unset refuses to
   load, so B4 needs `database_url` to resolve to `SQL_PATH` itself instead of staying `None`.
+
+### 13.5 The `csv` app: import (B3)
+
+As §8.2 (`importing.py`), with these decisions:
+
+- **`writable_tables`**, empty by default and a subset of `allowed_tables`. One list would have
+  made every table a deployment lets tasks export open to being overwritten.
+- **`null_value` on both tasks** settles NULL against an empty string: by default both are an empty
+  cell, and a marker such as `\N` makes a round trip exact.
+- **`replace` is always one transaction**, so a failure cannot leave the table emptied.
+- **The insert guard** is not `max_retries=0`: a connection lost before anything was written is
+  still retried. After that, `insert` fails (`InterruptedImportError`). `on_shutdown` is `STOP`, since
+  the policy is per task and `RESUBMIT` would rerun an insert. A person may still resume one.
+- **Rejected rows never stop an import**, `atomic` included, unless every row is rejected. A batch the
+  database refuses is written again row by row, each in a savepoint, to find the bad ones.
+- **Upsert keys** must be a primary key or unique constraint, checked first: SQLite reports a
+  wrong one as an `OperationalError`, which would look like a lost connection and be retried.

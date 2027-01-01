@@ -1,17 +1,20 @@
 """
-The ``csv`` app: export database tables to CSV files from a task.
+The ``csv`` app: export database tables to CSV files, and import them, from a task.
 
 Load it with ``--app csv`` (or ``JOBBERS_APPS=csv``) after ``pip install "jobbers[csv]"``. It
-defines one task, ``csv.export`` version 1, and no queues: name one of your own on the DAG
-edge into it or in ``submit(queue=...)``.
+defines two tasks, ``csv.export`` and ``csv.import`` (version 1), and no queues: name one of
+your own on the DAG edge into them or in ``submit(queue=...)``.
 
 ``allowed_tables`` and ``storage_url`` are required. They bound what a submitted task can
 reach: only a listed table is ever looked at, and a task's ``path`` is always a relative key
-under ``storage_url`` (see :mod:`jobbers.contrib.csv.files`).
+under ``storage_url`` (see :mod:`jobbers.contrib.csv.files`). An import can only write to a
+table that is in ``writable_tables`` too, which is empty by default.
 
 An export is safe to run again: the file appears under its name only once it is complete,
 replacing the previous one. So a lost database or storage connection is retried, and a worker
 shutting down puts the task back in its queue.
+
+An import is safe to run again unless its mode is ``insert``: see :func:`import_`.
 """
 
 from __future__ import annotations
@@ -24,18 +27,28 @@ import enum
 import io
 import json
 import logging
-import socket
 from contextlib import aclosing
 from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any
 
-from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, field_validator
-from sqlalchemy import MetaData, Table, select
-from sqlalchemy.exc import DBAPIError, NoSuchTableError, OperationalError
+from pydantic import Field, TypeAdapter, field_validator, model_validator
+from sqlalchemy import delete, select
+from sqlalchemy.exc import DBAPIError
 
 from jobbers.apps import AppSettings, JobbersApp, SampleDag, SampleQueue, SecretStr, setting
 from jobbers.context import get_current_task
 from jobbers.contrib.csv.files import FileStore, InvalidPathError, check_key, check_storage_url
+from jobbers.contrib.csv.importing import (
+    REASON_COLUMN,
+    Mode,
+    ParsedRow,
+    Rejected,
+    RowParser,
+    RowWriter,
+    Source,
+    check_keys,
+)
+from jobbers.contrib.csv.tables import CONNECTION_ERRORS, coerce, column_named, is_transient, reflect
 from jobbers.db import build_sql_engine
 from jobbers.models.task_config import BackoffStrategy, DeadLetterPolicy
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
@@ -44,18 +57,27 @@ from jobbers.utils.di import Depends
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Sequence
 
-    from sqlalchemy import Column, Connection, Select
-    from sqlalchemy.ext.asyncio import AsyncConnection
+    from sqlalchemy import Select, Table
+    from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
     from jobbers.contrib.csv.files import PendingFile
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["CsvSettings", "FileStore", "InvalidPathError", "TransientCsvError", "app", "export"]
+__all__ = [
+    "CsvSettings",
+    "FileStore",
+    "InvalidPathError",
+    "InterruptedImportError",
+    "TransientCsvError",
+    "app",
+    "export",
+    "import_",
+]
 
 
 class CsvSettings(AppSettings):
-    """Which tables the app may read, and where its files go."""
+    """Which tables the app may read and write, and where its files go."""
 
     database_url: SecretStr | None = setting(
         None,
@@ -64,6 +86,10 @@ class CsvSettings(AppSettings):
     )
     allowed_tables: Annotated[list[str], Field(min_length=1)] = setting(
         description="Tables a task may name, as 'table' or 'schema.table'. No other table is looked at."
+    )
+    writable_tables: list[str] = setting(
+        default_factory=list,
+        description="Tables csv.import may write to; each must be in allowed_tables too. Empty: none.",
     )
     storage_url: str = setting(
         restart_required=True,
@@ -87,9 +113,19 @@ class CsvSettings(AppSettings):
         # Here, so that a missing s3fs stops the process at load and not the first task.
         return check_storage_url(value)
 
+    @model_validator(mode="after")
+    def _check_writable_tables(self) -> CsvSettings:
+        if extra := sorted(set(self.writable_tables) - set(self.allowed_tables)):
+            raise ValueError(f"writable_tables lists {', '.join(extra)}, which allowed_tables does not")
+        return self
+
 
 class TransientCsvError(Exception):
     """A lost or refused database connection: the task retries it."""
+
+
+class InterruptedImportError(Exception):
+    """An ``insert`` import stopped after it may have written rows: retrying could write them twice."""
 
 
 app = JobbersApp(
@@ -97,7 +133,7 @@ app = JobbersApp(
     version="1.0.0",
     requires_jobbers=">=0.0.1",
     settings=CsvSettings,
-    description="Export database tables to CSV files.",
+    description="Export database tables to CSV files, and import them.",
     sample_dags={
         "export_table": SampleDag(
             name="export_table",
@@ -125,38 +161,6 @@ app = JobbersApp(
 # ── Tables ────────────────────────────────────────────────────────────────────
 
 
-def _reflect(conn: Connection, name: str) -> Table:
-    """Load the definition of table *name*, and of no other."""
-    schema, _, bare = name.rpartition(".")
-    try:
-        # resolve_fks=False: the default also loads every table a foreign key points at,
-        # which allowed_tables may not list.
-        return Table(bare, MetaData(), schema=schema or None, autoload_with=conn, resolve_fks=False)
-    except NoSuchTableError as exc:
-        raise ValueError(f"table {name!r} is in allowed_tables but not in the database") from exc
-
-
-def _column(table: Table, name: str) -> Column[Any]:
-    column = table.columns.get(name)
-    if column is None:
-        raise ValueError(f"table {table.fullname!r} has no column {name!r}")
-    return column
-
-
-def _coerce(column: Column[Any], value: Any) -> Any:
-    """Convert a JSON value to *column*'s Python type (``"2027-01-01"`` to a date, and so on)."""
-    try:
-        python_type = column.type.python_type
-    except NotImplementedError:
-        return value  # a type SQLAlchemy has no Python equivalent for: leave it to the driver
-    adapter: TypeAdapter[Any] = TypeAdapter(python_type, config=ConfigDict(coerce_numbers_to_str=True))
-    try:
-        return adapter.validate_python(value)
-    except ValidationError as exc:
-        reason = exc.errors()[0]["msg"]
-        raise ValueError(f"filter on {column.name!r}: {value!r} does not fit the column: {reason}") from exc
-
-
 def _build_query(
     table: Table,
     columns: list[str] | None,
@@ -166,11 +170,11 @@ def _build_query(
     """Build the export's ``SELECT``; every name must be a column of *table*."""
     if columns is not None and (not columns or len(set(columns)) != len(columns)):
         raise ValueError("columns must name at least one column, each once")
-    query = select(*([_column(table, c) for c in columns] if columns is not None else table.columns))
+    query = select(*([column_named(table, c) for c in columns] if columns is not None else table.columns))
     for name, value in (filters or {}).items():
-        column = _column(table, name)
-        query = query.where(column.is_(None) if value is None else column == _coerce(column, value))
-    return query.order_by(*[_column(table, c) for c in order_by or []])
+        column = column_named(table, name)
+        query = query.where(column.is_(None) if value is None else column == coerce(column, value))
+    return query.order_by(*[column_named(table, c) for c in order_by or []])
 
 
 async def _read_batches(
@@ -195,9 +199,9 @@ async def _read_batches(
 
 
 def _cell(value: Any) -> Any:
-    """Return *value* as it is written to a cell; ``csv`` itself writes ``None`` as an empty one."""
+    """Return *value*, which is not None, as it is written to a cell."""
     match value:
-        case None | str():
+        case str():
             return value
         case enum.Enum():
             return _cell(value.value)
@@ -207,6 +211,8 @@ def _cell(value: Any) -> Any:
             return format(value, "f")  # str() gives 1E+2 for some
         case dt.date() | dt.time():  # a datetime is a date
             return value.isoformat()
+        case dt.timedelta():  # str() of a negative one reads back as another value
+            return TypeAdapter(dt.timedelta).dump_python(value, mode="json")
         case bytes() | memoryview():
             return base64.b64encode(value).decode("ascii")
         case dict() | list():
@@ -215,16 +221,21 @@ def _cell(value: Any) -> Any:
             return str(value)
 
 
-def _encode(rows: Iterable[Iterable[Any]]) -> bytes:
-    """Encode *rows* as UTF-8 CSV."""
+def _encode(rows: Iterable[Iterable[Any]], null_value: str = "") -> bytes:
+    """Encode *rows* as UTF-8 CSV, writing ``None`` as *null_value*."""
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer)
-    writer.writerows([_cell(v) for v in row] for row in rows)
+    writer.writerows([null_value if v is None else _cell(v) for v in row] for row in rows)
     return buffer.getvalue().encode("utf-8")
 
 
-def _write_rows(pending: PendingFile, rows: Iterable[Iterable[Any]]) -> None:
-    pending.write(_encode(rows))
+def _write_rows(pending: PendingFile, rows: Iterable[Iterable[Any]], null_value: str = "") -> None:
+    pending.write(_encode(rows, null_value))
+
+
+def _engine(settings: CsvSettings) -> AsyncEngine:
+    url = settings.database_url.get_secret_value() if settings.database_url is not None else None
+    return build_sql_engine(url)
 
 
 # ── Tasks ─────────────────────────────────────────────────────────────────────
@@ -236,8 +247,7 @@ def _write_rows(pending: PendingFile, rows: Iterable[Iterable[Any]]) -> None:
     max_retries=3,
     retry_delay=30,
     backoff_strategy=BackoffStrategy.EXPONENTIAL,
-    # ConnectionError and gaierror come from the database driver or the storage backend.
-    expected_exceptions=(TransientCsvError, ConnectionError, socket.gaierror),
+    expected_exceptions=(TransientCsvError, *CONNECTION_ERRORS),
     dead_letter_policy=DeadLetterPolicy.SAVE,
     on_shutdown=TaskShutdownPolicy.RESUBMIT,
     max_heartbeat_interval=dt.timedelta(minutes=10),
@@ -248,6 +258,7 @@ async def export(
     columns: list[str] | None = None,
     filters: dict[str, Any] | None = None,
     order_by: list[str] | None = None,
+    null_value: str = "",
     *,
     settings: Annotated[CsvSettings, Depends(app.settings_dependency)],
 ) -> dict[str, Any]:
@@ -255,6 +266,7 @@ async def export(
     Export *table* to a CSV file with a header row at *path*, relative to ``storage_url``.
 
     *filters* keeps the rows whose columns equal the given values (``None`` matches NULL).
+    *null_value* is written for NULL; the default leaves the cell empty, as an empty string does.
     Returns the file's ``url``, the number of ``rows`` and the ``columns`` written.
     """
     if table not in settings.allowed_tables:
@@ -263,12 +275,11 @@ async def export(
     task = get_current_task()
     store = await asyncio.to_thread(FileStore, settings.storage_url, settings.storage_options)
     pending = await asyncio.to_thread(store.open_write, path, tag=str(task.id))
-    url = settings.database_url.get_secret_value() if settings.database_url is not None else None
-    engine = build_sql_engine(url)
+    engine = _engine(settings)
     row_count = 0
     try:
         async with engine.connect() as conn:
-            source = await conn.run_sync(_reflect, table)
+            source = await conn.run_sync(reflect, table)
             query = _build_query(source, columns, filters, order_by)
             if settings.max_rows is not None:
                 query = query.limit(settings.max_rows + 1)
@@ -279,11 +290,11 @@ async def export(
                     row_count += len(batch)
                     if settings.max_rows is not None and row_count > settings.max_rows:
                         raise ValueError(f"table {table!r} has more than max_rows={settings.max_rows} rows")
-                    await asyncio.to_thread(_write_rows, pending, batch)
+                    await asyncio.to_thread(_write_rows, pending, batch, null_value)
                     await task.heartbeat()
         await asyncio.to_thread(pending.commit)
     except DBAPIError as exc:
-        if exc.connection_invalidated or isinstance(exc, OperationalError):
+        if is_transient(exc):
             raise TransientCsvError(str(exc)) from exc
         raise
     finally:
@@ -294,3 +305,166 @@ async def export(
             logger.warning("Could not remove the unfinished export of %s", path, exc_info=True)
         await engine.dispose()
     return {"url": await asyncio.to_thread(store.url, path), "rows": row_count, "columns": header}
+
+
+class _ImportRun:
+    """One run of ``csv.import``: its file, its rejects file and its counts."""
+
+    def __init__(self, source: Source, parser: RowParser, rejects: PendingFile, batch_size: int) -> None:
+        self._source = source
+        self._parser = parser
+        self._rejects = rejects
+        self._batch_size = batch_size
+        self.rows_read = 0
+        self.rows_rejected = 0
+
+    async def reject(self, rows: list[Rejected]) -> None:
+        """Add *rows* to the rejects file, which the first one starts."""
+        if not rows:
+            return
+        header = self._source.header
+        lines = [r.cells(len(header)) for r in rows]
+        if not self.rows_rejected:
+            lines.insert(0, [*header, REASON_COLUMN])
+        self.rows_rejected += len(rows)
+        await asyncio.to_thread(_write_rows, self._rejects, lines)
+
+    async def batches(self) -> AsyncGenerator[list[ParsedRow], None]:
+        """Yield the file's usable rows a batch at a time, heartbeating once each has been dealt with."""
+        while rows := await asyncio.to_thread(self._source.read, self._batch_size):
+            self.rows_read += len(rows)
+            good, bad = await asyncio.to_thread(self._parser.parse, rows)
+            await self.reject(bad)
+            yield good
+            await get_current_task().heartbeat()
+
+    async def finish(self) -> None:
+        """Publish the rejects file, if any row was rejected; fail if every row was."""
+        if self.rows_rejected:
+            await asyncio.to_thread(self._rejects.commit)
+        if self.rows_rejected and self.rows_rejected == self.rows_read:
+            raise ValueError(f"all {self.rows_read} rows were rejected; the rejects file says why")
+
+
+async def _replay(batches: list[list[ParsedRow]]) -> AsyncGenerator[list[ParsedRow], None]:
+    for batch in batches:
+        yield batch
+
+
+@app.task(
+    name="import",
+    version=1,
+    max_retries=3,
+    retry_delay=30,
+    backoff_strategy=BackoffStrategy.EXPONENTIAL,
+    expected_exceptions=(TransientCsvError,),
+    dead_letter_policy=DeadLetterPolicy.SAVE,
+    # Not RESUBMIT: that would run an insert again by itself, whatever it had written.
+    on_shutdown=TaskShutdownPolicy.STOP,
+    max_heartbeat_interval=dt.timedelta(minutes=10),
+)
+async def import_(
+    table: str,
+    path: str,
+    mode: Mode = "insert",
+    key_columns: list[str] | None = None,
+    column_map: dict[str, str | None] | None = None,
+    atomic: bool = False,
+    null_value: str = "",
+    *,
+    settings: Annotated[CsvSettings, Depends(app.settings_dependency)],
+) -> dict[str, Any]:
+    """
+    Import the CSV file at *path*, relative to ``storage_url``, into *table*.
+
+    *mode* ``insert`` adds rows, ``upsert`` updates those whose *key_columns* match and adds the
+    rest, and ``replace`` deletes the table's rows first. Each batch is committed on its own,
+    unless *atomic* or ``replace`` makes the import one transaction. *column_map* gives the
+    column for a header that is not named after one, or ``None`` to ignore it.
+
+    A row that does not fit the table goes to ``<path>.rejects.csv`` and the import carries on;
+    it fails if every row does. A lost connection is retried, except in an ``insert`` that may
+    already have written rows, which raises :class:`InterruptedImportError`.
+
+    Returns ``rows_read``, ``rows_written``, ``rows_rejected`` and ``rejects_path`` (``None`` if
+    no row was rejected).
+    """
+    if table not in settings.writable_tables:
+        raise ValueError(f"table {table!r} is not in the csv app's writable_tables")
+    if mode not in ("insert", "upsert", "replace"):
+        raise ValueError(f"mode must be insert, upsert or replace, not {mode!r}")
+    if (mode == "upsert") != bool(key_columns):
+        raise ValueError("key_columns is required for mode 'upsert', and only used there")
+    keys = key_columns or []
+    rejects_path = f"{check_key(path)}.rejects.csv"
+    one_transaction = atomic or mode == "replace"  # a failed replace must not leave the table emptied
+    written = 0
+    # Set before the first commit, not after: one that fails may still have been applied.
+    may_have_written = False
+    source: Source | None = None
+    rejects: PendingFile | None = None
+    engine = _engine(settings)
+    try:
+        store = await asyncio.to_thread(FileStore, settings.storage_url, settings.storage_options)
+        rejects = await asyncio.to_thread(store.open_write, rejects_path, tag=str(get_current_task().id))
+        source = await asyncio.to_thread(Source, store, path)
+        async with engine.connect() as conn:
+            target = await conn.run_sync(reflect, table)
+            if keys:
+                await conn.run_sync(check_keys, target, keys)
+            await conn.rollback()
+            parser = RowParser(
+                target, source.header, column_map=column_map, key_columns=keys, null_value=null_value
+            )
+            writer = RowWriter(target, parser.names, mode=mode, key_columns=keys, dialect=conn.dialect.name)
+            run = _ImportRun(source, parser, rejects, settings.batch_size)
+
+            async def write(batch: list[ParsedRow]) -> int:
+                refused = await writer.write(conn, batch)
+                await run.reject(refused)
+                return len(batch) - len(refused)
+
+            async with aclosing(run.batches()) as batches:
+                if one_transaction:
+                    rows = batches
+                    if conn.dialect.name == "sqlite":
+                        # The transaction keeps every other writer out of the file, this task's
+                        # own heartbeat included, so read the whole CSV before starting it.
+                        rows = _replay([b async for b in batches])
+                    async with conn.begin():
+                        if mode == "replace":
+                            await conn.execute(delete(target))
+                        async for batch in rows:
+                            written += await write(batch)
+                        await run.finish()  # before the commit, so that it can prevent it
+                        may_have_written = True
+                else:
+                    async for batch in batches:
+                        async with conn.begin():
+                            written += await write(batch)
+                            may_have_written = may_have_written or written > 0
+                    await run.finish()
+    except (DBAPIError, *CONNECTION_ERRORS) as exc:
+        if not is_transient(exc):
+            raise
+        if mode == "insert" and may_have_written:
+            raise InterruptedImportError(
+                f"lost the connection with up to {written} rows written to {table!r}; not retried, "
+                f"because that could write them twice: {exc}"
+            ) from exc
+        raise TransientCsvError(str(exc)) from exc
+    finally:
+        try:
+            if source is not None:
+                await asyncio.to_thread(source.close)
+            if rejects is not None:
+                await asyncio.to_thread(rejects.abort)  # does nothing once published
+        except Exception:
+            logger.warning("Could not clean up after importing %s", path, exc_info=True)
+        await engine.dispose()
+    return {
+        "rows_read": run.rows_read,
+        "rows_written": written,
+        "rows_rejected": run.rows_rejected,
+        "rejects_path": rejects_path if run.rows_rejected else None,
+    }

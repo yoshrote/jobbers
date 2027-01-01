@@ -1,7 +1,8 @@
 # The `csv` app
 
-`csv` is a [Jobbers application](applications.md) that Jobbers ships: one task,
-`csv.export`, that writes a database table to a CSV file on local disk or an object store.
+`csv` is a [Jobbers application](applications.md) that Jobbers ships, with two
+tasks: `csv.export` writes a database table to a CSV file on local disk or an object store, and
+`csv.import` loads one into a table.
 
 ## Install and load
 
@@ -12,7 +13,7 @@ jobbers_worker --app csv              # or JOBBERS_APPS=csv
 ```
 
 Load it in every process that should know the task: the worker that runs it, and the
-Manager, so `/submit-task` and `/submit-dag` accept `csv.export`. The app has no
+Manager, so `/submit-task` and `/submit-dag` accept the tasks. The app has no
 migrations, so `jobbers_migrate` has nothing to apply for it.
 
 ## Settings
@@ -23,6 +24,7 @@ refuses to start, naming the missing fields.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `allowed_tables` | (required) | Tables a task may name, as `table` or `schema.table`. The app looks at no other table, not even one a foreign key points to. |
+| `writable_tables` | `[]` | Tables `csv.import` may write to. Each must be in `allowed_tables` too. |
 | `storage_url` | (required) | [fsspec](https://filesystem-spec.readthedocs.io/) URL that every file goes under, such as `file:///data/csv` or `s3://bucket/exports`. |
 | `storage_options` | `{}` | Arguments for the fsspec filesystem, such as credentials or an endpoint URL. Redacted by the API and the Apps page. |
 | `database_url` | `SQL_PATH` | SQLAlchemy async URL of the database holding the tables. A secret, so redacted too. |
@@ -35,6 +37,7 @@ apps: [csv]
 app_settings:
   csv:
     allowed_tables: [widgets, sales.orders]
+    writable_tables: [widgets]
     storage_url: s3://my-bucket/exports
     # credentials come from the environment:
     # JOBBERS_APP_CSV__STORAGE_OPTIONS='{"key": "...", "secret": "..."}'
@@ -44,7 +47,8 @@ Put credentials in `storage_options`, not in `storage_url`, which the API shows.
 protocol may need its own package (`s3fs`, `gcsfs`, `adlfs`). If it isn't installed, the
 process refuses to start and names it; that includes the Manager.
 
-Anyone who can submit a task can export any table in `allowed_tables`, with every column.
+Anyone who can submit a task can export any table in `allowed_tables`, with every column, and can
+change or delete any row of a table in `writable_tables`.
 
 ## `csv.export` version 1
 
@@ -55,6 +59,7 @@ Anyone who can submit a task can export any table in `allowed_tables`, with ever
 | `columns` | `list[str]` | Columns to write, in order. Defaults to all of them. |
 | `filters` | `dict` | Keep only rows whose columns equal these values; `null` matches NULL. Values are converted to the column's type, so dates are ISO strings. |
 | `order_by` | `list[str]` | Columns to sort by, ascending. Without it, the order is whatever the database gives. |
+| `null_value` | `str` | What to write for NULL. Defaults to an empty cell. |
 
 It returns the file's `url`, the number of `rows` (without the header) and the `columns` written.
 
@@ -64,8 +69,9 @@ any of `: \ * ? [ ] " < > |` are refused, as is a local path that follows a link
 
 ### The file
 
-UTF-8 with a header row. NULL is an empty cell, and so is an empty string. Booleans are
-`true` and `false`, dates and times ISO 8601, binary values base64, and JSON columns JSON.
+UTF-8 with a header row. NULL is an empty cell, and so is an empty string; set
+`null_value` (to `\N`, say) to tell them apart. Booleans are `true` and `false`, dates, times
+and durations ISO 8601, binary values base64, and JSON columns JSON.
 
 Cells hold exactly what the table does. A value that starts with `=`, `+`, `-` or `@` is a
 formula to a spreadsheet program, so take care opening an export of text that users typed.
@@ -76,13 +82,63 @@ publish an upload only when it finishes. A worker killed outright can leave a te
 or an unfinished upload, behind. Delete old `.tmp-` files yourself, and give a bucket a
 lifecycle rule for incomplete multipart uploads.
 
+## `csv.import` version 1
+
+| Parameter | Type | Meaning |
+| --- | --- | --- |
+| `table` | `str` | The table, written as it is in `writable_tables`. |
+| `path` | `str` | The file, relative to `storage_url`, with the same rules as for an export. |
+| `mode` | `str` | `insert` (the default) adds rows. `upsert` updates the rows whose `key_columns` match and adds the rest. `replace` deletes the table's rows first. |
+| `key_columns` | `list[str]` | For `upsert` only, and required there: the primary key, or the columns of a unique constraint. |
+| `column_map` | `dict` | The column for each header that isn't named after one, as in `{"SKU code": "sku"}`. `null` ignores that header. |
+| `atomic` | `bool` | Import in one transaction. By default each batch of `batch_size` rows is committed on its own. `replace` is always one transaction. |
+| `null_value` | `str` | The cell that means NULL. Defaults to an empty one. |
+
+It returns `rows_read`, `rows_written`, `rows_rejected` and `rejects_path`, which is `null` if no
+row was rejected.
+
+The file is UTF-8 with a header row, and its values are written as an export writes them. Every
+header must be a column or be in `column_map`, or the import fails before it changes anything.
+Columns the file leaves out get their default, or in an `upsert` keep their value. With the
+default `null_value`, an empty cell is NULL, or an empty string in a text column that can't be
+NULL. `upsert` works on PostgreSQL and SQLite.
+
+### Rejected rows
+
+A row that doesn't fit the table (a bad value, the wrong number of cells, a duplicate, a broken
+constraint) doesn't stop the import. It goes to `<path>.rejects.csv`, as it was, with a
+`reject_reason` column after it. Correct the file and import it with `reject_reason` mapped to
+`null`.
+
+The task completes even so: check `rows_rejected`, in a router for example, if that matters. It
+fails only if every row was rejected, and then `replace` leaves the table as it was. An import
+with no rejected rows doesn't remove a rejects file left by an earlier one, so go by
+`rejects_path`.
+
+### Running an import again
+
+`upsert` and `replace` can safely run again. `insert` can't once it has written something: the rows
+would be added twice, or rejected as duplicates. So:
+
+- A lost database connection is retried, but not for an `insert` that may already have written rows.
+  That one fails with `InterruptedImportError`.
+- A worker shutting down stops an import, whatever its mode, and leaves it `STALLED`.
+- Resuming or resubmitting a stopped or failed import starts it from the top of the file. For an
+  `insert`, look at the table first. With `atomic` it holds all of the rows or none.
+
+Prefer `upsert` wherever the table has a key.
+
+Imported key values don't advance a PostgreSQL sequence, so after importing explicit ids you may
+need to call `setval`. A cell may hold at most 131,072 characters, the limit of Python's CSV
+reader.
+
 ## Queues
 
-The app defines no queues. Run `csv.export` on a queue of your own, named on the DAG edge into
-it or in `submit(queue=...)`. An export can run for a long time and holds a database
+The app defines no queues. Run the tasks on a queue of your own, named on the DAG edge into
+each or in `submit(queue=...)`. They can run for a long time, and each holds a database
 connection until it ends, so keep it off the queue your short tasks use.
 
-## Retries and failures
+## Retries and failures of an export
 
 | What happened | Outcome |
 | --- | --- |
@@ -99,7 +155,8 @@ A failed export leaves any earlier file as it was. The task is kept in the dead 
 
 On SQLite the app reads the whole result into memory before writing any of it, because an open
 read would block every other writer to the file, the worker's heartbeat included. Set
-`max_rows` if a table could be too big for that. Other databases stream a batch at a time.
+`max_rows` if a table could be too big for that. An `atomic` or `replace` import reads the whole
+file into memory first, for the same reason. Other databases stream a batch at a time.
 
 ## Sample DAG
 
@@ -115,7 +172,7 @@ flowchart TD
 Choose which of your queues to use for `csv` there; it suggests one that runs 2 exports at a
 time. A task after it reads the file's `url` from the export's results.
 
-## Testing a DAG that exports
+## Testing a DAG that uses it
 
 Set `storage_url` to `memory://exports`, which fsspec keeps in the process. Jobbers' own tests
 do this (`tests/contrib/test_csv_app.py`).

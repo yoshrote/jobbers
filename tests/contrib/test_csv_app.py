@@ -1,4 +1,4 @@
-"""The ``csv`` reference app's export, on a real database and fsspec filesystems."""
+"""The ``csv`` reference app, on a real database and fsspec filesystems."""
 
 from __future__ import annotations
 
@@ -17,7 +17,23 @@ import pytest_asyncio
 from fsspec.implementations.memory import MemoryFileSystem
 from fsspec.registry import _registry
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, MetaData, Numeric, String, Table
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    LargeBinary,
+    MetaData,
+    Numeric,
+    String,
+    Table,
+    select,
+    text,
+)
 from sqlalchemy.exc import OperationalError
 from ulid import ULID
 
@@ -25,8 +41,9 @@ from jobbers.apps import AppSettingsError
 from jobbers.apps.loader import load_apps
 from jobbers.context import _current_task
 from jobbers.contrib import csv as csv_app
-from jobbers.contrib.csv import CsvSettings, TransientCsvError, app
+from jobbers.contrib.csv import CsvSettings, InterruptedImportError, TransientCsvError, app
 from jobbers.contrib.csv import export as _export
+from jobbers.contrib.csv import import_ as _import
 from jobbers.contrib.csv.files import FileStore, InvalidPathError
 from jobbers.models.task import Task
 from jobbers.models.task_config import DeadLetterPolicy
@@ -226,7 +243,7 @@ async def test_a_table_not_allowed_is_refused_before_the_database_is_touched(mon
 @pytest.mark.asyncio
 async def test_reflection_does_not_follow_foreign_keys(session_factory, database) -> None:
     async with session_factory.kw["bind"].connect() as conn:
-        table = await conn.run_sync(csv_app._reflect, "csv_widgets")
+        table = await conn.run_sync(csv_app.reflect, "csv_widgets")
     assert list(table.metadata.tables) == ["csv_widgets"]
 
 
@@ -252,7 +269,7 @@ async def test_a_lost_database_is_retried(database, memory_store, monkeypatch) -
     def _fail(*args: Any) -> None:
         raise OperationalError("SELECT", {}, Exception("server closed the connection"))
 
-    monkeypatch.setattr(csv_app, "_reflect", _fail)
+    monkeypatch.setattr(csv_app, "reflect", _fail)
     with pytest.raises(TransientCsvError, match="server closed"):
         await _run(_settings(database))
 
@@ -301,6 +318,313 @@ async def test_a_worker_exports_from_the_database_that_holds_its_own_tasks(
     assert (stored.status, stored.errors) == (TaskStatus.COMPLETED, [])
     assert stored.results["rows"] == 3
     assert len(_exported(memory_store)) == 4
+
+
+# ── Importing ─────────────────────────────────────────────────────────────────
+
+_HEADER = "id,sku,price,active,created_at,owner_id"
+
+
+def _put(content: str, name: str = "w.csv") -> None:
+    fsspec.filesystem("memory").pipe_file(f"/exports/{name}", content.encode("utf-8"))
+
+
+async def _run_import(
+    database_url: str, beats: _Beats | None = None, settings: dict[str, Any] | None = None, **params: Any
+) -> dict[str, Any]:
+    task = Task(id=ULID(), name="csv.import", version=1, queue="csv")
+    task._adapter = beats or _Beats()
+    token = _current_task.set(task)
+    try:
+        return await _import(
+            **{"table": "csv_widgets", "path": "w.csv", **params},
+            settings=_settings(database_url, **{"writable_tables": ["csv_widgets"], **(settings or {})}),
+        )
+    finally:
+        _current_task.reset(token)
+
+
+@pytest.fixture
+def widgets(session_factory):
+    """Return a function that reads one column of every widget, in id order."""
+
+    async def _read(column: str = "id") -> list[Any]:
+        async with session_factory() as session:
+            return list(await session.scalars(select(_WIDGETS.c[column]).order_by(_WIDGETS.c.id)))
+
+    return _read
+
+
+@pytest.mark.asyncio
+async def test_insert_adds_rows(database, widgets) -> None:
+    _put(f'\ufeff{_HEADER}\r\n4,"a,\nb",2.5,true,2027-01-03T00:00:00,7\r\n\r\n5,,,false,,\r\n')
+    beats = _Beats()
+    result = await _run_import(database, beats, {"batch_size": 1})
+    assert result == {"rows_read": 2, "rows_written": 2, "rows_rejected": 0, "rejects_path": None}
+    assert beats.count == 2
+    assert await widgets() == [1, 2, 3, 4, 5]
+    assert (await widgets("sku"))[3:] == ["a,\nb", None]
+    assert (await widgets("price"))[3:] == [Decimal("2.50"), None]
+    assert (await widgets("created_at"))[3:] == [dt.datetime(2027, 1, 3), None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("atomic", [False, True])
+async def test_bad_rows_go_to_a_rejects_file_and_good_ones_are_imported(
+    database, widgets, memory_store, atomic
+) -> None:
+    _put("id,sku,owner_id\n4,ok,7\nx,bad id,7\n1,duplicate,7\n5,short\n6,long,7,more\n7,fine,\n")
+    result = await _run_import(database, atomic=atomic)
+    assert result == {
+        "rows_read": 6,
+        "rows_written": 2,
+        "rows_rejected": 4,
+        "rejects_path": "w.csv.rejects.csv",
+    }
+    assert await widgets() == [1, 2, 3, 4, 7]
+    rejects = _rows(memory_store["/exports/w.csv.rejects.csv"].getvalue())
+    assert rejects[0] == ["id", "sku", "owner_id", "reject_reason"]
+    by_sku = {r[1]: r for r in rejects[1:]}
+    assert by_sku["bad id"][:3] == ["x", "bad id", "7"]
+    assert by_sku["bad id"][3].startswith("line 3: id: Input should be a valid integer")
+    assert by_sku["short"] == ["5", "short", "", "line 5: has 2 cells, the header has 3"]
+    assert by_sku["long"][3] == "line 6: has 4 cells, the header has 3, extra: ['more']"
+    assert by_sku["duplicate"][3].startswith("line 4: ")
+    assert "unique" in by_sku["duplicate"][3].lower()
+
+
+@pytest.mark.asyncio
+async def test_upsert_updates_matches_adds_the_rest_and_can_run_again(database, widgets) -> None:
+    _put("id,sku\n1,new\n4,four\n")
+    for _ in range(2):
+        result = await _run_import(database, mode="upsert", key_columns=["id"])
+        assert result["rows_written"] == 2
+        assert await widgets("sku") == ["new", _ROWS[1]["sku"], "é", "four"]
+    assert (await widgets("price"))[0] == Decimal("1.50")  # a column not in the file is left alone
+
+
+@pytest.mark.asyncio
+async def test_upsert_of_key_columns_alone_keeps_existing_rows(database, widgets) -> None:
+    _put("id\n1\n4\n")
+    await _run_import(database, mode="upsert", key_columns=["id"])
+    assert await widgets() == [1, 2, 3, 4]
+    assert (await widgets("sku"))[0] == "100"
+
+
+@pytest.mark.asyncio
+async def test_replace_swaps_the_tables_rows(database, widgets) -> None:
+    _put("id\n8\n9\n")
+    await _run_import(database, settings={"batch_size": 1}, mode="replace")
+    assert await widgets() == [8, 9]
+
+
+@pytest.mark.asyncio
+async def test_a_replace_with_no_usable_row_keeps_the_table(database, widgets, memory_store) -> None:
+    _put("id\nx\ny\n")
+    with pytest.raises(ValueError, match="all 2 rows were rejected"):
+        await _run_import(database, mode="replace")
+    assert await widgets() == [1, 2, 3]
+    assert len(_rows(memory_store["/exports/w.csv.rejects.csv"].getvalue())) == 3
+
+
+@pytest.mark.asyncio
+async def test_column_map_renames_and_ignores_headers(database, widgets) -> None:
+    _put("Number,Code,Notes\n4,four,whatever\n")
+    await _run_import(database, column_map={"Number": "id", "Code": "sku", "Notes": None})
+    assert (await widgets("sku"))[-1] == "four"
+
+
+@pytest.mark.asyncio
+async def test_a_null_value_keeps_empty_strings_apart_from_null(database, widgets, memory_store) -> None:
+    _put("id,sku\n4,\n5,\\N\n")
+    await _run_import(database, null_value="\\N")
+    assert (await widgets("sku"))[3:] == ["", None]
+    await _run(
+        _settings(database), columns=["id", "sku"], filters={"price": None}, order_by=["id"], null_value="\\N"
+    )
+    assert _exported(memory_store)[2:] == [["4", ""], ["5", "\\N"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("null_value", ["", "\\N"])
+async def test_an_exported_table_imports_back_unchanged(database, session_factory, null_value) -> None:
+    async def _everything() -> list[Any]:
+        async with session_factory() as session:
+            return list((await session.execute(select(_WIDGETS).order_by(_WIDGETS.c.id))).all())
+
+    before = await _everything()
+    await _run(_settings(database), null_value=null_value)
+    await _run_import(database, mode="replace", null_value=null_value)
+    assert await _everything() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "params", "match"),
+    [
+        ("id,nope\n4,x\n", {}, "no column 'nope'"),
+        ("id,id\n4,4\n", {}, "each once"),
+        ("", {}, "no header row"),
+        ("id\n4\n", {"column_map": {"Code": "sku"}}, "the file does not have: Code"),
+        ("id\n4\n", {"mode": "merge"}, "mode must be"),
+        ("id\n4\n", {"mode": "upsert"}, "key_columns is required"),
+        ("id\n4\n", {"key_columns": ["id"]}, "only used there"),
+        ("sku\nx\n", {"mode": "upsert", "key_columns": ["id"]}, "no column for key_columns id"),
+        ("id,sku\n4,x\n", {"mode": "upsert", "key_columns": ["sku"]}, "must be the primary key"),
+        ("id\n4\n", {"path": "../w.csv"}, "relative path"),
+    ],
+)
+async def test_a_bad_import_fails_and_changes_nothing(
+    database, widgets, memory_store, content, params, match
+) -> None:
+    _put(content)
+    with pytest.raises(ValueError, match=match):
+        await _run_import(database, **params)
+    assert await widgets() == [1, 2, 3]
+    assert list(memory_store) == ["/exports/w.csv"]
+
+
+@pytest.mark.asyncio
+async def test_an_exportable_table_is_not_writable_unless_listed(database) -> None:
+    _put("id\n4\n")
+    with pytest.raises(ValueError, match="not in the csv app's writable_tables"):
+        await _run_import(database, settings={"writable_tables": []})
+    with pytest.raises(ValueError, match="which allowed_tables does not"):
+        _settings(database, writable_tables=["csv_owners"])
+
+
+def _lose_connection_on_batch(monkeypatch, number: int) -> None:
+    write, calls = csv_app.RowWriter.write, 0
+
+    async def _write(self, conn, rows):
+        nonlocal calls
+        calls += 1
+        if calls == number:
+            raise OperationalError("INSERT", {}, Exception("server closed the connection"))
+        return await write(self, conn, rows)
+
+    monkeypatch.setattr(csv_app.RowWriter, "write", _write)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("params", "lost_on", "expected", "ids"),
+    [
+        ({}, 1, TransientCsvError, [1, 2, 3]),
+        ({}, 2, InterruptedImportError, [1, 2, 3, 4]),
+        ({"atomic": True}, 2, TransientCsvError, [1, 2, 3]),
+        ({"mode": "upsert", "key_columns": ["id"]}, 2, TransientCsvError, [1, 2, 3, 4]),
+        ({"mode": "replace"}, 2, TransientCsvError, [1, 2, 3]),
+    ],
+    ids=["insert-nothing-written", "insert-part-written", "insert-atomic", "upsert", "replace"],
+)
+async def test_a_lost_connection_is_retried_unless_rows_could_be_written_twice(
+    database, widgets, monkeypatch, params, lost_on, expected, ids
+) -> None:
+    _put("id\n4\n5\n")
+    _lose_connection_on_batch(monkeypatch, lost_on)
+    with pytest.raises(expected):
+        await _run_import(database, settings={"batch_size": 1}, **params)
+    assert await widgets() == ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("atomic", [False, True])
+async def test_a_worker_imports_into_the_database_that_holds_its_own_tasks(
+    database, state_manager_sql, widgets, atomic
+) -> None:
+    # On SQLite a heartbeat inside the import's transaction would wait for it, then fail.
+    sm = state_manager_sql
+    load_apps(
+        "worker",
+        ["csv"],
+        environ={
+            "JOBBERS_APP_CSV__DATABASE_URL": database,
+            "JOBBERS_APP_CSV__ALLOWED_TABLES": '["csv_widgets"]',
+            "JOBBERS_APP_CSV__WRITABLE_TABLES": '["csv_widgets"]',
+            "JOBBERS_APP_CSV__STORAGE_URL": "memory://exports",
+            "JOBBERS_APP_CSV__BATCH_SIZE": "1",
+        },
+    )
+    _put("id\n4\n5\n")
+    task = Task(
+        id=ULID(),
+        name="csv.import",
+        version=1,
+        queue="default",
+        parameters={"table": "csv_widgets", "path": "w.csv", "atomic": atomic},
+    )
+    await sm.submit_task(task)
+    popped = await sm.task_submit.get_next_task(["default"])
+    assert popped is not None
+    await TaskProcessor(sm).run(popped)
+    stored = await sm.task_state.get_task(task.id)
+    assert stored is not None
+    assert (stored.status, stored.errors) == (TaskStatus.COMPLETED, [])
+    assert await widgets() == [1, 2, 3, 4, 5]
+
+
+def test_only_a_safe_import_is_retried_or_restarted_by_itself() -> None:
+    app.install()
+    config = get_task_config("csv.import", 1)
+    assert config is not None
+    assert config.expected_exceptions == (TransientCsvError,)
+    assert config.on_shutdown == TaskShutdownPolicy.STOP
+    assert config.dead_letter_policy == DeadLetterPolicy.SAVE
+
+
+_TYPES = Table(
+    "csv_types",
+    MetaData(),
+    Column("id", Integer, primary_key=True),
+    Column("name", String(20), nullable=False, unique=True),
+    Column("data", LargeBinary),
+    Column("doc", JSON(none_as_null=True)),
+    Column("day", Date),
+    Column("ratio", Float),
+)
+
+
+@pytest_asyncio.fixture
+async def types_table(session_factory):
+    engine = session_factory.kw["bind"]
+    async with engine.begin() as conn:
+        await conn.run_sync(_TYPES.drop, checkfirst=True)
+        await conn.run_sync(_TYPES.create)
+    yield engine
+    async with engine.begin() as conn:
+        await conn.run_sync(_TYPES.drop)
+
+
+@pytest.mark.asyncio
+async def test_other_column_types_survive_a_round_trip(types_table) -> None:
+    rows = [
+        (1, "", b"\x00\xff", {"a": [1, None]}, dt.date(2027, 1, 1), 0.1),
+        (2, "x", None, [1, 2], None, None),
+        (3, "y", None, None, None, None),
+    ]
+    async with types_table.begin() as conn:
+        await conn.execute(_TYPES.insert(), [dict(zip(_TYPES.columns.keys(), r, strict=True)) for r in rows])
+    url = types_table.url.render_as_string(hide_password=False)
+    tables = {"allowed_tables": ["csv_types"], "writable_tables": ["csv_types"]}
+    await _run(_settings(url, **tables), table="csv_types")
+    for how in ({"mode": "replace"}, {"mode": "upsert", "key_columns": ["id"]}):
+        result = await _run_import(url, settings=tables, table="csv_types", **how)
+        assert result["rows_written"] == 3
+        async with types_table.connect() as conn:
+            assert [tuple(r) for r in await conn.execute(select(_TYPES).order_by(_TYPES.c.id))] == rows
+            # A NULL document is SQL's NULL, not JSON's.
+            assert await conn.scalar(text("SELECT count(*) FROM csv_types WHERE doc IS NULL")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keys", [["name"], ["id"]])
+async def test_any_unique_constraint_can_key_an_upsert(types_table, keys) -> None:
+    async with types_table.connect() as conn:
+        table = await conn.run_sync(csv_app.reflect, "csv_types")
+        await conn.run_sync(csv_app.check_keys, table, keys)
+        with pytest.raises(ValueError, match="must be the primary key"):
+            await conn.run_sync(csv_app.check_keys, table, ["id", "name"])
 
 
 # ── FileStore ─────────────────────────────────────────────────────────────────
@@ -532,6 +856,7 @@ def test_the_sample_dag_passes_submit_validation() -> None:
         (b"\x00\xff", "AP8="),
         ({"a": [1]}, '{"a": [1]}'),
         (dt.date(2027, 1, 1), "2027-01-01"),
+        (dt.timedelta(hours=-22), "-PT22H"),
     ],
 )
 def test_cells(value, cell) -> None:
