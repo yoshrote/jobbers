@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+
+def jobbers_sql_path() -> str:
+    """Return the URL of Jobbers' own SQL database: ``$SQL_PATH``, or a SQLite file."""
+    return os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
 
 
 def create_sql_engine(url: Any, **kwargs: Any) -> AsyncEngine:

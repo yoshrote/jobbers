@@ -13,8 +13,8 @@ jobbers_worker --app csv              # or JOBBERS_APPS=csv
 ```
 
 Load it in every process that should know the task: the worker that runs it, and the
-Manager, so `/submit-task` and `/submit-dag` accept the tasks. The app has no
-migrations, so `jobbers_migrate` has nothing to apply for it.
+Manager, so `/submit-task` and `/submit-dag` accept the tasks. `jobbers_migrate`
+has nothing to apply for it unless you turn on `install_example_model`.
 
 ## Settings
 
@@ -30,6 +30,7 @@ refuses to start, naming the missing fields.
 | `database_url` | `SQL_PATH` | SQLAlchemy async URL of the database holding the tables. A secret, so redacted too. |
 | `batch_size` | `1000` | Rows read and written at a time. The task heartbeats after each batch. |
 | `max_rows` | unset | Fail an export of more rows than this, writing no file. |
+| `install_example_model` | `false` | Add the [example table](#the-example-table). |
 
 ```yaml
 # JOBBERS_CONFIG
@@ -132,6 +133,49 @@ Imported key values don't advance a PostgreSQL sequence, so after importing expl
 need to call `setval`. A cell may hold at most 131,072 characters, the limit of Python's CSV
 reader.
 
+## Typed rows for your own tables
+
+By default a row is checked against the table's column types. An app that owns a table can give
+a pydantic model instead, for rules the types don't express:
+
+```python
+from jobbers.apps import JobbersApp
+from jobbers.contrib.csv import CsvMapping, add_mapping
+from pydantic import BaseModel, Field
+
+
+class OrderRow(BaseModel):
+    id: int
+    reference: str = Field(pattern=r"^ORD-\d+$")
+    quantity: int = Field(ge=1)
+
+
+app = JobbersApp(name="shop", version="1.0.0", requires_apps={"csv": ">=1.0"})
+
+
+@app.on_startup(processes={"worker"})
+async def make_orders_importable() -> None:
+    add_mapping(CsvMapping(table="orders", model=OrderRow))
+```
+
+- The model's field names are column names. Aliases are ignored.
+- Each cell arrives as text, or `None` for NULL, and pydantic converts it. A row the model refuses
+  is rejected with its message.
+- Only the columns in the file are written. A model's default for a column the file lacks is not.
+- A table has one mapping; a second, different one stops the worker from starting. The deployment
+  still has to list the table in `writable_tables`.
+- Exports don't use the model.
+
+## The example table
+
+To try the app, set `install_example_model: true` and run `jobbers_migrate --app csv`. It creates
+`example_widgets` in the `database_url` database, with a mapping that insists on things like a
+price of at least 0. List the table in `allowed_tables` and `writable_tables` to use it. Its code,
+`jobbers/contrib/csv/example.py`, is a model to copy for your own.
+
+Every process that loads the app then checks at startup that the migration has been applied.
+Turning the setting off again leaves the table in place.
+
 ## Queues
 
 The app defines no queues. Run the tasks on a queue of your own, named on the DAG edge into
@@ -171,6 +215,21 @@ flowchart TD
 
 Choose which of your queues to use for `csv` there; it suggests one that runs 2 exports at a
 time. A task after it reads the file's `url` from the export's results.
+
+## Exporting, then emailing
+
+With the [`email` app](email-app.md) loaded too, one DAG can export a table and say so:
+
+```mermaid
+flowchart TD
+    E["csv.export@1(table='example_widgets', path='widgets.csv')"]
+    N["email.send@1(to='ops@example.com', subject='Widget export ready', text_body='The file is widgets.csv.')"]
+    start((start)) -->|csv| E
+    E -->|email| N
+```
+
+Create the `csv` and `email` queues first. The email goes out only once the file is complete: if
+the export fails, the run stops there, and resuming it tries the export again.
 
 ## Testing a DAG that uses it
 

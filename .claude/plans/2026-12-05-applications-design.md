@@ -680,3 +680,17 @@ As §8.2 (`importing.py`), with these decisions:
   database refuses is written again row by row, each in a savepoint, to find the bad ones.
 - **Upsert keys** must be a primary key or unique constraint, checked first: SQLite reports a
   wrong one as an `OperationalError`, which would look like a lost connection and be retried.
+
+### 13.6 The `csv` example, `CsvMapping` and the two-app DAG (B4, B5)
+
+Phase B is complete.
+
+- **Optional migrations** (`when=`, naming a bool setting) are new in the framework. An
+  unconditional `example_widgets` migration would have made every `csv` deployment run
+  `jobbers_migrate`; one that did nothing when opted out would still be recorded as applied, so
+  opting in later would never create the table.
+- **`database_url` defaults to `SQL_PATH` itself** rather than to `None`, because it is now the app's
+  `migration_engine`, which may not be unset.
+- **`CsvMapping`** is added with `add_mapping`, from a startup hook: importing an app's package must
+  have no side effects, and `requires_apps` orders the hooks. It applies to imports only.
+- **The two-app DAG** is in `docs/csv-app.md`, and its test runs the diagram from there.

@@ -36,7 +36,9 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import DBAPIError
 
 from jobbers.apps import AppSettings, JobbersApp, SampleDag, SampleQueue, SecretStr, setting
+from jobbers.apps.migrations import SQLMigration, create_table
 from jobbers.context import get_current_task
+from jobbers.contrib.csv.example import EXAMPLE_MAPPING, example_widgets
 from jobbers.contrib.csv.files import FileStore, InvalidPathError, check_key, check_storage_url
 from jobbers.contrib.csv.importing import (
     REASON_COLUMN,
@@ -48,11 +50,13 @@ from jobbers.contrib.csv.importing import (
     Source,
     check_keys,
 )
+from jobbers.contrib.csv.mapping import CsvMapping, add_mapping, mapping_for
 from jobbers.contrib.csv.tables import CONNECTION_ERRORS, coerce, column_named, is_transient, reflect
 from jobbers.db import build_sql_engine
 from jobbers.models.task_config import BackoffStrategy, DeadLetterPolicy
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
 from jobbers.utils.di import Depends
+from jobbers.utils.sql_engine import jobbers_sql_path
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Sequence
@@ -65,11 +69,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "CsvMapping",
     "CsvSettings",
     "FileStore",
-    "InvalidPathError",
     "InterruptedImportError",
+    "InvalidPathError",
     "TransientCsvError",
+    "add_mapping",
     "app",
     "export",
     "import_",
@@ -79,8 +85,8 @@ __all__ = [
 class CsvSettings(AppSettings):
     """Which tables the app may read and write, and where its files go."""
 
-    database_url: SecretStr | None = setting(
-        None,
+    database_url: SecretStr = setting(
+        default_factory=lambda: SecretStr(jobbers_sql_path()),
         restart_required=True,
         description="SQLAlchemy async URL of the database holding the tables; defaults to SQL_PATH.",
     )
@@ -105,6 +111,12 @@ class CsvSettings(AppSettings):
         None,
         ge=1,
         description="Fail an export of more rows than this, writing no file; unset means no limit.",
+    )
+
+    install_example_model: bool = setting(
+        False,
+        restart_required=True,
+        description="Have jobbers_migrate create the example_widgets table, to try the app with.",
     )
 
     @field_validator("storage_url")
@@ -133,6 +145,12 @@ app = JobbersApp(
     version="1.0.0",
     requires_jobbers=">=0.0.1",
     settings=CsvSettings,
+    migrations=[
+        SQLMigration(
+            1, "create example_widgets", up=create_table(example_widgets), when="install_example_model"
+        )
+    ],
+    migration_engine="database_url",
     description="Export database tables to CSV files, and import them.",
     sample_dags={
         "export_table": SampleDag(
@@ -156,6 +174,14 @@ app = JobbersApp(
         ),
     },
 )
+
+
+async def _map_example_table() -> None:
+    if app.settings.install_example_model:
+        add_mapping(EXAMPLE_MAPPING)
+
+
+app.on_startup(_map_example_table, processes={"worker"})
 
 
 # ── Tables ────────────────────────────────────────────────────────────────────
@@ -234,8 +260,7 @@ def _write_rows(pending: PendingFile, rows: Iterable[Iterable[Any]], null_value:
 
 
 def _engine(settings: CsvSettings) -> AsyncEngine:
-    url = settings.database_url.get_secret_value() if settings.database_url is not None else None
-    return build_sql_engine(url)
+    return build_sql_engine(settings.database_url.get_secret_value())
 
 
 # ── Tasks ─────────────────────────────────────────────────────────────────────
@@ -413,8 +438,14 @@ async def import_(
             if keys:
                 await conn.run_sync(check_keys, target, keys)
             await conn.rollback()
+            mapping = mapping_for(table)
             parser = RowParser(
-                target, source.header, column_map=column_map, key_columns=keys, null_value=null_value
+                target,
+                source.header,
+                column_map=column_map,
+                key_columns=keys,
+                null_value=null_value,
+                model=mapping.model if mapping is not None else None,
             )
             writer = RowWriter(target, parser.names, mode=mode, key_columns=keys, dialect=conn.dialect.name)
             run = _ImportRun(source, parser, rejects, settings.batch_size)

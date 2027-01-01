@@ -48,6 +48,50 @@ def redis_client(redis):
     return redis
 
 
+class _OptionalTable(AppSettings):
+    extras: bool = False
+    label: str = ""
+
+
+def _optional_app(when: str = "extras", settings: type[AppSettings] | None = _OptionalTable) -> JobbersApp:
+    return JobbersApp(
+        name="shop",
+        version="1.0",
+        settings=settings,
+        migrations=[
+            SQLMigration(1, "core", up=lambda conn: None),
+            SQLMigration(2, "widgets", up=create_table(widgets), when=when),
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_migration_with_when_applies_only_once_its_setting_is_on(engine) -> None:
+    app = _optional_app()
+    assert [m.id for m in app.migrations] == [1]  # settings not loaded yet
+    migrator = AppMigrator(sql_engine=engine)
+    app.configure_settings(environ={})
+    assert app.schema_version == 1
+    await migrator.apply(app)
+    assert (await migrator.status(app)).status == AppMigrationStatusKind.UP_TO_DATE
+
+    app.configure_settings({"extras": True}, environ={})
+    assert app.schema_version == 2
+    assert (await migrator.status(app)).pending_ids == [2]
+    assert [m.id for m in await migrator.apply(app)] == [2]
+
+    app.configure_settings(environ={})  # off again: nothing is undone, and startup is not blocked
+    assert (await migrator.status(app)).status == AppMigrationStatusKind.AHEAD
+
+
+@pytest.mark.parametrize(
+    ("when", "settings"), [("nope", _OptionalTable), ("label", _OptionalTable), ("extras", None)]
+)
+def test_when_must_name_a_bool_setting(when, settings) -> None:
+    with pytest.raises(AppDefinitionError, match="must name a bool field"):
+        _optional_app(when, settings)
+
+
 class Counter:
     """Counts how often a migration body runs."""
 

@@ -23,7 +23,7 @@ from sqlalchemy import inspect
 from sqlalchemy.schema import CreateColumn
 
 from jobbers.migrations.schema import TABLE_GROUPS, metadata
-from jobbers.utils.sql_engine import create_sql_engine
+from jobbers.utils.sql_engine import create_sql_engine, jobbers_sql_path
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -146,7 +146,7 @@ async def migrate_core() -> None:
     """Apply the core Jobbers schema to the configured database, plus any RedisJSON indexes."""
     from jobbers.db import needed_sql_features
 
-    db_path = os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
+    db_path = jobbers_sql_path()
     engine = create_sql_engine(db_path)
     try:
         await run_migrations(engine, features=needed_sql_features())

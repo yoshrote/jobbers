@@ -27,6 +27,7 @@ from jobbers.contrib.csv.tables import column_named, is_transient, type_adapter
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from pydantic import BaseModel
     from sqlalchemy import Column, Connection, Table
     from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -126,6 +127,7 @@ class RowParser:
         column_map: dict[str, str | None] | None,
         key_columns: Sequence[str],
         null_value: str,
+        model: type[BaseModel] | None = None,
     ) -> None:
         column_map = column_map or {}
         if missing := sorted(set(column_map) - set(header)):
@@ -141,6 +143,11 @@ class RowParser:
             raise ValueError("the file's header must name at least one column, each once")
         if absent := [k for k in key_columns if k not in self.names]:
             raise ValueError(f"the file has no column for key_columns {', '.join(absent)}")
+        if model is not None and (unknown := [n for n in self.names if n not in model.model_fields]):
+            raise ValueError(
+                f"{model.__qualname__}, the model for this table, has no field {', '.join(unknown)}"
+            )
+        self._model = model
         self._width = len(header)
         self._keys = frozenset(key_columns)
         self._null_value = null_value
@@ -161,7 +168,16 @@ class RowParser:
         if len(raw.cells) != self._width:
             extra = f", extra: {raw.cells[self._width :]}" if len(raw.cells) > self._width else ""
             raise ValueError(f"has {len(raw.cells)} cells, the header has {self._width}{extra}")
-        return {c.name: self._value(c, raw.cells[i]) for i, c in self._columns}
+        values = {c.name: self._value(c, raw.cells[i]) for i, c in self._columns}
+        if self._model is None:
+            return values
+        try:
+            row = self._model.model_validate(values, by_name=True, by_alias=False).model_dump()
+        except ValidationError as exc:
+            problems = (": ".join([*map(str, e["loc"]), e["msg"]]) for e in exc.errors())
+            raise ValueError("; ".join(problems)) from exc
+        # Only the file's own columns: a default the model filled in must not overwrite a row.
+        return {name: row[name] for name in self.names}
 
     def _value(self, column: Column[Any], cell: str) -> Any:
         if cell == self._null_value:
@@ -173,6 +189,8 @@ class RowParser:
             if cell or not isinstance(column.type, String):
                 raise ValueError(f"{column.name}: may not be NULL")
             return ""
+        if self._model is not None:
+            return cell
         try:
             return self._decoders[column.name](cell)
         except ValidationError as exc:

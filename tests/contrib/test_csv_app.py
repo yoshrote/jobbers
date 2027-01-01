@@ -7,16 +7,21 @@ import datetime as dt
 import gc
 import io
 import os
+import socket
 import threading
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from email import message_from_bytes
+from pathlib import Path
+from typing import Any
 
 import fsspec
 import pytest
 import pytest_asyncio
+from aiosmtpd.controller import Controller
 from fsspec.implementations.memory import MemoryFileSystem
 from fsspec.registry import _registry
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import (
     JSON,
     Boolean,
@@ -31,6 +36,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Table,
+    inspect,
     select,
     text,
 )
@@ -39,21 +45,24 @@ from ulid import ULID
 
 from jobbers.apps import AppSettingsError
 from jobbers.apps.loader import load_apps
+from jobbers.apps.migrations import LEDGER_TABLE_NAME, AppMigrator
 from jobbers.context import _current_task
 from jobbers.contrib import csv as csv_app
 from jobbers.contrib.csv import CsvSettings, InterruptedImportError, TransientCsvError, app
 from jobbers.contrib.csv import export as _export
 from jobbers.contrib.csv import import_ as _import
+from jobbers.contrib.csv import mapping as mapping_module
+from jobbers.contrib.csv.example import example_widgets
 from jobbers.contrib.csv.files import FileStore, InvalidPathError
+from jobbers.models.dag import DagRunStatus
+from jobbers.models.queue_config import QueueConfig
 from jobbers.models.task import Task
 from jobbers.models.task_config import DeadLetterPolicy
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
 from jobbers.models.task_status import TaskStatus
 from jobbers.registry import get_task_config, reset_registry
 from jobbers.task_processor import TaskProcessor
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from jobbers.utils.mermaid_dag import parse_mermaid_dag
 
 _META = MetaData()
 _OWNERS = Table("csv_owners", _META, Column("id", Integer, primary_key=True))
@@ -83,7 +92,9 @@ _ROWS = [
 
 
 @pytest.fixture(autouse=True)
-def _clean_registry():
+def _clean_registry(monkeypatch):
+    monkeypatch.setattr(app, "_resolved_settings", None)
+    monkeypatch.setattr(mapping_module, "_mappings", {})
     reset_registry()
     yield
     reset_registry()
@@ -625,6 +636,228 @@ async def test_any_unique_constraint_can_key_an_upsert(types_table, keys) -> Non
         await conn.run_sync(csv_app.check_keys, table, keys)
         with pytest.raises(ValueError, match="must be the primary key"):
             await conn.run_sync(csv_app.check_keys, table, ["id", "name"])
+
+
+# ── Typed rows and the example table ──────────────────────────────────────────
+
+
+class _Loud(BaseModel):
+    id: int
+    sku: str | None = Field(default="DEFAULT", alias="code")
+    price: Decimal | None = None
+    label: str = "not a column"
+
+    @field_validator("sku")
+    @classmethod
+    def _shout(cls, value: str | None) -> str | None:
+        if value == "rude":
+            raise ValueError("not in this table")
+        return value.upper() if value else value
+
+
+@pytest.mark.asyncio
+async def test_a_mapping_checks_and_converts_rows(database, widgets, memory_store) -> None:
+    csv_app.add_mapping(csv_app.CsvMapping(table="csv_widgets", model=_Loud))
+    _put("id,sku\n4,four\n5,rude\n6,\n")
+    result = await _run_import(database)
+    assert (result["rows_written"], result["rows_rejected"]) == (2, 1)
+    assert (await widgets("sku"))[3:] == ["FOUR", None]
+    (_, rejected) = _rows(memory_store["/exports/w.csv.rejects.csv"].getvalue())
+    assert rejected == ["5", "rude", "line 3: sku: Value error, not in this table"]
+
+
+@pytest.mark.asyncio
+async def test_a_models_defaults_do_not_overwrite_columns_the_file_lacks(database, widgets) -> None:
+    csv_app.add_mapping(csv_app.CsvMapping(table="csv_widgets", model=_Loud))
+    _put("id,price\n1,9\n")
+    await _run_import(database, mode="upsert", key_columns=["id"])
+    assert (await widgets("price"))[0] == Decimal("9.00")
+    assert (await widgets("sku"))[0] == "100"
+
+
+@pytest.mark.asyncio
+async def test_a_mapped_table_takes_only_its_models_columns(database) -> None:
+    csv_app.add_mapping(csv_app.CsvMapping(table="csv_widgets", model=_Loud))
+    _put("id,active\n4,true\n")
+    with pytest.raises(ValueError, match="_Loud, the model for this table, has no field active"):
+        await _run_import(database)
+
+
+def test_a_table_has_one_mapping() -> None:
+    class Other(BaseModel):
+        id: int
+
+    for _ in range(2):  # the same one again is fine: a startup hook may run twice
+        csv_app.add_mapping(csv_app.CsvMapping(table="t", model=_Loud))
+    with pytest.raises(ValueError, match="already has a CsvMapping, to _Loud"):
+        csv_app.add_mapping(csv_app.CsvMapping(table="t", model=Other))
+
+
+@pytest_asyncio.fixture
+async def example_url(session_factory):
+    """URL of the suite's SQL database, without the example table or any app's ledger."""
+    engine = session_factory.kw["bind"]
+
+    async def _clear() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(example_widgets.drop, checkfirst=True)
+            await conn.execute(text(f"DROP TABLE IF EXISTS {LEDGER_TABLE_NAME}"))
+
+    await _clear()
+    yield engine.url.render_as_string(hide_password=False)
+    await _clear()
+
+
+async def _load_example(url: str, *apps: str, **env: str) -> AppMigrator:
+    """Load the apps as a worker with the example table on, and apply the migrations."""
+    runtime = load_apps(
+        "worker",
+        ["csv", *apps],
+        environ={
+            "JOBBERS_APP_CSV__DATABASE_URL": url,
+            "JOBBERS_APP_CSV__INSTALL_EXAMPLE_MODEL": "true",
+            "JOBBERS_APP_CSV__ALLOWED_TABLES": '["example_widgets"]',
+            "JOBBERS_APP_CSV__WRITABLE_TABLES": '["example_widgets"]',
+            "JOBBERS_APP_CSV__STORAGE_URL": "memory://exports",
+            **env,
+        },
+    )
+    migrator = AppMigrator()
+    try:
+        await migrator.apply(app)
+        await runtime.startup(migrator=migrator)
+    finally:
+        await migrator.close()
+    return migrator
+
+
+_EXAMPLE_TABLES = {"allowed_tables": ["example_widgets"], "writable_tables": ["example_widgets"]}
+_EXAMPLE_ROWS = [
+    {
+        "id": 1,
+        "sku": "W-1",
+        "name": 'Left-handed "sprocket"',
+        "price": Decimal("19.90"),
+        "quantity": 3,
+        "active": True,
+        "created_at": dt.datetime(2027, 1, 1, 9, 30, tzinfo=dt.UTC),
+    },
+    {
+        "id": 2,
+        "sku": "W-2",
+        "name": "Cog, small",
+        "price": Decimal("0.00"),
+        "quantity": 0,
+        "active": False,
+        "created_at": dt.datetime(2027, 1, 2, 0, 0, 0, 5, tzinfo=dt.UTC),
+    },
+]
+
+
+@pytest.mark.asyncio
+async def test_the_example_table_exists_only_if_opted_in(example_url, session_factory) -> None:
+    async def _exists() -> bool:
+        async with session_factory.kw["bind"].connect() as conn:
+            return await conn.run_sync(lambda c: inspect(c).has_table("example_widgets"))
+
+    load_apps("migrate", ["csv"], environ={**_ENV, "JOBBERS_APP_CSV__DATABASE_URL": example_url})
+    migrator = AppMigrator()
+    assert app.migrations == []  # so a deployment without it need not run jobbers_migrate
+    await migrator.apply(app)
+    await migrator.close()
+    assert not await _exists()
+    assert mapping_module.mapping_for("example_widgets") is None
+
+    await _load_example(example_url)
+    assert await _exists()
+    assert mapping_module.mapping_for("example_widgets") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", [{"mode": "replace"}, {"mode": "upsert", "key_columns": ["sku"]}])
+async def test_the_example_table_exports_and_imports_back_unchanged(
+    example_url, session_factory, how
+) -> None:
+    async def _everything() -> list[Any]:
+        async with session_factory() as session:
+            return list((await session.execute(select(example_widgets).order_by(example_widgets.c.id))).all())
+
+    await _load_example(example_url)
+    async with session_factory.begin() as session:
+        await session.execute(example_widgets.insert(), _EXAMPLE_ROWS)
+    before = await _everything()
+    params = {"table": "example_widgets", "path": "widgets.csv"}
+    await _run(app.settings, **params)
+    result = await _run_import(example_url, settings=_EXAMPLE_TABLES, **params, **how)
+    assert (result["rows_written"], result["rows_rejected"]) == (2, 0)
+    assert await _everything() == before
+
+
+@pytest.mark.asyncio
+async def test_the_example_model_rejects_what_the_columns_would_take(example_url, session_factory) -> None:
+    await _load_example(example_url)
+    _put(
+        "id,sku,name,price,quantity,active,created_at\n"
+        "1,W-1,ok,1.50,1,true,2027-01-01T02:00:00+02:00\n"
+        "2,w 2,bad sku,1.50,1,true,2027-01-01\n"
+        "3,W-3,owed,-1,1,true,2027-01-01\n"
+    )
+    result = await _run_import(example_url, settings=_EXAMPLE_TABLES, table="example_widgets")
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 2)
+    async with session_factory() as session:
+        created = await session.scalar(select(example_widgets.c.created_at))
+    assert created.replace(tzinfo=dt.UTC) == dt.datetime(2027, 1, 1, tzinfo=dt.UTC)
+
+
+# ── With the email app ────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_the_documented_dag_exports_then_emails(example_url, state_manager_sql, memory_store) -> None:
+    received: list[Any] = []
+
+    class _Inbox:
+        async def handle_DATA(self, server, session, envelope):
+            received.append(envelope)
+            return "250 OK"
+
+    doc = (Path(__file__).parents[2] / "docs" / "csv-app.md").read_text(encoding="utf-8")
+    section = doc.split("## Exporting, then emailing\n")[1]
+    diagram = section.split("```mermaid\n")[1].split("```")[0]
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    smtp = Controller(_Inbox(), hostname="127.0.0.1", port=port, server_hostname="smtp.test")
+    smtp.start()
+    try:
+        await _load_example(
+            example_url,
+            "email",
+            JOBBERS_APP_EMAIL__SMTP_HOST="127.0.0.1",
+            JOBBERS_APP_EMAIL__SMTP_PORT=str(port),
+            JOBBERS_APP_EMAIL__SECURITY="none",
+            JOBBERS_APP_EMAIL__DEFAULT_FROM="jobs@example.com",
+            JOBBERS_APP_EMAIL__LOCAL_HOSTNAME="client.test",
+        )
+        sm = state_manager_sql
+        for queue in ("csv", "email"):
+            await sm.save_queue_config(QueueConfig(name=queue))
+        run_id, _ = await sm.submit_dag(*parse_mermaid_dag(diagram), name="export then email")
+        ran = []
+        while task := await sm.task_submit.get_next_task(["csv", "email"]):
+            ran.append((task.name, task.queue))
+            if task.name == "email.send":
+                assert list(memory_store) == ["/exports/widgets.csv"]  # the file is there first
+            await TaskProcessor(sm).run(task)
+    finally:
+        smtp.stop()
+    assert ran == [("csv.export", "csv"), ("email.send", "email")]
+    run = await sm.task_state.get_dag_run(run_id)
+    assert run is not None
+    assert run.status == DagRunStatus.COMPLETE
+    (envelope,) = received
+    assert envelope.rcpt_tos == ["ops@example.com"]
+    assert message_from_bytes(envelope.original_content)["Subject"] == "Widget export ready"
 
 
 # ── FileStore ─────────────────────────────────────────────────────────────────
