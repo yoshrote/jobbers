@@ -1,7 +1,7 @@
 import mermaid from 'mermaid'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { fillSampleDag, getAllQueues, getApp } from '../api/client'
+import { getApp } from '../api/client'
 import MigrationStatusBadge from '../components/MigrationStatusBadge'
 
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
@@ -36,99 +36,26 @@ function formatValue(info) {
   return <span className="monospace">{JSON.stringify(info.value)}</span>
 }
 
-function suggestionText(config) {
-  if (!config) return '—'
-  const parts = [config.max_concurrent ? `${config.max_concurrent} at once` : 'no concurrency limit']
-  if (config.rate_numerator) {
-    parts.push(`${config.rate_numerator} per ${config.rate_denominator} ${config.rate_period}`)
-  }
-  if (config.priority) parts.push(`priority ${config.priority}`)
-  return parts.join(', ')
-}
-
-// existing: names of the queues that exist, or null when they could not be loaded.
-function SampleQueues({ queues, chosen, existing, onChoose }) {
-  return (
-    <table>
-      <thead>
-        <tr><th>Queue</th><th>What it is for</th><th>Suggested</th><th>Use</th></tr>
-      </thead>
-      <tbody>
-        {queues.map((q) => {
-          const value = chosen[q.name] ?? q.name
-          const missing = existing !== null && !existing.includes(value)
-          const options = [...new Set([q.name, ...(existing ?? [])])]
-          return (
-            <tr key={q.name}>
-              <td className="monospace">{q.name}</td>
-              <td>{q.purpose || '—'}</td>
-              <td>{suggestionText(q.suggested_config)}</td>
-              <td>
-                <select
-                  aria-label={`Queue to use for ${q.name}`}
-                  value={value}
-                  onChange={(e) => onChoose(q.name, e.target.value)}
-                >
-                  {options.map((o) => <option key={o} value={o}>{o}</option>)}
-                </select>
-                {missing && (
-                  <>
-                    {' '}No such queue yet.{' '}
-                    <Link to="/queues" state={{ newQueue: q.suggested_config ?? { name: q.name } }}>Create it</Link>
-                  </>
-                )}
-              </td>
-            </tr>
-          )
-        })}
-      </tbody>
-    </table>
-  )
-}
-
-function SampleDag({ app, sample, existingQueues }) {
+function SampleDag({ sample }) {
   const [showSource, setShowSource] = useState(false)
-  const [chosen, setChosen]   = useState({}) // sample queue name → queue to use
-  const [diagram, setDiagram] = useState(sample.diagram) // null while the choices are filled in, or if they can't be
-  const [error, setError]     = useState(null)
-  const fillRef = useRef(0)
-
-  async function handleChoose(name, queue) {
-    const next = { ...chosen, [name]: queue }
-    const id = ++fillRef.current
-    setChosen(next)
-    setError(null)
-    setDiagram(null)
-    try {
-      const res = await fillSampleDag(app, sample.name, next)
-      if (id === fillRef.current) setDiagram(res.diagram)
-    } catch (e) {
-      if (id === fillRef.current) setError(e.message)
-    }
-  }
-
   return (
     <div className="sample-dag">
       <h3>{sample.name}</h3>
       {sample.description && <p>{sample.description}</p>}
-      {sample.queues.length > 0 && (
-        <SampleQueues queues={sample.queues} chosen={chosen} existing={existingQueues} onChoose={handleChoose} />
-      )}
-      {error && <p className="error-msg">{error}</p>}
-      {diagram !== null && (
-        <>
-          <MermaidDiagram diagram={diagram} />
-          <div className="sample-dag-actions">
-            <Link className="btn-secondary btn-sm" to="/submit-dag" state={{ diagram, name: sample.name }}>
-              Open in Submit DAG
-            </Link>
-            <button type="button" className="btn-secondary btn-sm" onClick={() => setShowSource((s) => !s)}>
-              {showSource ? 'Hide source' : 'Show source'}
-            </button>
-          </div>
-          {showSource && <pre>{diagram}</pre>}
-        </>
-      )}
+      <MermaidDiagram diagram={sample.diagram} />
+      <div className="sample-dag-actions">
+        <Link
+          className="btn-secondary btn-sm"
+          to="/submit-dag"
+          state={{ diagram: sample.diagram, name: sample.name }}
+        >
+          Open in Submit DAG
+        </Link>
+        <button type="button" className="btn-secondary btn-sm" onClick={() => setShowSource((s) => !s)}>
+          {showSource ? 'Hide source' : 'Show source'}
+        </button>
+      </div>
+      {showSource && <pre>{sample.diagram}</pre>}
     </div>
   )
 }
@@ -137,18 +64,12 @@ export default function AppDetail() {
   const { name } = useParams()
   const [app, setApp]     = useState(null)
   const [error, setError] = useState(null)
-  const [existingQueues, setExistingQueues] = useState(null)
 
   useEffect(() => {
     setApp(null)
     setError(null)
     getApp(name).then(setApp).catch((e) => setError(e.message))
   }, [name])
-
-  useEffect(() => {
-    // Only to offer them for the sample DAGs: the page works without the list.
-    getAllQueues().then((r) => setExistingQueues(r.queues ?? [])).catch(() => setExistingQueues(null))
-  }, [])
 
   if (error) return <p className="error-msg">{error}</p>
   if (app === null) return <p className="loading-msg">Loading…</p>
@@ -189,11 +110,10 @@ export default function AppDetail() {
       {app.sample_dags.length === 0 ? <p className="empty-msg">No sample DAGs.</p> : (
         <>
           <p className="loading-msg">
-            Examples of how this app's tasks fit together. Choose which of your queues to use for
-            each one a sample names, then open it in Submit DAG. A new queue also has to be added to
-            a role, or no worker takes work from it.
+            Examples of how this app's tasks fit together. Their edge labels name example queues:
+            change them to queues your deployment has before submitting.
           </p>
-          {app.sample_dags.map((s) => <SampleDag key={s.name} app={app.name} sample={s} existingQueues={existingQueues} />)}
+          {app.sample_dags.map((s) => <SampleDag key={s.name} sample={s} />)}
         </>
       )}
 

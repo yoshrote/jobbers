@@ -354,23 +354,7 @@ export const getApps = () => get('/apps')
  *   migrate_command: string,
  *   settings_schema: Object | null,
  *   settings: Object<string, { value: any, source: string, env_var: string, is_set: boolean, deploy_only: boolean, restart_required: boolean, secret: boolean }> | null,
- *   sample_dags: Array<{
- *     name: string, description: string, diagram: string,
- *     queues: Array<{ name: string, purpose: string, suggested_config: QueueConfig | null }>
- *   }>
+ *   sample_dags: Array<{ name: string, description: string, diagram: string }>
  * }}
  */
 export const getApp = (name) => get(`/apps/${encodeURIComponent(name)}`)
-
-/**
- * POST /apps/{name}/sample-dags/{sample_name}/fill
- *
- * A sample DAG with your own queues in it, ready for submitDag. Submits nothing.
- * 400 if the diagram does not work with the chosen queues.
- * @param {string} name  App name
- * @param {string} sampleName
- * @param {Object<string, string>} queues  Sample queue name → queue to use; one left out keeps its name
- * @returns {{ diagram: string }}
- */
-export const fillSampleDag = (name, sampleName, queues) =>
-  post(`/apps/${encodeURIComponent(name)}/sample-dags/${encodeURIComponent(sampleName)}/fill`, { queues })

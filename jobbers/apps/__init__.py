@@ -16,7 +16,6 @@ from jobbers.apps.app import (
     JobbersApp,
     LifecycleHook,
     SampleDag,
-    SampleQueue,
     get_installed_apps,
 )
 from jobbers.apps.settings import (
@@ -43,7 +42,6 @@ __all__ = [
     "LifecycleHook",
     "ResolvedSettings",
     "SampleDag",
-    "SampleQueue",
     "SecretStr",
     "SettingSource",
     "get_installed_apps",

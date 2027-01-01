@@ -477,8 +477,7 @@ Each ticket is sized to be one PR. Dependencies in brackets.
 - **A5. Migration model + ledger** [A2] — `Migration`, `SQLMigration`,
   `RedisMigration`, `MigrationContext` (incl. per-app engine), SQL ledger table and
   Redis ledger hash, apply-with-lock, checksum. Real-backend tests (SQLite + FakeRedis).
-- **A6. ~~`RoutingDefaults` migration~~** — **dropped** (§13); its advice to the user came
-  back as sample DAG queue templates (§13.3).
+- **A6. ~~`RoutingDefaults` migration~~** — **dropped** (§13).
 - **A11. `@app.router`** [A2] — record routers on the app, register them as
   `<app>.<router>` at install with the tasks' collision check, list them in `/apps`.
   **Built.**
@@ -558,7 +557,7 @@ nothing to write to, and the branch was rebuilt on `main` rather than rebased:
 - **Sample DAGs: later.** An app could ship example diagrams showing how its tasks and
   routers are meant to fit together, e.g. `JobbersApp(sample_dags={"name": mermaid})`,
   checked at install to parse and to name only registered tasks and routers, shown by
-  `GET /apps/{name}`, and never submitted or scheduled automatically. Built: §13.2, §13.3.
+  `GET /apps/{name}`, and never submitted or scheduled automatically. Not built yet.
 - **Adjustments for main:** A1's labels keep main's rejection of the retired `:queue`
   segment (queues go on edges); `load_apps` registers the `jobbers__` system tasks, as
   the runners' old `_load_task_module` did; `db.build_sql_engine` (pool URL params) builds
@@ -613,28 +612,3 @@ app-mounted routes (C5) are not.
 - **Found, not changed:** submit-time parameter validation (`Task.valid_task_params`)
   skips missing parameters and any union containing a generic (`str | list[str]`), so
   `email.send` with no `to` passes `/submit-task` and fails in the worker.
-
-### 13.3 Sample DAGs as queue templates
-
-Dropping A6 (`RoutingDefaults`) also dropped the author's advice on how to divide an app's
-work, which matters most for a complex app. It comes back as documentation the user acts
-on, not config the app writes: the rule that apps define no queues stands.
-
-- **What an author writes:** `SampleDag(queues={name: SampleQueue(purpose, max_concurrent=...,
-  rate..., priority=...)})`. Edge labels stay ordinary queue names, so the diagram is valid
-  mermaid with no new syntax.
-- **What a user does:** picks one of their queues for each on the Apps page, or calls `POST
-  /apps/{name}/sample-dags/{sample}/fill`, and submits the diagram that comes back. A missing
-  queue links to the new-queue form with the suggested config. Nothing is created for them.
-- **Routers:** a router that returns `RouteTo(queue="sms_bulk")` breaks when the user renames
-  that queue. So a parameter can refer to a queue as `$sms_bulk`, and the label and parameter
-  are filled in together. A name hardcoded in the function can't be detected; the docs say to
-  take it as a parameter.
-- **`$` in parameters only, whole values only.** A label can only be a queue, so it needs no
-  marker. A `$name` with no description is refused when the app is declared, which catches a
-  typo.
-- **`default` with unlabelled edges is not offered.** Replacing it would move only the tasks
-  whose edges say `|default|`. Refusing such samples was tried first and was too strict: a
-  labelled start marker followed by unlabelled edges is an ordinary diagram.
-- **Not built:** filling in task parameters (`to='ops@example.com'`). They need types and
-  validation; the user edits them in Submit DAG.

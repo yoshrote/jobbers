@@ -15,11 +15,6 @@ vi.mock('mermaid', () => ({
 
 const DIAGRAM = "flowchart TD\n    start((start)) -->|email| N[email.send@1]\n"
 
-const SUGGESTED = {
-  name: 'email', max_concurrent: 5, rate_numerator: null, rate_denominator: null, rate_period: null,
-  paused: false, priority: 0,
-}
-
 function detail(overrides = {}) {
   return {
     name: 'email',
@@ -48,15 +43,12 @@ function detail(overrides = {}) {
       username: { value: null, source: 'default', env_var: 'JOBBERS_APP_EMAIL__USERNAME',
                   is_set: false, deploy_only: false, restart_required: false, secret: false },
     },
-    sample_dags: [{
-      name: 'notify', description: 'Send one email.', diagram: DIAGRAM,
-      queues: [{ name: 'email', purpose: 'Sending mail.', suggested_config: SUGGESTED }],
-    }],
+    sample_dags: [{ name: 'notify', description: 'Send one email.', diagram: DIAGRAM }],
     ...overrides,
   }
 }
 
-function StateStandIn() {
+function SubmitDagStandIn() {
   const { state } = useLocation()
   return <pre data-testid="submit-state">{JSON.stringify(state)}</pre>
 }
@@ -66,15 +58,13 @@ function renderDetail() {
     <MemoryRouter initialEntries={['/apps/email']}>
       <Routes>
         <Route path="/apps/:name" element={<AppDetail />} />
-        <Route path="/submit-dag" element={<StateStandIn />} />
-        <Route path="/queues" element={<StateStandIn />} />
+        <Route path="/submit-dag" element={<SubmitDagStandIn />} />
       </Routes>
     </MemoryRouter>
   )
 }
 
 describe('AppDetail', () => {
-  beforeEach(() => { client.getAllQueues.mockResolvedValue({ queues: ['default', 'night'] }) })
   afterEach(() => vi.clearAllMocks())
 
   it('shows tasks, settings with secrets redacted, and where each came from', async () => {
@@ -102,47 +92,6 @@ describe('AppDetail', () => {
 
     await userEvent.click(screen.getByRole('link', { name: 'Open in Submit DAG' }))
     expect(JSON.parse(screen.getByTestId('submit-state').textContent)).toEqual({ diagram: DIAGRAM, name: 'notify' })
-  })
-
-  it('opens a sample DAG with the queue chosen for it', async () => {
-    const filled = DIAGRAM.replace('|email|', '|night|')
-    client.getApp.mockResolvedValue(detail())
-    client.fillSampleDag.mockResolvedValue({ diagram: filled })
-    renderDetail()
-    await waitFor(() => expect(screen.getByRole('option', { name: 'night' })).toBeInTheDocument())
-    expect(screen.getByText('Sending mail.')).toBeInTheDocument()
-    expect(screen.getByText('5 at once')).toBeInTheDocument()
-
-    await userEvent.selectOptions(screen.getByLabelText('Queue to use for email'), 'night')
-    expect(client.fillSampleDag).toHaveBeenCalledWith('email', 'notify', { email: 'night' })
-    expect(screen.queryByText(/No such queue yet/)).toBeNull()
-    await userEvent.click(await screen.findByRole('link', { name: 'Open in Submit DAG' }))
-    expect(JSON.parse(screen.getByTestId('submit-state').textContent)).toEqual({ diagram: filled, name: 'notify' })
-  })
-
-  it('will not open a sample DAG the chosen queues do not work with', async () => {
-    client.getApp.mockResolvedValue(detail())
-    client.fillSampleDag.mockRejectedValue(new Error('two candidates'))
-    renderDetail()
-    await waitFor(() => expect(screen.getByRole('option', { name: 'night' })).toBeInTheDocument())
-    await userEvent.selectOptions(screen.getByLabelText('Queue to use for email'), 'night')
-    expect(await screen.findByText('two candidates')).toBeInTheDocument()
-    expect(screen.queryByRole('link', { name: 'Open in Submit DAG' })).toBeNull()
-  })
-
-  it('offers to create a missing queue with the suggested config', async () => {
-    client.getApp.mockResolvedValue(detail())
-    renderDetail()
-    await userEvent.click(await screen.findByRole('link', { name: 'Create it' }))
-    expect(JSON.parse(screen.getByTestId('submit-state').textContent)).toEqual({ newQueue: SUGGESTED })
-  })
-
-  it('does not call queues missing when their list cannot be loaded', async () => {
-    client.getAllQueues.mockRejectedValue(new Error('down'))
-    client.getApp.mockResolvedValue(detail())
-    renderDetail()
-    await waitFor(() => expect(screen.getByLabelText('Queue to use for email')).toBeInTheDocument())
-    expect(screen.queryByText(/No such queue yet/)).toBeNull()
   })
 
   it('gives the migrate command when migrations are pending', async () => {

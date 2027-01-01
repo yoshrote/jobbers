@@ -100,8 +100,7 @@ flowchart TD
     start((start)) -->|email| N
 ```
 
-Choose which of your queues to use for `email` there; it suggests one that runs 5 sends at a
-time. To be told when your own task finishes, put the send after it: `your_task -->|email| N`.
+To be told when your own task finishes, put the send after it: `your_task -->|email| N`.
 
 ## Testing a DAG that sends email
 

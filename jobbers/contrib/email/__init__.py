@@ -27,7 +27,7 @@ from email.message import EmailMessage
 from email.utils import formatdate, getaddresses
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from jobbers.apps import AppSettings, JobbersApp, SampleDag, SampleQueue, SecretStr, setting
+from jobbers.apps import AppSettings, JobbersApp, SampleDag, SecretStr, setting
 from jobbers.context import get_current_task
 from jobbers.models.task_config import BackoffStrategy, DeadLetterPolicy
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
@@ -88,15 +88,8 @@ app = JobbersApp(
             name="notify",
             description=(
                 "Send one email. Put it after your own task (your_task -->|email| N) to be told "
-                "when that task finishes."
+                "when that task finishes; the email queue is yours to create, ideally rate-limited."
             ),
-            queues={
-                "email": SampleQueue(
-                    "Sending mail. Give it a queue of its own, with a rate limit that matches what "
-                    "your SMTP provider accepts, so a burst of sends does not hold up other work.",
-                    max_concurrent=5,
-                )
-            },
             diagram=(
                 "flowchart TD\n"
                 "    N[\"email.send@1(to='ops@example.com', subject='Nightly export finished', "

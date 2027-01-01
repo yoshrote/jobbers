@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react'
-import { useLocation } from 'react-router-dom'
 import {
   getAllQueues, getRoles, getRole,
   createQueue, getQueueConfig, updateQueue, deleteQueue,
@@ -9,22 +8,7 @@ import {
 const RATE_PERIODS = ['', 'second', 'minute', 'hour', 'day']
 const emptyQueueForm = { name: '', max_concurrent: '10', rate_numerator: '', rate_denominator: '', rate_period: '', paused: false, priority: '0' }
 
-// A QueueConfig as the form holds it: text inputs, blank for null.
-function toForm(cfg) {
-  return {
-    name:             cfg.name,
-    max_concurrent:   cfg.max_concurrent   ?? '',
-    rate_numerator:   cfg.rate_numerator   ?? '',
-    rate_denominator: cfg.rate_denominator ?? '',
-    rate_period:      cfg.rate_period      ?? '',
-    paused:           cfg.paused           ?? false,
-    priority:         String(cfg.priority  ?? 0),
-  }
-}
-
 export default function Queues() {
-  // An app page's "Create it" link opens the new-queue form with the app's suggested config.
-  const suggested = useLocation().state?.newQueue
   // ── data ──
   const [roles, setRoles]               = useState([])
   const [allQueueNames, setAllQueueNames] = useState([])
@@ -44,8 +28,8 @@ export default function Queues() {
   const [newRoleError, setNewRoleError]   = useState(null)
 
   // ── queue config editing: null = closed, '' = new, else queue name ──
-  const [editQueue, setEditQueue] = useState(suggested ? '' : null)
-  const [queueForm, setQueueForm] = useState(suggested ? toForm({ max_concurrent: 10, ...suggested }) : emptyQueueForm)
+  const [editQueue, setEditQueue] = useState(null)
+  const [queueForm, setQueueForm] = useState(emptyQueueForm)
   const [queueError, setQueueError] = useState(null)
   const [queueNotice, setQueueNotice] = useState(null) // e.g. "no role holds this queue"
 
@@ -131,9 +115,18 @@ export default function Queues() {
   // ── queue config handlers ─────────────────────────────────────────────────
 
   function startEditQueue(name) {
+    const cfg = queueConfigs[name]
     setEditQueue(name)
     setQueueError(null)
-    setQueueForm(toForm({ ...queueConfigs[name], name }))
+    setQueueForm({
+      name,
+      max_concurrent:  cfg?.max_concurrent  ?? '',
+      rate_numerator:  cfg?.rate_numerator  ?? '',
+      rate_denominator: cfg?.rate_denominator ?? '',
+      rate_period:     cfg?.rate_period     ?? '',
+      paused:          cfg?.paused          ?? false,
+      priority:        String(cfg?.priority ?? 0),
+    })
   }
 
   function startNewQueue() {
