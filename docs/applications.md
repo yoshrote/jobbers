@@ -201,7 +201,7 @@ app = JobbersApp(
 ```
 
 - Put node labels in double quotes (`S["sms.send@1"]`). Declaring the app fails if a label
-  containing `@` or parentheses isn't, because mermaid can't draw it.
+  containing `@` isn't, because mermaid can't draw it.
 - A value is a mermaid string, or a `SampleDag` to add a description. Names match
   `[a-z][a-z0-9_]*`.
 - Each diagram must parse when the app is declared, and may name only the app's own tasks

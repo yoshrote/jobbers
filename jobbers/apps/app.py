@@ -550,8 +550,8 @@ def _sample_dag(app: str, name: str, value: str | SampleDag) -> SampleDag:
         raise AppDefinitionError(f"App {app!r}: sample DAG {name!r} does not parse: {exc}") from exc
     if undrawable := undrawable_nodes(sample.diagram):
         raise AppDefinitionError(
-            f"App {app!r}: sample DAG {name!r} cannot be drawn: a label containing '@' or "
-            f'parentheses must be in double quotes, as in S["send@1(x=1)"]: {", ".join(undrawable)}'
+            f"App {app!r}: sample DAG {name!r} cannot be drawn: a label containing '@' must be in "
+            f'double quotes, as in S["send@1"]: {", ".join(undrawable)}'
         )
     _check_sample_queues(app, sample)
     return sample
