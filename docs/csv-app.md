@@ -68,7 +68,7 @@ change or delete any row of a table in `writable_tables`.
 | `table` | `str` | The table, written as it is in `allowed_tables`. |
 | `path` | `str` | Where to write, relative to `storage_url`, such as `2027/widgets.csv`. An existing file is replaced. |
 | `columns` | `list[str]` | Columns to write, in order. Defaults to all of them. |
-| `filters` | `dict` | Keep only rows whose columns equal these values; `null` matches NULL. Write a value as the export writes it: dates as ISO strings, binary values as base64. Only an exactly equal value matches: `1.239` doesn't match 1.24 in a `NUMERIC(10, 2)` column. A time must have a UTC offset (`+00:00`) if the column has a time zone, and may not have one if it doesn't. |
+| `filters` | `dict` | Keep only rows whose columns equal these values; `null` matches NULL. Write a value as the export writes it: dates as ISO strings, binary values as base64. A JSON column takes the document, or its text as in a cell, so a JSON string needs its own quotes: `'"abc"'`. Only an exactly equal value matches: `1.239` doesn't match 1.24 in a `NUMERIC(10, 2)` column. A time must have a UTC offset (`+00:00`) if the column has a time zone, and may not have one if it doesn't. |
 | `order_by` | `list[str]` | Columns to sort by, ascending. Without it, the order is whatever the database gives. |
 | `null_value` | `str` | What to write for NULL. Defaults to an empty cell. |
 
@@ -88,7 +88,12 @@ own null is `null`.
 Every other PostgreSQL type (arrays, intervals, ranges, `inet`, `bit`, `point` and so on) is written
 as PostgreSQL's own text for it, such as `{1,2}` or `1 mon 2 days`, and an import reads that text
 back. A column of a type the app can't write, such as a SQLite column declared without one, fails
-the task by name; leave it out with `columns`.
+the task by name; leave it out with `columns`. So does a SQLite column that holds binary values
+among others, as an import couldn't tell them apart.
+
+PostgreSQL's infinite dates are `infinity` and `-infinity`. Its times with a time zone have the
+offset of the server's `TimeZone` setting. An export of a PostgreSQL table that others inherit from
+includes their rows, as any query of it does.
 
 Cells hold exactly what the table does. A value that starts with `=`, `+`, `-` or `@` is a
 formula to a spreadsheet program, so take care opening an export of text that users typed.
@@ -105,7 +110,7 @@ lifecycle rule for incomplete multipart uploads.
 | --- | --- | --- |
 | `table` | `str` | The table, written as it is in `writable_tables`. |
 | `path` | `str` | The file, relative to `storage_url`, with the same rules as for an export. |
-| `mode` | `str` | `insert` (the default) adds rows. `upsert` updates the rows whose `key_columns` match and adds the rest. `replace` deletes the table's rows first; it is refused if another table's foreign key would delete or change that table's rows too (`ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`). |
+| `mode` | `str` | `insert` (the default) adds rows. `upsert` updates the rows whose `key_columns` match and adds the rest. `replace` deletes the table's rows first; it is refused if another table's foreign key would delete or change that table's rows too (`ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`), or if other tables inherit from it. |
 | `key_columns` | `list[str]` | For `upsert` only, and required there: the primary key, or the columns of a unique constraint. |
 | `column_map` | `dict` | The column for each header that isn't named after one, as in `{"SKU code": "sku"}`. `null` ignores that header. |
 | `atomic` | `bool` | Import in one transaction. By default each batch of `batch_size` rows is committed on its own. `replace` is always one transaction. |
@@ -155,7 +160,7 @@ would be added twice, or rejected as duplicates. So:
   rows is never retried, whatever stopped it: it fails with `InterruptedImportError`, which says how
   many rows it wrote.
 - An import that stops after writing rows still leaves its rejects file, holding the rows rejected
-  up to then.
+  up to then. If the file can't be saved, the error says so.
 - A worker shutting down stops an import, whatever its mode, and leaves it `STALLED`.
 - Resuming or resubmitting a stopped or failed import starts it from the top of the file. For an
   `insert`, look at the table first. With `atomic` it holds all of the rows or none.
@@ -199,7 +204,8 @@ async def make_orders_importable() -> None:
 - Each cell arrives as text, or `None` for NULL, and pydantic converts it. Binary cells arrive decoded
   and JSON cells parsed, so declare those fields as `bytes` and as the document's own type
   (`dict[str, int]`, a nested model, `Any`), not as `Base64Bytes` or `Json`. JSON's own null arrives as
-  `None` too, and is stored as NULL. A row the model refuses is rejected with its message.
+  `None` too, and is stored as NULL. An empty cell reaches the model even if the column can't be
+  NULL, so a validator can fill it in. A row the model refuses is rejected with its message.
 - What the fields hold is stored, whatever `model_dump` would give, and is checked against the
   column just as a cell is without a model. A key column may not become `None`.
 - Only the columns in the file are written. A model's default for a column the file lacks is not.

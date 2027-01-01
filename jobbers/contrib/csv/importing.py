@@ -173,6 +173,8 @@ class RowParser:
         except ValidationError as exc:
             problems = (": ".join([*map(str, e["loc"]), e["msg"]]) for e in exc.errors())
             raise ValueError("; ".join(problems)) from exc
+        except ArithmeticError as exc:  # pydantic lets a validator's through: a date past 9999, say
+            raise ValueError(f"{self._model.__qualname__}: {exc}") from exc
         # Only the file's own columns: a default the model filled in must not overwrite a row.
         # Read from the model, not from model_dump, which its aliases and serializers change.
         return {c.name: self._from_model(c, getattr(row, c.name)) for _, c in self._columns}
@@ -196,10 +198,11 @@ class RowParser:
             text = isinstance(column.type, String)
             if text and not cell and not column.nullable and column.name not in self._keys:
                 return ""
-            self._check_nullable(column)
+            if self._model is None:  # else what the model makes of it is checked
+                self._check_nullable(column)
             return None
         codec = self.codecs[column.name]
-        return self._named(column.name, codec.decode if self._model is None else codec.for_model, cell)
+        return self._named(column.name, codec.convert if self._model is None else codec.for_model, cell)
 
     def _check_nullable(self, column: Column[Any]) -> None:
         if column.name in self._keys:
@@ -224,8 +227,12 @@ class RowWriter:
         statement: Any = insert(table)
         if mode == "upsert":
             statement = self._upsert(table, list(codecs), key_columns, dialect)
-        # Parameters by position, since a column's name may not be one SQL can use for them.
-        self._parameters = {name: f"v{i}" for i, name in enumerate(codecs)}
+        # Parameters by position, since a column's name may not be one SQL can use for them; and
+        # not like any column's, which SQLAlchemy would take for a value of that column.
+        prefix = "v"
+        while any(name.startswith(prefix) for name in table.columns.keys()):
+            prefix += "_"
+        self._parameters = {name: f"{prefix}{i}" for i, name in enumerate(codecs)}
         self._statement = statement.values(
             {name: codec.parameter(self._parameters[name]) for name, codec in codecs.items()}
         )

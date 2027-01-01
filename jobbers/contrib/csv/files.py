@@ -144,6 +144,7 @@ class PendingFile:
         self._temp = temp
         self._file: Any = None
         self._done = False
+        self._failed = False
         self._lock = threading.Lock()
 
     def write(self, data: bytes) -> None:
@@ -162,6 +163,11 @@ class PendingFile:
         with self._lock:
             if self._done or self._file is None:
                 raise ValueError("nothing to commit")
+            if self._failed:
+                # fsspec calls a file closed even if its last upload failed, so closing it
+                # again would pass for success.
+                raise ValueError("an earlier commit failed")
+            self._failed = True
             self._file.close()
             if self._temp is not None:
                 if isinstance(self._fs, LocalFileSystem):
@@ -169,6 +175,7 @@ class PendingFile:
                     os.replace(self._temp, self._path)
                 else:
                     self._fs.mv(self._temp, self._path)
+            self._failed = False
             self._done = True
 
     def abort(self) -> None:

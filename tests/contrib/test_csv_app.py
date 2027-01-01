@@ -1531,6 +1531,204 @@ async def sqlite_errors(tmp_path):
     return errors
 
 
+# ── Values a driver or a declared type would change ──────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_the_ends_of_time_survive_a_round_trip(
+    postgres_only, database, session_factory, make_table, memory_store
+) -> None:
+    # asyncpg reads and writes Python's last and first dates as infinity and -infinity.
+    await make_table(
+        "csv_t",
+        "id INTEGER PRIMARY KEY, d date, t timestamp, z timestamptz",
+        "INSERT INTO csv_t VALUES (1, 'infinity', '-infinity', 'infinity')",
+        "INSERT INTO csv_t VALUES (2, '9999-12-31', '9999-12-31 23:59:59.999999', '9999-12-31 23:59:59.999999+00')",
+        "INSERT INTO csv_t VALUES (3, '0001-01-01', '0001-01-01', '0001-01-01 00:00+00')",
+    )
+    sql = "SELECT CAST(t AS TEXT) FROM csv_t AS t ORDER BY id"
+    before = await _query(session_factory, sql)
+    settings = _settings(database, **_for_table("csv_t"))
+    await _run(settings, table="csv_t", order_by=["id"])
+    header, first, second, _ = _exported(memory_store)
+    assert (first[1:], second[1]) == (["infinity", "-infinity", "infinity"], "9999-12-31")
+    result = await _run_import(database, settings=_for_table("csv_t"), table="csv_t", mode="replace")
+    assert result["rows_written"] == 3
+    assert await _query(session_factory, sql) == before
+    for row in (first, second):
+        for name, cell in zip(header[1:], row[1:], strict=True):
+            assert (await _run(settings, table="csv_t", filters={name: cell}))["rows"] == 1
+
+
+@pytest_asyncio.fixture
+async def domains(postgres_only, session_factory):
+    engine = session_factory.kw["bind"]
+    drop = text("DROP DOMAIN IF EXISTS csv_inner, csv_outer, csv_moment CASCADE")
+    async with engine.begin() as conn:
+        await conn.execute(drop)
+        await conn.execute(text("CREATE DOMAIN csv_inner AS varchar(5)"))
+        await conn.execute(text("CREATE DOMAIN csv_outer AS csv_inner CHECK (VALUE <> 'no')"))
+        await conn.execute(text("CREATE DOMAIN csv_moment AS timestamptz"))
+    yield
+    async with engine.begin() as conn:
+        await conn.execute(drop)
+
+
+@pytest.mark.asyncio
+async def test_a_domain_is_as_strict_as_the_type_under_it(
+    domains, database, session_factory, make_table
+) -> None:
+    await make_table("csv_t", "id INTEGER PRIMARY KEY, code csv_outer, codes csv_inner[], at csv_moment")
+    content = (
+        "id,code,codes,at\n1,abcdefgh,,\n2,no,,\n3,,{abcdefgh},\n4,,,2027-01-01T00:00:00\n"
+        "5,abcde,{abcde},2027-01-01T00:00:00Z\n"
+    )
+    result = await _import_into(database, "csv_t", content)
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 4)
+    assert await _query(session_factory, "SELECT id FROM csv_t") == [(5,)]
+    settings = _settings(database, **_for_table("csv_t"))
+    assert (await _run(settings, table="csv_t", filters={"code": "abcdefgh"}))["rows"] == 0
+    assert (await _run(settings, table="csv_t", filters={"code": "abcde"}))["rows"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_replace_may_not_empty_tables_that_inherit(
+    postgres_only, database, session_factory, make_table
+) -> None:
+    await make_table("csv_t", "id INTEGER")
+    async with session_factory.kw["bind"].begin() as conn:
+        await conn.execute(text("CREATE TABLE csv_heir () INHERITS (csv_t)"))
+        await conn.execute(text("INSERT INTO csv_heir VALUES (1)"))
+    try:
+        with pytest.raises(ValueError, match="csv_heir"):
+            await _import_into(database, "csv_t", "id\n2\n", mode="replace")
+        assert await _query(session_factory, "SELECT id FROM csv_heir") == [(1,)]
+    finally:
+        async with session_factory.kw["bind"].begin() as conn:
+            await conn.execute(text("DROP TABLE csv_heir"))
+
+
+@pytest.mark.asyncio
+async def test_a_replace_of_a_partitioned_table_is_allowed(
+    postgres_only, database, session_factory, make_table
+) -> None:
+    await make_table("csv_t", "id INTEGER")
+    async with session_factory.kw["bind"].begin() as conn:
+        await conn.execute(text("DROP TABLE csv_t"))
+        await conn.execute(text("CREATE TABLE csv_t (id INTEGER) PARTITION BY RANGE (id)"))
+        await conn.execute(text("CREATE TABLE csv_part PARTITION OF csv_t DEFAULT"))
+        await conn.execute(text("INSERT INTO csv_t VALUES (1)"))
+    await _import_into(database, "csv_t", "id\n2\n", mode="replace")
+    assert await _query(session_factory, "SELECT id FROM csv_t") == [(2,)]
+
+
+class _Counted(BaseModel):
+    id: int
+    quantity: int
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def _none_is_zero(cls, value: str | None) -> Any:
+        return 0 if value is None else value
+
+
+@pytest.mark.asyncio
+async def test_a_model_may_fill_in_an_empty_cell(database, session_factory, make_table) -> None:
+    await make_table("csv_t", "id INTEGER PRIMARY KEY, quantity INTEGER NOT NULL")
+    csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=_Counted))
+    result = await _import_into(database, "csv_t", "id,quantity\n4,\n")
+    assert result["rows_written"] == 1
+    assert await _query(session_factory, "SELECT * FROM csv_t") == [(4, 0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", [{}, {"mode": "upsert", "key_columns": ["id"]}])
+async def test_any_column_name_can_be_imported(database, session_factory, make_table, how) -> None:
+    await make_table(
+        "csv_t", 'id INTEGER PRIMARY KEY, v0 INTEGER, v1 INTEGER, v_0 INTEGER, "a b:(%s)" INTEGER'
+    )
+    await _import_into(database, "csv_t", "id,v1,a b:(%s)\n1,2,3\n", **how)
+    assert await _query(session_factory, "SELECT * FROM csv_t") == [(1, None, 2, None, 3)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "value"), [("BLOB", "'abcd'"), ("BLOB", "5"), ("TEXT", "x'616263'")], ids=["text", "int", "blob"]
+)
+async def test_a_sqlite_value_an_import_would_misread_is_not_exported(
+    database, session_factory, make_table, memory_store, kind, value
+) -> None:
+    if not _is_sqlite(session_factory):
+        pytest.skip("only SQLite lets a column hold another type")
+    await make_table("csv_t", f"id INTEGER PRIMARY KEY, v {kind}", f"INSERT INTO csv_t VALUES (1, {value})")
+    with pytest.raises(ValueError, match="'v'"):
+        await _run(_settings(database, **_for_table("csv_t")), table="csv_t")
+    assert memory_store == {}
+
+
+@pytest.mark.asyncio
+async def test_json_filters(database, session_factory, make_table) -> None:
+    docs = ['{"a":1, "b": "\u00e9"}', '"text"', '"5"', "5", "null", "[1,  2]"]
+    await make_table(
+        "csv_t",
+        "id INTEGER PRIMARY KEY, doc JSON",
+        *(f"INSERT INTO csv_t VALUES ({i}, '{doc}')" for i, doc in enumerate(docs)),
+    )
+    settings = _settings(database, **_for_table("csv_t"))
+
+    async def _count(value: Any) -> int:
+        return (await _run(settings, table="csv_t", filters={"doc": value}))["rows"]
+
+    for doc in docs:
+        assert (doc, await _count(doc)) == (doc, 1)
+    assert await _count({"a": 1, "b": "\u00e9"}) == 1
+    assert await _count(5) == 1
+    assert await _count({"a": 2}) == 0
+    with pytest.raises(ValueError, match="does not fit the column"):
+        await _count("text")  # not JSON: the document is "text", quotes included
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "good", "bad"), [("tsvector", "a", "'abc"), ("jsonpath", "$.a", "$.")])
+async def test_a_value_with_a_syntax_of_its_own_costs_only_its_row(
+    postgres_only, database, make_table, kind, good, bad
+) -> None:
+    await make_table("csv_t", f"id INTEGER PRIMARY KEY, v {kind}")
+    result = await _import_into(database, "csv_t", f"id,v\n1,{good}\n2,{bad}\n")
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_time_off_the_calendar_costs_only_its_row(example_url) -> None:
+    await _load_example(example_url)
+    _put(
+        "id,sku,name,price,quantity,active,created_at\n"
+        "1,W-1,ok,1.50,1,true,2027-01-01T00:00:00Z\n"
+        "2,W-2,late,1.50,1,true,9999-12-31T23:59:59-05:00\n"
+    )
+    result = await _run_import(example_url, settings=_EXAMPLE_TABLES, table="example_widgets")
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_rejects_file_that_cannot_be_published_is_discarded_and_reported(
+    database, widgets, object_store, monkeypatch, caplog
+) -> None:
+    object_store.objects["bucket/x/w.csv"] = b"id\n4\nx\n"
+    attempts = []
+
+    def _fail(self: PendingFile) -> None:
+        attempts.append(self)
+        raise OSError("the bucket is gone")
+
+    monkeypatch.setattr(_Upload, "_upload_chunk", lambda self, final=False: _fail(self) if final else True)
+    with pytest.raises(InterruptedImportError, match="1 rejected so far could not be saved"):
+        await _run_import(database, settings={"storage_url": "s3://bucket/x"})
+    assert await widgets() == [1, 2, 3, 4]
+    assert object_store.discarded == ["bucket/x/w.csv.rejects.csv"]
+    assert "Could not publish the rows rejected" in caplog.text
+
+
 # ── With the email app ────────────────────────────────────────────────────────
 
 
@@ -1709,7 +1907,9 @@ class _ObjectStore(AbstractFileSystem):
     objects: dict[str, bytes] = {}
     discarded: list[str] = []
 
-    def _open(self, path: str, mode: str = "rb", **kwargs: Any) -> _Upload:
+    def _open(self, path: str, mode: str = "rb", **kwargs: Any) -> Any:
+        if mode == "rb":
+            return io.BytesIO(self.objects[path])
         return _Upload(self, path, mode, block_size=4)
 
 

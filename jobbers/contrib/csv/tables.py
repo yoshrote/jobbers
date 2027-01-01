@@ -6,6 +6,7 @@ import warnings
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Float, Integer, MetaData, Numeric, Table, inspect, text
+from sqlalchemy.dialects.postgresql import DOMAIN
 from sqlalchemy.exc import NoSuchTableError, SAWarning
 
 from jobbers.contrib.csv.codecs import PG_TYPE, SQLiteNumeric
@@ -40,16 +41,25 @@ def reflect(conn: Connection, name: str) -> Table:
                 column.type = SQLiteNumeric(column.type.scale)
     elif conn.dialect.name == "postgresql":
         # -1: the type without its length, so that a value too long for the column is an
-        # error when it is stored, and is not cut short by the cast.
+        # error when it is stored, and is not cut short by the cast. A cast to a domain would cut
+        # it too, so a domain counts as the type under it.
         types = conn.execute(
             text(
-                "SELECT attname, format_type(atttypid, -1) FROM pg_attribute "
-                "WHERE attrelid = CAST(CAST(:name AS text) AS regclass) AND attnum > 0 AND NOT attisdropped"
+                "WITH RECURSIVE types AS ("
+                "SELECT attname, atttypid AS type FROM pg_attribute "
+                "WHERE attrelid = CAST(CAST(:name AS text) AS regclass) AND attnum > 0 AND NOT attisdropped "
+                "UNION ALL "
+                "SELECT attname, typbasetype FROM types JOIN pg_type ON oid = type WHERE typtype = 'd') "
+                "SELECT attname, format_type(type, -1) FROM types JOIN pg_type ON oid = type "
+                "WHERE typtype <> 'd'"
             ),
             {"name": _quoted(conn, table)},
         )
         for column_name, pg_type in types:
-            table.columns[column_name].info[PG_TYPE] = pg_type
+            column = table.columns[column_name]
+            column.info[PG_TYPE] = pg_type
+            while isinstance(column.type, DOMAIN):
+                column.type = column.type.data_type
     return table
 
 
@@ -114,6 +124,19 @@ def check_upsertable(table: Table, names: Collection[str], dialect: str) -> None
 def check_replaceable(conn: Connection, table: Table) -> None:
     """Refuse a replace whose delete would also delete or change rows of another table."""
     if conn.dialect.name == "postgresql":
+        heirs = conn.scalars(
+            text(
+                "SELECT CAST(CAST(inhrelid AS regclass) AS text) FROM pg_inherits "
+                "JOIN pg_class ON oid = inhparent "
+                "WHERE inhparent = CAST(CAST(:name AS text) AS regclass) AND relkind <> 'p'"
+            ),
+            {"name": _quoted(conn, table)},
+        )
+        if names := ", ".join(sorted(heirs)):
+            raise ValueError(
+                f"mode 'replace' deletes the rows of {table.fullname!r} first, and with them those of "
+                f"{names}, which inherit from it"
+            )
         affected = list(
             conn.scalars(
                 text(

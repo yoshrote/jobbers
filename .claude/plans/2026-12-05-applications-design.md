@@ -742,6 +742,18 @@ heartbeat if the engine could not be built; permanent SQLite errors were retried
 nearly everything an `OperationalError` (its error code decides now); and `check_keys` missed some
 SQLite constraints.
 
+### 13.5.3 A fourth review: text all the way to PostgreSQL
+
+Ten more. Half were values changed between `Codec.convert` and the table, or on the way back: asyncpg
+swaps `infinity` and 9999-12-31, a cast to a domain cuts to its length, a SQLite column may hold
+another type than it declares, and JSON and `tsvector` text has rules of its own. Basic types no longer go
+through asyncpg's types. The server reads text as the column's base type and the column checks the
+length, and dates come back as `to_json` text.
+
+Separately: `replace` is refused on a table others inherit from; `PendingFile` remembers a failed commit,
+since fsspec reports such a file as closed; a model sees empty cells of NOT NULL columns; parameter
+names avoid the table's columns; and an arithmetic error in a model's validator rejects the row.
+
 ### 13.6 The `csv` example, `CsvMapping` and the two-app DAG (B4, B5)
 
 Phase B is complete.

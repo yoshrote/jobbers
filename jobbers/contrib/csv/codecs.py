@@ -2,9 +2,13 @@
 How each column's values are written to a cell, read from one, and compared with a filter.
 
 One :class:`Codec` per column does all three, so that what an export writes an import reads
-back. Basic types go through Python values. Every other PostgreSQL type (JSON, arrays, ranges,
-intervals, ...) is carried as PostgreSQL's own text for it, which loses nothing and needs no
-Python equivalent. A type neither way can carry is refused by name.
+back. Basic types are checked as Python values. Every other PostgreSQL type (JSON, arrays,
+ranges, intervals, ...) is carried as PostgreSQL's own text for it, which loses nothing and needs
+no Python equivalent. A type neither way can carry is refused by name.
+
+Whatever the type, a value goes to PostgreSQL as text, for the server to read as the column's
+base type without its length. So nothing the driver or a cast would change is changed, and the
+column itself checks the length.
 """
 
 from __future__ import annotations
@@ -44,7 +48,7 @@ from sqlalchemy import (
     literal,
     type_coerce,
 )
-from sqlalchemy.types import UserDefinedType
+from sqlalchemy.types import NullType, UserDefinedType
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -53,7 +57,7 @@ if TYPE_CHECKING:
 
 __all__ = ["PG_TYPE", "Codec", "SQLiteNumeric", "TextCodec", "codec_for", "encode_value"]
 
-#: Key in ``Column.info`` for PostgreSQL's own name of the column's type.
+#: Key in ``Column.info`` for PostgreSQL's own name of the column's type, or a domain's base type.
 PG_TYPE = "pg_type"
 
 _BASIC = (Boolean, Date, DateTime, Float, Integer, LargeBinary, Numeric, String, Time, Uuid)
@@ -204,6 +208,7 @@ class Codec:
     def __init__(self, column: Column[Any], dialect: str) -> None:
         self.column = column
         self._dialect = dialect
+        self._pg_type: str | None = column.info.get(PG_TYPE)
         # NaN is a value PostgreSQL's numeric can hold; pydantic refuses it unless told.
         adapter: TypeAdapter[Any] = TypeAdapter(
             self._python_type(column), config=ConfigDict(coerce_numbers_to_str=True)
@@ -217,41 +222,57 @@ class Codec:
 
     def selected(self) -> ColumnElement[Any]:
         """Return what an export selects; ``encode`` takes its value."""
+        kind, name = self.column.type, self.column.name
+        if self._pg_type and isinstance(kind, (Date, DateTime, Time)):
+            # Not through asyncpg, which gives infinity as Python's last date. to_json writes
+            # ISO 8601, whatever the server's DateStyle.
+            return func.trim(cast(func.to_json(self.column), Text), '"').label(name)
+        if isinstance(kind, LargeBinary):
+            return type_coerce(self.column, NullType()).label(name)  # as it is, even if it is not binary
         return self.column
 
     def encode(self, value: Any) -> str:
         """Return the cell for a selected *value* that is not None."""
         try:
+            if isinstance(value, (bytes, memoryview)) != isinstance(self.column.type, LargeBinary):
+                # SQLite keeps any type in any column, and base64 cannot be told from other text.
+                raise ValueError(f"cannot write a {type(value).__name__} from a {self.column.type!r} column")
             return encode_value(value)
         except ValueError as exc:
             raise ValueError(f"column {self.column.name!r}: {exc}") from exc
 
     def parameter(self, key: str) -> ColumnElement[Any]:
-        """Return the expression for a bound value that ``convert`` or ``decode`` returned."""
+        """Return the expression for a bound value that ``convert`` or ``from_model`` returned."""
+        if self._pg_type:
+            return cast(bindparam(key, type_=Text), _PgType(self._pg_type))
         return bindparam(key, type_=self.column.type)
 
     def convert(self, value: Any) -> Any:
         """
-        Return the value to bind for *value*; raise ValueError if the column cannot hold it as it is.
+        Return what to bind for *value*; raise ValueError if the column cannot hold it as it is.
 
-        Every value takes this one way in: a cell's, a filter's, and one a ``CsvMapping`` model made.
+        A cell, a filter's value and one a ``CsvMapping`` model made all take this one way in.
+        For PostgreSQL the result is text: its driver has ideas of its own about some values.
         """
+        checked = self._value(value)
+        return _postgres_text(checked) if self._pg_type else checked
+
+    def _value(self, value: Any) -> Any:
         if isinstance(value, enum.Enum):
             value = value.value
-        if isinstance(self.column.type, LargeBinary) and isinstance(value, str):
+        kind = self.column.type
+        if isinstance(kind, LargeBinary) and isinstance(value, str):
             return base64.b64decode(value, validate=True)
+        if self._pg_type and isinstance(kind, (Date, DateTime)) and value in ("infinity", "-infinity"):
+            return value
         return self._checked(value)
-
-    def decode(self, cell: str) -> Any:
-        """Return the value to bind for *cell*."""
-        return self.convert(cell)
 
     def for_model(self, cell: str) -> Any:
         """Return what a ``CsvMapping`` model is given for *cell*: its text, unless that is an encoding."""
-        return self.convert(cell) if isinstance(self.column.type, LargeBinary) else cell
+        return self._value(cell) if isinstance(self.column.type, LargeBinary) else cell
 
     def from_model(self, value: Any) -> Any:
-        """Return the value to bind for one a ``CsvMapping`` model made."""
+        """Return what to bind for a value a ``CsvMapping`` model made."""
         if (
             self._dialect == "sqlite"
             and isinstance(value, dt.datetime)
@@ -264,10 +285,8 @@ class Codec:
     def equals(self, value: Any) -> ColumnElement[bool]:
         """Return the condition that the column equals a filter's *value*."""
         converted = self.convert(value)
-        if pg_type := self.column.info.get(PG_TYPE):
-            # By the type's bare name. The column's own, such as NUMERIC(10, 2), would round the
-            # value first, and so match rows that only come close.
-            return self.column == cast(type_coerce(_postgres_text(converted), Text), _PgType(pg_type))
+        if self._pg_type:
+            return self.column == cast(literal(converted, Text), _PgType(self._pg_type))
         if self._dialect == "sqlite" and isinstance(converted, (dt.datetime, dt.time)):
             return _same_sqlite_time(self.column, converted)
         return self.column == type_coerce(converted, self.column.type)
@@ -306,9 +325,10 @@ class Codec:
 class TextCodec(Codec):
     """A column carried as the database's own text for it."""
 
-    def __init__(self, column: Column[Any], pg_type: str | None) -> None:
+    def __init__(self, column: Column[Any], dialect: str) -> None:
         self.column = column
-        self._pg_type = pg_type
+        self._dialect = dialect
+        self._pg_type = column.info.get(PG_TYPE)
         self._json = isinstance(column.type, JSON)
 
     def selected(self) -> ColumnElement[Any]:
@@ -320,20 +340,12 @@ class TextCodec(Codec):
         value = bindparam(key, type_=Text)
         return cast(value, _PgType(self._pg_type)) if self._pg_type else value
 
-    def decode(self, cell: str) -> Any:
-        if self._json:
-            json.loads(cell)
-        return cell  # the database checks the rest
-
-    def for_model(self, cell: str) -> Any:
-        return json.loads(cell) if self._json else cell
-
-    def from_model(self, value: Any) -> Any:
-        return self.convert(value)
-
     def convert(self, value: Any) -> Any:
         if self._json:
-            return json.dumps(to_jsonable_python(value, by_alias=False))
+            if not isinstance(value, str):
+                return self.from_model(value)
+            json.loads(value)
+            return value  # a document's own text, as an export writes it
         try:
             return _postgres_text(value)
         except ValueError as exc:
@@ -341,9 +353,28 @@ class TextCodec(Codec):
                 f"needs PostgreSQL's text for a {self._pg_type}, not a {type(value).__name__}"
             ) from exc
 
+    def for_model(self, cell: str) -> Any:
+        return json.loads(cell) if self._json else cell
+
+    def from_model(self, value: Any) -> Any:
+        if self._json:  # here a string is a document, not the text of one
+            return json.dumps(to_jsonable_python(value, by_alias=False))
+        return self.convert(value)
+
     def equals(self, value: Any) -> ColumnElement[bool]:
-        bound = type_coerce(self.convert(value), Text)
-        return self.column == (cast(bound, _PgType(self._pg_type)) if self._pg_type else bound)
+        text = self.convert(value)
+        if self._pg_type == "json":  # which has no equality of its own
+            return cast(self.column, _PgType("jsonb")) == cast(literal(text, Text), _PgType("jsonb"))
+        if self._pg_type:
+            return self.column == cast(literal(text, Text), _PgType(self._pg_type))
+        stored = type_coerce(self.column, Text)
+        if self._dialect != "sqlite":
+            return self.column == literal(text, Text)
+        # json() evens out spacing, but not whether é is written as \u00e9.
+        document = json.loads(text)
+        forms = {text, json.dumps(document), json.dumps(document, ensure_ascii=False)}
+        even: ColumnElement[Any] = case((func.json_valid(stored) == 1, func.json(stored)))
+        return even.in_([func.json(literal(form, Text)) for form in sorted(forms)])
 
 
 def codec_for(column: Column[Any], dialect: str) -> Codec:
@@ -354,7 +385,7 @@ def codec_for(column: Column[Any], dialect: str) -> Codec:
     if basic or (isinstance(column.type, Interval) and pg_type is None):
         return Codec(column, dialect)
     if pg_type is not None or isinstance(column.type, JSON):
-        return TextCodec(column, pg_type)
+        return TextCodec(column, dialect)
     raise ValueError(
         f"column {column.name!r} has a type the csv app cannot write to a cell ({column.type!r}); leave it out"
     )

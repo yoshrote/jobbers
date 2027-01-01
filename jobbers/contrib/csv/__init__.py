@@ -369,6 +369,7 @@ class _ImportRun:
         self.rows_rejected = 0
         self._unreported: list[Rejected] = []
         self._published = False
+        self._salvaged: str | None = None
 
     def refuse(self, rows: list[Rejected]) -> None:
         """Note *rows* the database refused; ``report`` writes them, once no transaction is open."""
@@ -406,6 +407,18 @@ class _ImportRun:
         if self.rows_rejected and not self._published:
             await asyncio.to_thread(self._rejects.commit)
             self._published = True
+
+    async def salvage(self) -> str:
+        """Publish the rows rejected before the import stopped; return what became of them."""
+        if self._salvaged is None:
+            count = self.rows_rejected + len(self._unreported)
+            try:
+                await self.publish()
+                self._salvaged = f"the {count} rejected so far are in the rejects file"
+            except Exception:
+                logger.warning("Could not publish the rows rejected by an import", exc_info=True)
+                self._salvaged = f"the {count} rejected so far could not be saved"
+        return self._salvaged
 
 
 async def _replay(batches: list[list[ParsedRow]]) -> AsyncGenerator[list[ParsedRow], None]:
@@ -524,30 +537,27 @@ async def import_(
                 if run.nothing_usable:
                     raise ValueError(f"all {run.rows_read} rows were rejected; the rejects file says why")
         except Exception as exc:
-            if mode == "insert" and may_have_written:
+            if mode == "insert" and may_have_written and run is not None:
                 # Whatever it was: the worker retries some errors, such as a timeout, by itself.
                 wrote = (
                     f"all {written} rows or none" if atomic else f"{written} rows, perhaps one batch more,"
                 )
                 raise InterruptedImportError(
                     f"stopped with {wrote} written to {table!r}, and not retried, because that could write "
-                    f"them twice. Rows rejected so far are in {rejects_path}, if any. {type(exc).__name__}: {exc}"
+                    f"them twice. Of the other rows, {await run.salvage()}. {type(exc).__name__}: {exc}"
                 ) from exc
             raise
         finally:
-            try:
-                if source is not None:
-                    await asyncio.to_thread(source.close)
-                if run is not None and may_have_written:
-                    # The batches these came from are in the table, so nothing else will tell.
-                    await run.publish()
-            except Exception:
-                logger.warning("Could not publish the rows rejected from %s", path, exc_info=True)
-            try:
-                if rejects is not None:
-                    await asyncio.to_thread(rejects.abort)  # does nothing once published
-            except Exception:
-                logger.warning("Could not clean up after importing %s", path, exc_info=True)
+            if run is not None and may_have_written:
+                # The batches these came from are in the table, so nothing else will tell.
+                await run.salvage()
+            # The abort does nothing once the file is published.
+            for clean_up in (source.close if source else None, rejects.abort if rejects else None):
+                try:
+                    if clean_up is not None:
+                        await asyncio.to_thread(clean_up)
+                except Exception:
+                    logger.warning("Could not clean up after importing %s", path, exc_info=True)
         return {
             "rows_read": run.rows_read,
             "rows_written": written,
