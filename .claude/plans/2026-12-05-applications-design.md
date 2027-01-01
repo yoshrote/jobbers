@@ -664,6 +664,28 @@ As §8.2, in `jobbers/contrib/csv` (`files.py` holds `FileStore`), with these de
   tell them apart without a convention. An app whose `migration_engine` is unset refuses to
   load, so B4 needs `database_url` to resolve to `SQL_PATH` itself instead of staying `None`.
 
+### 13.4.1 Review fixes to the export (by cause)
+
+A review found eleven issues, most with four causes:
+
+- **Any fsspec protocol was accepted**, though replacing a file safely depends on the protocol: a
+  WebHDFS rename onto an existing file does nothing and reports no error, SMB's fails, SFTP hands out a cached
+  dead connection, and most lose the host from a file's URL. `storage_url` now takes `file`,
+  `memory`, S3, GCS and Azure only. `adlfs` before 2024.12.0 deleted the old blob when an upload
+  started, so it is refused too.
+- **Lost connections were recognised by class.** asyncpg's own errors can arrive unwrapped, so
+  `is_transient` also goes by SQLSTATE.
+- **Heartbeats were tied to batches**, so a slow sort, read or upload looked stalled. They are on a
+  timer now.
+- **Column values were left to the driver.** SQLAlchemy reads a SQLite `NUMERIC` through a float;
+  SQLite drops a UTC offset; asyncpg reads a time without one in the worker's own zone.
+
+Also: the export held SQLite's write lock while it opened the file, and `storage_options` showed in
+the settings' repr.
+
+The import had the same problems, so it got the same fixes in the merge: one `_running` for both tasks,
+offsets checked in cells too, and on SQLite no storage read or written inside a transaction.
+
 ### 13.5 The `csv` app: import (B3)
 
 As §8.2 (`importing.py`), with these decisions:

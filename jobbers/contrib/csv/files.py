@@ -5,6 +5,10 @@ Files for the ``csv`` app: one fsspec filesystem, confined to the directory ``st
 refuses any key that could mean something else. :class:`PendingFile` is a file being written:
 nothing appears under its final name until :meth:`PendingFile.commit`.
 
+Only some protocols are accepted, because that promise rests on behaviour fsspec does not
+define. Elsewhere a rename may fail, or quietly do nothing, when the target exists (SMB,
+WebHDFS), and a cached connection may be dead (SFTP).
+
 Everything here is synchronous, as fsspec's file API is: call it through ``asyncio.to_thread``.
 """
 
@@ -14,7 +18,10 @@ import contextlib
 import os
 import secrets
 import threading
+from importlib.metadata import version
 from typing import Any
+
+from packaging.version import Version
 
 try:
     import fsspec
@@ -24,9 +31,15 @@ except ImportError as exc:  # pragma: no cover - exercised only without the extr
 
 __all__ = ["FileStore", "InvalidPathError", "PendingFile", "check_key", "check_storage_url"]
 
-#: Object stores whose upload becomes visible only when the file is closed, so a file can be
-#: written under its final name. Anywhere else it is written beside it and renamed.
+#: Object stores whose upload becomes visible only when the file is closed, and leaves the
+#: existing object alone until then, so a file can be written under its final name.
 _UPLOAD_ON_CLOSE = frozenset({"s3", "s3a", "gs", "gcs", "az", "abfs", "abfss"})
+
+#: Where a file is written beside its final name and renamed over it.
+_RENAMED = frozenset({"file", "memory"})
+
+#: Before this, adlfs deleted the existing blob as soon as an upload started.
+_MIN_ADLFS = "2024.12.0"
 
 #: Never in a key: ``:`` starts a protocol, a Windows drive or an NTFS stream, ``\`` is a
 #: separator on Windows only, and fsspec expands the glob characters when it moves a file.
@@ -44,11 +57,16 @@ def check_storage_url(url: str) -> str:
         raise ValueError(f"{url!r} must be one fsspec URL, such as file:///data/csv or s3://bucket/exports")
     if not rest.strip("/") and protocol != "memory":
         raise ValueError(f"{url!r} must name a directory or bucket, not the root of everything")
+    if protocol not in _UPLOAD_ON_CLOSE | _RENAMED:
+        supported = ", ".join(sorted(_UPLOAD_ON_CLOSE | _RENAMED))
+        raise ValueError(f"{protocol}:// is not supported; storage_url must be one of: {supported}")
     try:
         fsspec.get_filesystem_class(protocol)
     except ImportError as exc:
         # fsspec names the package, as in "Install s3fs to access S3".
         raise ValueError(f"{protocol}:// needs a package that is not installed: {exc}") from exc
+    if protocol in ("az", "abfs", "abfss") and Version(version("adlfs")) < Version(_MIN_ADLFS):
+        raise ValueError(f"{protocol}:// needs adlfs {_MIN_ADLFS} or later, not {version('adlfs')}")
     return url
 
 
@@ -70,7 +88,7 @@ class FileStore:
     """The files under one ``storage_url``, addressed by relative key."""
 
     def __init__(self, storage_url: str, storage_options: dict[str, Any] | None = None) -> None:
-        check_storage_url(storage_url)
+        self._url = check_storage_url(storage_url).rstrip("/")
         self._protocol = storage_url.partition("://")[0]
         self._fs, root = fsspec.core.url_to_fs(storage_url, **(storage_options or {}))
         self._root: str = root.rstrip("/")
@@ -87,9 +105,9 @@ class FileStore:
         return path
 
     def url(self, key: str) -> str:
-        """Return the full URL of *key*, without any credentials ``storage_url`` carried."""
-        url: str = self._fs.unstrip_protocol(self.resolve(key))
-        return url
+        """Return the full URL of *key*, which fsspec opens with the same ``storage_options``."""
+        self.resolve(key)
+        return f"{self._url}/{key}"
 
     def open_read(self, key: str) -> Any:
         """Open *key* for reading, as a binary file."""

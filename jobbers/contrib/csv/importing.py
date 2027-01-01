@@ -8,7 +8,6 @@ How ``csv.import`` reads a file and writes its rows.
 from __future__ import annotations
 
 import base64
-import binascii
 import csv
 import io
 import json
@@ -22,7 +21,7 @@ from sqlalchemy import JSON, LargeBinary, String, insert, inspect
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 
-from jobbers.contrib.csv.tables import column_named, is_transient, type_adapter
+from jobbers.contrib.csv.tables import check_offset, column_named, is_transient, type_adapter
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -192,10 +191,10 @@ class RowParser:
         if self._model is not None:
             return cell
         try:
-            return self._decoders[column.name](cell)
+            return check_offset(column, self._decoders[column.name](cell))
         except ValidationError as exc:
             raise ValueError(f"{column.name}: {exc.errors()[0]['msg']}") from exc
-        except (json.JSONDecodeError, binascii.Error) as exc:
+        except ValueError as exc:  # bad JSON or base64, or an offset the column cannot take
             raise ValueError(f"{column.name}: {exc}") from exc
 
 

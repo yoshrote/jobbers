@@ -27,13 +27,12 @@ import enum
 import io
 import json
 import logging
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import Field, TypeAdapter, field_validator, model_validator
 from sqlalchemy import delete, select
-from sqlalchemy.exc import DBAPIError
 
 from jobbers.apps import AppSettings, JobbersApp, SampleDag, SampleQueue, SecretStr, setting
 from jobbers.apps.migrations import SQLMigration, create_table
@@ -51,7 +50,7 @@ from jobbers.contrib.csv.importing import (
     check_keys,
 )
 from jobbers.contrib.csv.mapping import CsvMapping, add_mapping, mapping_for
-from jobbers.contrib.csv.tables import CONNECTION_ERRORS, coerce, column_named, is_transient, reflect
+from jobbers.contrib.csv.tables import coerce, column_named, is_transient, reflect
 from jobbers.db import build_sql_engine
 from jobbers.models.task_config import BackoffStrategy, DeadLetterPolicy
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
@@ -67,6 +66,9 @@ if TYPE_CHECKING:
     from jobbers.contrib.csv.files import PendingFile
 
 logger = logging.getLogger(__name__)
+
+#: Seconds between a running task's heartbeats.
+HEARTBEAT_INTERVAL = 60.0
 
 __all__ = [
     "CsvMapping",
@@ -104,6 +106,7 @@ class CsvSettings(AppSettings):
     storage_options: dict[str, Any] = setting(
         default_factory=dict,
         deploy_only=True,
+        repr=False,  # it often holds credentials, and settings may be logged
         description="Arguments for the fsspec filesystem, such as credentials or an endpoint URL.",
     )
     batch_size: int = setting(1000, ge=1, description="Rows read and written at a time.")
@@ -133,7 +136,7 @@ class CsvSettings(AppSettings):
 
 
 class TransientCsvError(Exception):
-    """A lost or refused database connection: the task retries it."""
+    """A lost or refused connection to the database or the storage: the task retries it."""
 
 
 class InterruptedImportError(Exception):
@@ -208,9 +211,8 @@ async def _read_batches(
 ) -> AsyncGenerator[Sequence[Any], None]:
     """Yield *query*'s rows, *batch_size* at a time, all from one snapshot."""
     if conn.dialect.name == "sqlite":
-        # An open read blocks every other writer to a SQLite file, and with the default
-        # database_url that includes this task's own heartbeat. So read it all, let go of
-        # the file, and only then hand out rows.
+        # An open read blocks every other writer to a SQLite file, and by default that file
+        # is Jobbers' own. So read it all, let go of it, and only then hand out rows.
         rows = (await conn.execute(query)).all()
         await conn.rollback()
         for start in range(0, len(rows), batch_size):
@@ -259,8 +261,41 @@ def _write_rows(pending: PendingFile, rows: Iterable[Iterable[Any]], null_value:
     pending.write(_encode(rows, null_value))
 
 
-def _engine(settings: CsvSettings) -> AsyncEngine:
-    return build_sql_engine(settings.database_url.get_secret_value())
+# ── Running ───────────────────────────────────────────────────────────────────
+
+
+async def _beat() -> None:
+    """Heartbeat the current task until cancelled."""
+    task = get_current_task()
+    while True:
+        await asyncio.sleep(HEARTBEAT_INTERVAL)
+        try:
+            await task.heartbeat()
+        except Exception:
+            # The next one may work, and the Cleaner allows for several missed.
+            logger.warning("Task %s could not heartbeat", task.id, exc_info=True)
+
+
+@asynccontextmanager
+async def _running(settings: CsvSettings) -> AsyncGenerator[AsyncEngine, None]:
+    """
+    Run the body with an engine on the app's database; heartbeat throughout, and retry lost connections.
+
+    The heartbeat does not wait for a batch to be done, because the longest waits are
+    elsewhere: a query sorting before its first row, or the last of an upload.
+    """
+    beating = asyncio.create_task(_beat())
+    engine = build_sql_engine(settings.database_url.get_secret_value())
+    try:
+        yield engine
+    except Exception as exc:
+        if is_transient(exc):
+            raise TransientCsvError(str(exc)) from exc
+        raise
+    finally:
+        beating.cancel()
+        await asyncio.wait([beating])
+        await engine.dispose()
 
 
 # ── Tasks ─────────────────────────────────────────────────────────────────────
@@ -272,7 +307,7 @@ def _engine(settings: CsvSettings) -> AsyncEngine:
     max_retries=3,
     retry_delay=30,
     backoff_strategy=BackoffStrategy.EXPONENTIAL,
-    expected_exceptions=(TransientCsvError, *CONNECTION_ERRORS),
+    expected_exceptions=(TransientCsvError,),
     dead_letter_policy=DeadLetterPolicy.SAVE,
     on_shutdown=TaskShutdownPolicy.RESUBMIT,
     max_heartbeat_interval=dt.timedelta(minutes=10),
@@ -297,39 +332,37 @@ async def export(
     if table not in settings.allowed_tables:
         raise ValueError(f"table {table!r} is not in the csv app's allowed_tables")
     check_key(path)
-    task = get_current_task()
-    store = await asyncio.to_thread(FileStore, settings.storage_url, settings.storage_options)
-    pending = await asyncio.to_thread(store.open_write, path, tag=str(task.id))
-    engine = _engine(settings)
-    row_count = 0
-    try:
-        async with engine.connect() as conn:
-            source = await conn.run_sync(reflect, table)
-            query = _build_query(source, columns, filters, order_by)
-            if settings.max_rows is not None:
-                query = query.limit(settings.max_rows + 1)
-            header = [c.name for c in query.selected_columns]
-            await asyncio.to_thread(_write_rows, pending, [header])
-            async with aclosing(_read_batches(conn, query, settings.batch_size)) as batches:
-                async for batch in batches:
-                    row_count += len(batch)
-                    if settings.max_rows is not None and row_count > settings.max_rows:
-                        raise ValueError(f"table {table!r} has more than max_rows={settings.max_rows} rows")
-                    await asyncio.to_thread(_write_rows, pending, batch, null_value)
-                    await task.heartbeat()
-        await asyncio.to_thread(pending.commit)
-    except DBAPIError as exc:
-        if is_transient(exc):
-            raise TransientCsvError(str(exc)) from exc
-        raise
-    finally:
-        # After a commit this does nothing. It must not replace the error that got us here.
+    async with _running(settings) as engine:
+        store = await asyncio.to_thread(FileStore, settings.storage_url, settings.storage_options)
+        pending = await asyncio.to_thread(store.open_write, path, tag=str(get_current_task().id))
+        row_count = 0
         try:
-            await asyncio.to_thread(pending.abort)
-        except Exception:
-            logger.warning("Could not remove the unfinished export of %s", path, exc_info=True)
-        await engine.dispose()
-    return {"url": await asyncio.to_thread(store.url, path), "rows": row_count, "columns": header}
+            async with engine.connect() as conn:
+                source = await conn.run_sync(reflect, table)
+                # On SQLite a transaction locks out every other writer, so none may be open
+                # while this waits for the storage.
+                await conn.rollback()
+                query = _build_query(source, columns, filters, order_by)
+                if settings.max_rows is not None:
+                    query = query.limit(settings.max_rows + 1)
+                header = [c.name for c in query.selected_columns]
+                await asyncio.to_thread(_write_rows, pending, [header])
+                async with aclosing(_read_batches(conn, query, settings.batch_size)) as batches:
+                    async for batch in batches:
+                        row_count += len(batch)
+                        if settings.max_rows is not None and row_count > settings.max_rows:
+                            raise ValueError(
+                                f"table {table!r} has more than max_rows={settings.max_rows} rows"
+                            )
+                        await asyncio.to_thread(_write_rows, pending, batch, null_value)
+            await asyncio.to_thread(pending.commit)
+        finally:
+            # After a commit this does nothing. It must not replace the error that got us here.
+            try:
+                await asyncio.to_thread(pending.abort)
+            except Exception:
+                logger.warning("Could not remove the unfinished export of %s", path, exc_info=True)
+        return {"url": await asyncio.to_thread(store.url, path), "rows": row_count, "columns": header}
 
 
 class _ImportRun:
@@ -355,19 +388,22 @@ class _ImportRun:
         await asyncio.to_thread(_write_rows, self._rejects, lines)
 
     async def batches(self) -> AsyncGenerator[list[ParsedRow], None]:
-        """Yield the file's usable rows a batch at a time, heartbeating once each has been dealt with."""
+        """Yield the file's usable rows a batch at a time."""
         while rows := await asyncio.to_thread(self._source.read, self._batch_size):
             self.rows_read += len(rows)
             good, bad = await asyncio.to_thread(self._parser.parse, rows)
             await self.reject(bad)
             yield good
-            await get_current_task().heartbeat()
+
+    def nothing_usable(self, refused: int) -> bool:
+        """Whether every row was rejected, counting *refused* not yet passed to ``reject``."""
+        return 0 < self.rows_read == self.rows_rejected + refused
 
     async def finish(self) -> None:
         """Publish the rejects file, if any row was rejected; fail if every row was."""
         if self.rows_rejected:
             await asyncio.to_thread(self._rejects.commit)
-        if self.rows_rejected and self.rows_rejected == self.rows_read:
+        if self.nothing_usable(0):
             raise ValueError(f"all {self.rows_read} rows were rejected; the rejects file says why")
 
 
@@ -423,79 +459,80 @@ async def import_(
     keys = key_columns or []
     rejects_path = f"{check_key(path)}.rejects.csv"
     one_transaction = atomic or mode == "replace"  # a failed replace must not leave the table emptied
-    written = 0
-    # Set before the first commit, not after: one that fails may still have been applied.
-    may_have_written = False
-    source: Source | None = None
-    rejects: PendingFile | None = None
-    engine = _engine(settings)
-    try:
-        store = await asyncio.to_thread(FileStore, settings.storage_url, settings.storage_options)
-        rejects = await asyncio.to_thread(store.open_write, rejects_path, tag=str(get_current_task().id))
-        source = await asyncio.to_thread(Source, store, path)
-        async with engine.connect() as conn:
-            target = await conn.run_sync(reflect, table)
-            if keys:
-                await conn.run_sync(check_keys, target, keys)
-            await conn.rollback()
-            mapping = mapping_for(table)
-            parser = RowParser(
-                target,
-                source.header,
-                column_map=column_map,
-                key_columns=keys,
-                null_value=null_value,
-                model=mapping.model if mapping is not None else None,
-            )
-            writer = RowWriter(target, parser.names, mode=mode, key_columns=keys, dialect=conn.dialect.name)
-            run = _ImportRun(source, parser, rejects, settings.batch_size)
-
-            async def write(batch: list[ParsedRow]) -> int:
-                refused = await writer.write(conn, batch)
-                await run.reject(refused)
-                return len(batch) - len(refused)
-
-            async with aclosing(run.batches()) as batches:
-                if one_transaction:
-                    rows = batches
-                    if conn.dialect.name == "sqlite":
-                        # The transaction keeps every other writer out of the file, this task's
-                        # own heartbeat included, so read the whole CSV before starting it.
-                        rows = _replay([b async for b in batches])
-                    async with conn.begin():
-                        if mode == "replace":
-                            await conn.execute(delete(target))
-                        async for batch in rows:
-                            written += await write(batch)
-                        await run.finish()  # before the commit, so that it can prevent it
-                        may_have_written = True
-                else:
-                    async for batch in batches:
-                        async with conn.begin():
-                            written += await write(batch)
-                            may_have_written = may_have_written or written > 0
-                    await run.finish()
-    except (DBAPIError, *CONNECTION_ERRORS) as exc:
-        if not is_transient(exc):
-            raise
-        if mode == "insert" and may_have_written:
-            raise InterruptedImportError(
-                f"lost the connection with up to {written} rows written to {table!r}; not retried, "
-                f"because that could write them twice: {exc}"
-            ) from exc
-        raise TransientCsvError(str(exc)) from exc
-    finally:
+    async with _running(settings) as engine:
+        written = 0
+        # Set before the first commit, not after: one that fails may still have been applied.
+        may_have_written = False
+        source: Source | None = None
+        rejects: PendingFile | None = None
         try:
-            if source is not None:
-                await asyncio.to_thread(source.close)
-            if rejects is not None:
-                await asyncio.to_thread(rejects.abort)  # does nothing once published
-        except Exception:
-            logger.warning("Could not clean up after importing %s", path, exc_info=True)
-        await engine.dispose()
-    return {
-        "rows_read": run.rows_read,
-        "rows_written": written,
-        "rows_rejected": run.rows_rejected,
-        "rejects_path": rejects_path if run.rows_rejected else None,
-    }
+            store = await asyncio.to_thread(FileStore, settings.storage_url, settings.storage_options)
+            rejects = await asyncio.to_thread(store.open_write, rejects_path, tag=str(get_current_task().id))
+            source = await asyncio.to_thread(Source, store, path)
+            async with engine.connect() as conn:
+                target = await conn.run_sync(reflect, table)
+                if keys:
+                    await conn.run_sync(check_keys, target, keys)
+                await conn.rollback()
+                mapping = mapping_for(table)
+                parser = RowParser(
+                    target,
+                    source.header,
+                    column_map=column_map,
+                    key_columns=keys,
+                    null_value=null_value,
+                    model=mapping.model if mapping is not None else None,
+                )
+                writer = RowWriter(
+                    target, parser.names, mode=mode, key_columns=keys, dialect=conn.dialect.name
+                )
+                run = _ImportRun(source, parser, rejects, settings.batch_size)
+                # On SQLite a transaction locks out every other writer, so no storage is read or
+                # written inside one: rejected rows wait until it ends.
+                async with aclosing(run.batches()) as batches:
+                    if one_transaction:
+                        rows = batches
+                        if conn.dialect.name == "sqlite":
+                            rows = _replay([b async for b in batches])
+                        refused: list[Rejected] = []
+                        async with conn.begin() as transaction:
+                            if mode == "replace":
+                                await conn.execute(delete(target))
+                            async for batch in rows:
+                                batch_refused = await writer.write(conn, batch)
+                                refused += batch_refused
+                                written += len(batch) - len(batch_refused)
+                            if run.nothing_usable(len(refused)):
+                                await transaction.rollback()
+                            else:
+                                may_have_written = True
+                        await run.reject(refused)
+                    else:
+                        async for batch in batches:
+                            async with conn.begin():
+                                refused = await writer.write(conn, batch)
+                                may_have_written = may_have_written or len(refused) < len(batch)
+                            written += len(batch) - len(refused)
+                            await run.reject(refused)
+                    await run.finish()
+        except Exception as exc:
+            if mode == "insert" and may_have_written and is_transient(exc):
+                raise InterruptedImportError(
+                    f"lost the connection with up to {written} rows written to {table!r}; not retried, "
+                    f"because that could write them twice: {exc}"
+                ) from exc
+            raise
+        finally:
+            try:
+                if source is not None:
+                    await asyncio.to_thread(source.close)
+                if rejects is not None:
+                    await asyncio.to_thread(rejects.abort)  # does nothing once published
+            except Exception:
+                logger.warning("Could not clean up after importing %s", path, exc_info=True)
+        return {
+            "rows_read": run.rows_read,
+            "rows_written": written,
+            "rows_rejected": run.rows_rejected,
+            "rejects_path": rejects_path if run.rows_rejected else None,
+        }

@@ -25,10 +25,10 @@ refuses to start, naming the missing fields.
 | --- | --- | --- |
 | `allowed_tables` | (required) | Tables a task may name, as `table` or `schema.table`. The app looks at no other table, not even one a foreign key points to. |
 | `writable_tables` | `[]` | Tables `csv.import` may write to. Each must be in `allowed_tables` too. |
-| `storage_url` | (required) | [fsspec](https://filesystem-spec.readthedocs.io/) URL that every file goes under, such as `file:///data/csv` or `s3://bucket/exports`. |
+| `storage_url` | (required) | [fsspec](https://filesystem-spec.readthedocs.io/) URL that every file goes under, such as `file:///data/csv` or `s3://bucket/exports`. The protocol must be one of those below. |
 | `storage_options` | `{}` | Arguments for the fsspec filesystem, such as credentials or an endpoint URL. Redacted by the API and the Apps page. |
 | `database_url` | `SQL_PATH` | SQLAlchemy async URL of the database holding the tables. A secret, so redacted too. |
-| `batch_size` | `1000` | Rows read and written at a time. The task heartbeats after each batch. |
+| `batch_size` | `1000` | Rows read and written at a time. |
 | `max_rows` | unset | Fail an export of more rows than this, writing no file. |
 | `install_example_model` | `false` | Add the [example table](#the-example-table). |
 
@@ -44,9 +44,19 @@ app_settings:
     # JOBBERS_APP_CSV__STORAGE_OPTIONS='{"key": "...", "secret": "..."}'
 ```
 
-Put credentials in `storage_options`, not in `storage_url`, which the API shows. Each storage
-protocol may need its own package (`s3fs`, `gcsfs`, `adlfs`). If it isn't installed, the
-process refuses to start and names it; that includes the Manager.
+| Storage | `storage_url` | Package to install |
+| --- | --- | --- |
+| Local disk or a mount | `file:///data/csv` | none |
+| Amazon S3 and compatible | `s3://bucket/exports` | `s3fs` |
+| Google Cloud Storage | `gs://bucket/exports` | `gcsfs` |
+| Azure Blob Storage | `abfs://container/exports` | `adlfs` 2024.12.0 or later |
+| Memory, for tests | `memory://exports` | none |
+
+Other fsspec protocols (SFTP, SMB, WebHDFS and so on) are refused, because replacing a file there
+can fail or do nothing without an error. Mount such a server and use `file://`. If a package is
+missing or too old, the process refuses to start and names it; that includes the Manager.
+
+Put credentials in `storage_options`, not in `storage_url`, which the API shows.
 
 Anyone who can submit a task can export any table in `allowed_tables`, with every column, and can
 change or delete any row of a table in `writable_tables`.
@@ -58,7 +68,7 @@ change or delete any row of a table in `writable_tables`.
 | `table` | `str` | The table, written as it is in `allowed_tables`. |
 | `path` | `str` | Where to write, relative to `storage_url`, such as `2027/widgets.csv`. An existing file is replaced. |
 | `columns` | `list[str]` | Columns to write, in order. Defaults to all of them. |
-| `filters` | `dict` | Keep only rows whose columns equal these values; `null` matches NULL. Values are converted to the column's type, so dates are ISO strings. |
+| `filters` | `dict` | Keep only rows whose columns equal these values; `null` matches NULL. Values are converted to the column's type, so dates are ISO strings. A time must have a UTC offset (`+00:00`) if the column has a time zone, and may not have one if it doesn't. |
 | `order_by` | `list[str]` | Columns to sort by, ascending. Without it, the order is whatever the database gives. |
 | `null_value` | `str` | What to write for NULL. Defaults to an empty cell. |
 
@@ -98,7 +108,8 @@ lifecycle rule for incomplete multipart uploads.
 It returns `rows_read`, `rows_written`, `rows_rejected` and `rejects_path`, which is `null` if no
 row was rejected.
 
-The file is UTF-8 with a header row, and its values are written as an export writes them. Every
+The file is UTF-8 with a header row, and its values are written as an export writes them. A time
+needs a UTC offset if its column has a time zone, and may not have one if it doesn't. Every
 header must be a column or be in `column_map`, or the import fails before it changes anything.
 Columns the file leaves out get their default, or in an `upsert` keep their value. With the
 default `null_value`, an empty cell is NULL, or an empty string in a text column that can't be
@@ -159,6 +170,8 @@ async def make_orders_importable() -> None:
 ```
 
 - The model's field names are column names. Aliases are ignored.
+- A time the model returns is written as it is, so match the column: with a UTC offset if it has a
+  time zone, without one if not.
 - Each cell arrives as text, or `None` for NULL, and pydantic converts it. A row the model refuses
   is rejected with its message.
 - Only the columns in the file are written. A model's default for a column the file lacks is not.
@@ -186,7 +199,7 @@ connection until it ends, so keep it off the queue your short tasks use.
 
 | What happened | Outcome |
 | --- | --- |
-| The database can't be reached, or the connection drops | Retried, up to 3 times, backing off from 30 s |
+| The database can't be reached, has no free connection or is starting up, or the connection drops | Retried, up to 3 times, backing off from 30 s |
 | Storage can't be reached | Retried the same way if the fsspec package raises Python's `ConnectionError`. Some, such as `s3fs`, retry by themselves and then raise an error of their own, which fails the task |
 | A table that isn't allowed or doesn't exist, an unknown column, a bad `path` or filter value, or more than `max_rows` rows | Fails at once (`ValueError`) |
 | Any other storage or database error, such as no permission | Fails at once |
@@ -195,10 +208,13 @@ connection until it ends, so keep it off the queue your short tasks use.
 A failed export leaves any earlier file as it was. The task is kept in the dead letter queue
 (`dead_letter_policy=SAVE`), so it can be resubmitted once the cause is fixed.
 
+The task heartbeats once a minute for as long as it runs, so a slow query or upload doesn't make
+it look stalled. Nor does a query that never returns: cancel the task if one hangs.
+
 ## SQLite
 
 On SQLite the app reads the whole result into memory before writing any of it, because an open
-read would block every other writer to the file, the worker's heartbeat included. Set
+read would block every other writer to the file, and by default that file is Jobbers' own. Set
 `max_rows` if a table could be too big for that. An `atomic` or `replace` import reads the whole
 file into memory first, for the same reason. Other databases stream a batch at a time.
 
