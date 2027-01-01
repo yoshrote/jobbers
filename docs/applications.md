@@ -141,10 +141,10 @@ def pick_provider(results: dict, *, bulk_queue: str, bulk_threshold: int = 100) 
 
 ```mermaid
 flowchart TD
-    start((start)) -->|default| P["sms.prepare@1"]
+    start((start)) -->|default| P[sms.prepare@1]
     P --> R{"sms.pick_provider@1(bulk_queue=sms_bulk, bulk_threshold=50)"}
-    R -->|sms| S["sms.send@1"]
-    R -->|sms_bulk| B["sms.send_bulk@1"]
+    R -->|sms| S[sms.send@1]
+    R -->|sms_bulk| B[sms.send_bulk@1]
 ```
 
 - The rules are the ones for `@register_router`: a plain `def` that does no I/O (an
@@ -173,10 +173,10 @@ from jobbers.apps import JobbersApp, SampleDag, SampleQueue
 
 BULK_OR_SINGLE = """
 flowchart TD
-    start((start)) -->|sms| P["sms.prepare@1"]
+    start((start)) -->|sms| P[sms.prepare@1]
     P --> R{"sms.pick_provider@1(bulk_queue=$sms_bulk, bulk_threshold=50)"}
-    R -->|sms| S["sms.send@1"]
-    R -->|sms_bulk| B["sms.send_bulk@1"]
+    R -->|sms| S[sms.send@1]
+    R -->|sms_bulk| B[sms.send_bulk@1]
 """
 
 app = JobbersApp(
@@ -195,13 +195,11 @@ app = JobbersApp(
                 ),
             },
         ),
-        "just_send": 'flowchart TD\n    start((start)) -->|sms| S["sms.send@1"]\n',
+        "just_send": "flowchart TD\n    start((start)) -->|sms| S[sms.send@1]\n",
     },
 )
 ```
 
-- Quote node labels (`S["sms.send@1"]`). Jobbers also reads them unquoted, but the admin UI
-  can't draw a label with an unquoted `@`.
 - A value is a mermaid string, or a `SampleDag` to add a description. Names match
   `[a-z][a-z0-9_]*`.
 - Each diagram must parse when the app is declared, and may name only the app's own tasks
