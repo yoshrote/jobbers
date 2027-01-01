@@ -273,8 +273,8 @@ async def _running(settings: CsvSettings) -> AsyncGenerator[AsyncEngine, None]:
     The heartbeat does not wait for a batch to be done, because the longest waits are
     elsewhere: a query sorting before its first row, or the last of an upload.
     """
-    beating = asyncio.create_task(_beat())
     engine = build_sql_engine(settings.database_url.get_secret_value())
+    beating = asyncio.create_task(_beat())  # last: nothing would stop it if a line between failed
     try:
         yield engine
     except Exception as exc:

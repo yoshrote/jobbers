@@ -26,7 +26,7 @@ from aiosmtpd.controller import Controller
 from fsspec.implementations.memory import MemoryFileSystem
 from fsspec.registry import _registry
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import (
     JSON,
     Boolean,
@@ -46,6 +46,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
+from sqlalchemy.ext.asyncio import create_async_engine
 from ulid import ULID
 
 from jobbers.apps import AppSettingsError
@@ -1297,6 +1298,237 @@ async def test_the_example_model_rejects_what_the_columns_would_take(example_url
     async with session_factory() as session:
         created = await session.scalar(select(example_widgets.c.created_at))
     assert created.replace(tzinfo=dt.UTC) == dt.datetime(2027, 1, 1, tzinfo=dt.UTC)
+
+
+# ── One way into and out of a column ──────────────────────────────────────────
+
+
+async def _import_into(database: str, table: str, content: str, **params: Any) -> dict[str, Any]:
+    _put(content)
+    return await _run_import(database, settings=_for_table(table), table=table, **params)
+
+
+def _is_sqlite(session_factory) -> bool:
+    return session_factory.kw["bind"].dialect.name == "sqlite"
+
+
+@pytest.mark.asyncio
+async def test_a_row_refused_without_a_message_is_still_rejected(
+    database, session_factory, make_table, memory_store
+) -> None:
+    await make_table("csv_t", "id INTEGER PRIMARY KEY")
+    async with session_factory.kw["bind"].begin() as conn:
+        if _is_sqlite(session_factory):
+            await conn.exec_driver_sql(
+                "CREATE TRIGGER csv_no BEFORE INSERT ON csv_t WHEN NEW.id = 2 "
+                "BEGIN SELECT RAISE(ABORT, ''); END"
+            )
+        else:
+            await conn.exec_driver_sql(
+                "CREATE OR REPLACE FUNCTION csv_no() RETURNS trigger LANGUAGE plpgsql AS "
+                "$$ BEGIN RAISE EXCEPTION ''; END $$"
+            )
+            await conn.exec_driver_sql(
+                "CREATE TRIGGER csv_no BEFORE INSERT ON csv_t FOR EACH ROW "
+                "WHEN (NEW.id = 2) EXECUTE FUNCTION csv_no()"
+            )
+    try:
+        result = await _import_into(database, "csv_t", "id\n1\n2\n")
+    finally:
+        if not _is_sqlite(session_factory):
+            async with session_factory.kw["bind"].begin() as conn:
+                await conn.exec_driver_sql("DROP FUNCTION csv_no() CASCADE")
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 1)
+    (_, rejected) = _rows(memory_store["/exports/w.csv.rejects.csv"].getvalue())
+    assert rejected[0] == "2"
+    assert not rejected[1].endswith(": ")
+
+
+@pytest.mark.asyncio
+async def test_every_exported_cell_works_as_a_filter(
+    database, session_factory, make_table, memory_store
+) -> None:
+    sqlite_, blob = _is_sqlite(session_factory), "x'616263'"
+    columns = {
+        "data": ("BLOB", blob) if sqlite_ else ("bytea", "'abc'"),
+        "at": ("TIMESTAMP", "'2027-01-01 19:41:03'"),
+        "fine": ("TIMESTAMP", "'2027-01-01 19:41:03.25'"),
+        "clock": ("TIME", "'12:30:00'"),
+        "day": ("DATE", "'2027-01-01'"),
+        "price": ("NUMERIC(10, 2)", "1.24"),
+        "ratio": ("REAL", "0.1"),
+        "ok": ("BOOLEAN", "TRUE"),
+        "name": ("VARCHAR(5)", "'a b'"),
+        **({} if sqlite_ else {"code": ("CHAR(4)", "'ab'"), "gap": ("interval", "'1 month'")}),
+    }
+    await make_table(
+        "csv_t",
+        "id INTEGER PRIMARY KEY, " + ", ".join(f"{n} {kind}" for n, (kind, _) in columns.items()),
+        f"INSERT INTO csv_t VALUES (1, {', '.join(v for _, v in columns.values())})",
+        "INSERT INTO csv_t (id) VALUES (2)",
+    )
+    settings = _settings(database, **_for_table("csv_t"))
+    await _run(settings, table="csv_t", order_by=["id"])
+    header, row, _ = _exported(memory_store)
+    for name, cell in zip(header, row, strict=True):
+        result = await _run(settings, table="csv_t", filters={name: cell})
+        assert (name, result["rows"]) == (name, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("column", "stored", "asked"),
+    [
+        ("NUMERIC(10, 2)", "1.24", 1.239),
+        ("TIMESTAMP(0)", "'2027-01-01 12:00:00'", "2027-01-01T12:00:00.4"),
+        ("TIMESTAMP", "'2027-01-01 12:00:00.000001'", "2027-01-01T12:00:00"),
+        ("VARCHAR(2)", "'ab'", "abc"),
+    ],
+)
+async def test_a_filter_does_not_match_a_value_that_is_only_close(
+    database, make_table, column, stored, asked
+) -> None:
+    await make_table(
+        "csv_t", f"id INTEGER PRIMARY KEY, v {column}", f"INSERT INTO csv_t VALUES (1, {stored})"
+    )
+    result = await _run(_settings(database, **_for_table("csv_t")), table="csv_t", filters={"v": asked})
+    assert result["rows"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_database_url_that_cannot_be_used_leaves_no_heartbeat_running(monkeypatch) -> None:
+    def _no_driver(url: str) -> None:
+        raise ModuleNotFoundError("No module named 'asyncpg'")
+
+    monkeypatch.setattr(csv_app, "build_sql_engine", _no_driver)
+    before = asyncio.all_tasks()
+    with pytest.raises(ModuleNotFoundError):
+        await _run(_settings("sqlite+aiosqlite:///unused.db"))
+    assert asyncio.all_tasks() == before
+
+
+@pytest.mark.asyncio
+async def test_a_number_sqlite_cannot_hold_exactly_is_rejected(database, session_factory, make_table) -> None:
+    await make_table("csv_t", "id INTEGER PRIMARY KEY, n NUMERIC(25, 5)")
+    content = "id,n\n1,0.1\n2,123456789012345.12345\n3,9223372036854775807\n4,9223372036854775809\n5,1.50\n"
+    result = await _import_into(database, "csv_t", content)
+    if _is_sqlite(session_factory):
+        assert (result["rows_written"], result["rows_rejected"]) == (3, 2)
+        assert await _query(session_factory, "SELECT id FROM csv_t ORDER BY id") == [(1,), (3,), (5,)]
+    else:
+        assert result["rows_written"] == 5
+
+
+class _Blank(BaseModel):
+    id: int
+    sku: str | None
+
+    @field_validator("sku")
+    @classmethod
+    def _not_applicable(cls, value: str | None) -> str | None:
+        return None if value == "N/A" else value
+
+
+@pytest.mark.asyncio
+async def test_a_model_may_not_make_a_key_null(database, session_factory, make_table) -> None:
+    await make_table("csv_t", "id INTEGER, sku VARCHAR(10) UNIQUE")
+    csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=_Blank))
+    how = {"mode": "upsert", "key_columns": ["sku"]}
+    result = await _import_into(database, "csv_t", "id,sku\n1,a\n2,N/A\n", **how)
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 1)
+    assert await _query(session_factory, "SELECT id FROM csv_t") == [(1,)]
+
+
+class _Documents(BaseModel):
+    model_config = ConfigDict(serialize_by_alias=True)
+
+    id: int
+    data: bytes | None = Field(alias="Data")
+    doc: Any
+
+
+@pytest.mark.asyncio
+async def test_a_model_sees_and_returns_what_a_column_holds(database, session_factory, make_table) -> None:
+    blob, value = ("BLOB", "x'616263'") if _is_sqlite(session_factory) else ("bytea", "'abc'")
+    await make_table(
+        "csv_t",
+        f"id INTEGER PRIMARY KEY, data {blob}, doc JSON",
+        f"""INSERT INTO csv_t VALUES (1, {value}, '{{"a": [1, "b"]}}')""",
+        """INSERT INTO csv_t VALUES (2, NULL, '"text"')""",
+    )
+    csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=_Documents))
+    sql = "SELECT id, data, CAST(doc AS TEXT) FROM csv_t ORDER BY id"
+    before = await _query(session_factory, sql)
+    await _run(_settings(database, **_for_table("csv_t")), table="csv_t")
+    result = await _run_import(database, settings=_for_table("csv_t"), table="csv_t", mode="replace")
+    assert result["rows_written"] == 2
+    assert await _query(session_factory, sql) == before
+
+
+class _TextDocument(BaseModel):
+    id: int
+    doc: str
+
+
+@pytest.mark.asyncio
+async def test_a_json_object_is_not_stored_as_a_string_of_one(database, make_table) -> None:
+    await make_table("csv_t", "id INTEGER PRIMARY KEY, doc JSON")
+    csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=_TextDocument))
+    result = await _import_into(database, "csv_t", 'id,doc\n1,"{""a"": 1}"\n2,"""text"""\n')
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", [{"mode": "replace"}, {"mode": "upsert", "key_columns": ["id"]}])
+async def test_a_table_with_a_generated_column_imports_its_own_export(
+    database, session_factory, make_table, how
+) -> None:
+    await make_table(
+        "csv_t",
+        "id INTEGER PRIMARY KEY, n INTEGER, twice INTEGER GENERATED ALWAYS AS (n * 2) STORED",
+        "INSERT INTO csv_t (id, n) VALUES (1, 5)",
+    )
+    exported = await _run(_settings(database, **_for_table("csv_t")), table="csv_t")
+    assert exported["columns"] == ["id", "n", "twice"]
+    result = await _run_import(database, settings=_for_table("csv_t"), table="csv_t", **how)
+    assert result["rows_written"] == 1
+    assert await _query(session_factory, "SELECT * FROM csv_t") == [(1, 5, 10)]
+
+
+@pytest.mark.asyncio
+async def test_an_identity_the_database_insists_on_giving_is_refused(
+    postgres_only, database, session_factory, make_table
+) -> None:
+    await make_table("csv_t", "id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n INTEGER")
+    with pytest.raises(ValueError, match="gives column 'id' its values"):
+        await _import_into(database, "csv_t", "id,n\n7,1\n")
+    await _import_into(database, "csv_t", "id,n\n7,1\n", column_map={"id": None})
+    assert await _query(session_factory, "SELECT * FROM csv_t") == [(1, 1)]
+
+
+@pytest.mark.asyncio
+async def test_only_a_sqlite_error_that_may_pass_is_retried(sqlite_errors) -> None:
+    missing, locked = sqlite_errors
+    assert (is_transient(missing), is_transient(locked)) == (False, True)
+
+
+@pytest_asyncio.fixture
+async def sqlite_errors(tmp_path):
+    """SQLAlchemy's errors for a table that is not there, and for a locked file."""
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{(tmp_path / 'e.db').as_posix()}", connect_args={"timeout": 0}
+    )
+    with contextlib.closing(sqlite3.connect(tmp_path / "e.db")) as other:
+        other.execute("CREATE TABLE t (id INTEGER)")
+        other.execute("BEGIN IMMEDIATE")
+        errors = []
+        for sql in ("INSERT INTO nope VALUES (1)", "INSERT INTO t VALUES (1)"):
+            async with engine.connect() as conn:
+                with pytest.raises(OperationalError) as caught:
+                    await conn.exec_driver_sql(sql)
+                errors.append(caught.value)
+    await engine.dispose()
+    return errors
 
 
 # ── With the email app ────────────────────────────────────────────────────────

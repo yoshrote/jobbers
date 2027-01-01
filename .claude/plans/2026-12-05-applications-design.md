@@ -722,6 +722,26 @@ A second review found eleven more issues, with four causes:
   now fails first, naming the column. Updating by key instead was passed over, since a file mixing
   new and existing rows would still need the column.
 
+### 13.5.2 A third review: one way into a column
+
+Eleven more, seven of them one cause: a cell, a filter and a `CsvMapping` model's value each reached
+the column by a path of its own, with different conversions and checks. All three now go through
+`Codec.convert`, so a cell copied from an export works as a filter, and a model's value gets the
+same checks. Decisions:
+
+- A model is given binary cells decoded and JSON cells parsed, and its fields are read directly, not
+  through `model_dump`, whose aliases and serializers changed them.
+- A filter compares with the type's bare name on PostgreSQL (the column's own rounded the value) and by
+  the parts of the time on SQLite, where what wrote a time chose its text.
+- SQLite refuses a decimal it would change.
+- An import ignores generated columns, so a table's own export imports. An `ALWAYS` identity is
+  refused instead, since ignoring ids would lose what other tables refer to.
+
+Separately: a row refused with an empty message was counted as written; `_running` leaked its
+heartbeat if the engine could not be built; permanent SQLite errors were retried, as `sqlite3` calls
+nearly everything an `OperationalError` (its error code decides now); and `check_keys` missed some
+SQLite constraints.
+
 ### 13.6 The `csv` example, `CsvMapping` and the two-app DAG (B4, B5)
 
 Phase B is complete.

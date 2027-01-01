@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import socket
+import sqlite3
 
 from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, OperationalError
 
@@ -53,6 +54,11 @@ def is_transient(exc: BaseException) -> bool:
     """
     if state := _sqlstate(exc):
         return state.startswith("08") or state in _TRANSIENT_STATES
+    inner = exc.orig if isinstance(exc, DBAPIError) else exc
+    if isinstance(inner, sqlite3.Error):
+        # Its OperationalError covers everything from a locked file to a missing table. The low
+        # byte is the error; the rest says which kind of it.
+        return (getattr(inner, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
     if isinstance(exc, DBAPIError):
         return (
             exc.connection_invalidated
@@ -80,8 +86,8 @@ def is_row_fault(exc: BaseException) -> bool:
 
 
 def reason(exc: BaseException) -> str:
-    """Return the database's own message for *exc*, on one line."""
+    """Return the database's own message for *exc*, on one line; its type if it has none."""
     inner: BaseException = exc
     if isinstance(exc, DBAPIError) and exc.orig is not None:
         inner = exc.orig.__cause__ or exc.orig
-    return " ".join(str(inner).split())
+    return " ".join(str(inner).split()) or type(inner).__name__

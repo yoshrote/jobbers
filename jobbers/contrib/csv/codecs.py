@@ -21,6 +21,7 @@ from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6
 from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import AllowInfNan, ConfigDict, TypeAdapter, ValidationError
+from pydantic_core import to_jsonable_python
 from sqlalchemy import (
     JSON,
     Boolean,
@@ -35,8 +36,12 @@ from sqlalchemy import (
     Text,
     Time,
     Uuid,
+    and_,
     bindparam,
+    case,
     cast,
+    func,
+    literal,
     type_coerce,
 )
 from sqlalchemy.types import UserDefinedType
@@ -108,6 +113,29 @@ def _array_element(value: Any) -> str:
     return f'"{escaped}"'
 
 
+def _sqlite_number(value: Decimal) -> int | float:
+    """Return the number SQLite stores for *value*, which may not equal it."""
+    whole = value.is_finite() and value == value.to_integral_value() and abs(value) < 2**63
+    return int(value) if whole else float(value)  # only a 64-bit integer survives as one
+
+
+def _same_sqlite_time(column: Column[Any], value: dt.datetime | dt.time) -> ColumnElement[bool]:
+    """
+    Return the condition that *column* holds the same time as *value*.
+
+    SQLite keeps a time as text, and what wrote it chose the form: CURRENT_TIMESTAMP leaves out
+    the fraction that SQLAlchemy always writes, and others put a T before the time.
+    """
+
+    def _parts(text: ColumnElement[Any]) -> tuple[ColumnElement[Any], ColumnElement[Any]]:
+        point = func.instr(text, ".")  # strftime keeps milliseconds at most, so compare fractions as text
+        fraction = case((point > 0, func.rtrim(func.substr(text, point + 1), "0")), else_="")
+        return func.strftime("%Y-%m-%d %H:%M:%S", text), fraction
+
+    stored, wanted = _parts(type_coerce(column, Text)), _parts(literal(value.isoformat(), Text))
+    return and_(stored[0] == wanted[0], stored[1] == wanted[1])
+
+
 class SQLiteNumeric(UserDefinedType[Decimal]):
     """
     A SQLite ``NUMERIC`` column, read exactly as stored.
@@ -129,9 +157,7 @@ class SQLiteNumeric(UserDefinedType[Decimal]):
         def _bind(value: Any) -> Any:
             if not isinstance(value, Decimal):
                 return value
-            # Only a 64-bit integer survives as one.
-            whole = value.is_finite() and value == value.to_integral_value() and abs(value) < 2**63
-            return int(value) if whole else float(value)
+            return _sqlite_number(value)
 
         return _bind
 
@@ -201,20 +227,30 @@ class Codec:
             raise ValueError(f"column {self.column.name!r}: {exc}") from exc
 
     def parameter(self, key: str) -> ColumnElement[Any]:
-        """Return the expression for a bound value that ``decode`` or ``convert`` returned."""
+        """Return the expression for a bound value that ``convert`` or ``decode`` returned."""
         return bindparam(key, type_=self.column.type)
 
-    def decode(self, cell: str) -> Any:
-        """Return the value to bind for *cell*; raise ValueError if it is not one of the column's."""
-        if isinstance(self.column.type, LargeBinary):
-            return base64.b64decode(cell, validate=True)
-        return self._checked(cell)
-
     def convert(self, value: Any) -> Any:
-        """Return the value to bind for a filter's JSON *value*."""
+        """
+        Return the value to bind for *value*; raise ValueError if the column cannot hold it as it is.
+
+        Every value takes this one way in: a cell's, a filter's, and one a ``CsvMapping`` model made.
+        """
+        if isinstance(value, enum.Enum):
+            value = value.value
+        if isinstance(self.column.type, LargeBinary) and isinstance(value, str):
+            return base64.b64decode(value, validate=True)
         return self._checked(value)
 
-    def accept(self, value: Any) -> Any:
+    def decode(self, cell: str) -> Any:
+        """Return the value to bind for *cell*."""
+        return self.convert(cell)
+
+    def for_model(self, cell: str) -> Any:
+        """Return what a ``CsvMapping`` model is given for *cell*: its text, unless that is an encoding."""
+        return self.convert(cell) if isinstance(self.column.type, LargeBinary) else cell
+
+    def from_model(self, value: Any) -> Any:
         """Return the value to bind for one a ``CsvMapping`` model made."""
         if (
             self._dialect == "sqlite"
@@ -223,13 +259,18 @@ class Codec:
         ):
             # SQLite has no time zone columns, so a model that keeps its times in UTC says so here.
             value = value.replace(tzinfo=None)
-        self._check_storable(value)
-        return value
+        return self.convert(value)
 
     def equals(self, value: Any) -> ColumnElement[bool]:
         """Return the condition that the column equals a filter's *value*."""
-        bound = type_coerce(self.convert(value), self.column.type)
-        return self.column == bound
+        converted = self.convert(value)
+        if pg_type := self.column.info.get(PG_TYPE):
+            # By the type's bare name. The column's own, such as NUMERIC(10, 2), would round the
+            # value first, and so match rows that only come close.
+            return self.column == cast(type_coerce(_postgres_text(converted), Text), _PgType(pg_type))
+        if self._dialect == "sqlite" and isinstance(converted, (dt.datetime, dt.time)):
+            return _same_sqlite_time(self.column, converted)
+        return self.column == type_coerce(converted, self.column.type)
 
     def _checked(self, value: Any) -> Any:
         kind = self.column.type
@@ -247,6 +288,10 @@ class Codec:
         """Refuse a *value* that the database or its driver would change without an error."""
         if self._dialect == "sqlite" and isinstance(value, (float, Decimal)) and math.isnan(value):
             raise ValueError("may not be NaN, which SQLite stores as NULL")
+        if isinstance(self.column.type, SQLiteNumeric) and isinstance(value, Decimal):
+            stored = _sqlite_number(value)
+            if Decimal(repr(stored)) != value:
+                raise ValueError(f"has more digits than SQLite can store: it would become {stored}")
         kind = self.column.type
         if not isinstance(kind, (DateTime, Time)) or not isinstance(value, (dt.datetime, dt.time)):
             return
@@ -280,12 +325,15 @@ class TextCodec(Codec):
             json.loads(cell)
         return cell  # the database checks the rest
 
-    def convert(self, value: Any) -> Any:
-        return self.accept(value)
+    def for_model(self, cell: str) -> Any:
+        return json.loads(cell) if self._json else cell
 
-    def accept(self, value: Any) -> Any:
+    def from_model(self, value: Any) -> Any:
+        return self.convert(value)
+
+    def convert(self, value: Any) -> Any:
         if self._json:
-            return json.dumps(value, default=str)
+            return json.dumps(to_jsonable_python(value, by_alias=False))
         try:
             return _postgres_text(value)
         except ValueError as exc:

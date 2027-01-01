@@ -67,9 +67,11 @@ def check_keys(conn: Connection, table: Table, key_columns: Sequence[str]) -> No
     unique += [
         set(u["column_names"]) for u in inspector.get_unique_constraints(table.name, schema=table.schema)
     ]
+    # SQLAlchemy misses some of SQLite's constraints, but not the index SQLite makes for each.
+    options = {"include_auto_indexes": True} if conn.dialect.name == "sqlite" else {}
     unique += [
         {c for c in index["column_names"] if c is not None}
-        for index in inspector.get_indexes(table.name, schema=table.schema)
+        for index in inspector.get_indexes(table.name, schema=table.schema, **options)
         # A partial index or one on an expression does not match a plain ON CONFLICT.
         if index["unique"]
         and None not in index["column_names"]
