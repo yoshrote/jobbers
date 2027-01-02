@@ -778,7 +778,9 @@ are rejected; and a mapping is found whether or not its table is written with th
 - **A model hid what its cell was**: a bare number became a 1970 date, and `1e400` infinity. `for_model`
   refuses those before the model runs.
 - **SQLAlchemy's additions**: a `RETURNING` on single-row inserts, and `NUMERIC` for any SQLite type it
-  doesn't know, which are now carried as text (`SQLiteOther`).
+  doesn't know, such as UUID. Those columns are refused up front (`UNKNOWN_TYPE`) rather than carried
+  as text: SQLite gives them numeric affinity, so it can change the text in them. A table that needs such a
+  type on both databases declares it per dialect (`with_variant`), with a text type on SQLite.
 
 ### 13.6 The `csv` example, `CsvMapping` and the two-app DAG (B4, B5)
 

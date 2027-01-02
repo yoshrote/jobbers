@@ -89,9 +89,14 @@ own null is `null`.
 
 Every other PostgreSQL type (arrays, intervals, ranges, `inet`, `bit`, `point` and so on) is written
 as PostgreSQL's own text for it, such as `{1,2}` or `1 mon 2 days`, and an import reads that text
-back. A column of a type the app can't write, such as a SQLite column declared without one, fails
-the task by name; leave it out with `columns`. So does a SQLite column that holds binary values
-among others, as an import couldn't tell them apart.
+back.
+
+A column the app can't carry fails the task by name; leave it out with `columns`, or from the file
+you import. On SQLite that is a column:
+
+- declared without a type, or with a name that has no meaning there, such as `UUID` or `STRING`.
+  SQLite may store such a column's text as a number, so declare it `TEXT` or `CHAR(32)` instead.
+- that holds binary values among others, as an import couldn't tell them apart.
 
 PostgreSQL's infinite dates are `infinity` and `-infinity`. Its times with a time zone have the
 offset of the server's `TimeZone` setting. An export of a PostgreSQL table that others inherit from
@@ -125,8 +130,7 @@ The file is UTF-8 with a header row, and its values are written as an export wri
 needs a UTC offset if its column has a time zone, and may not have one if it doesn't. A bare
 number, such as `20270101`, is not a date or time, and nor are `tomorrow` and `01/02/2027`. A number with more decimal places than a
 PostgreSQL column keeps is rounded by PostgreSQL. SQLite can't store `NaN`, or more than about 15
-digits of a decimal, so a value that would change there is refused. Nor can a SQLite column of a type such as `STRING` or
-`UUID` hold text that looks like a number, such as `007`, which SQLite would store as 7. Every
+digits of a decimal, so a value that would change there is refused. Every
 header must be a column or be in `column_map`, or the import fails before it changes anything.
 Columns the file leaves out get their default, or in an `upsert` keep their value. With the
 default `null_value`, an empty cell is NULL, or an empty string in a text column that can't be

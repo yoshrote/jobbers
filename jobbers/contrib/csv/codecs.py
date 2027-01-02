@@ -50,7 +50,6 @@ from sqlalchemy.types import NullType
 from jobbers.contrib.csv.values import (
     PostgresType,
     SQLiteNumeric,
-    SQLiteOther,
     encode_value,
     postgres_text,
     same_sqlite_time,
@@ -61,10 +60,13 @@ if TYPE_CHECKING:
     from sqlalchemy import Column, ColumnElement
     from sqlalchemy.types import TypeEngine
 
-__all__ = ["PG_TYPE", "Codec", "codec_for"]
+__all__ = ["PG_TYPE", "UNKNOWN_TYPE", "Codec", "codec_for"]
 
 #: Key in ``Column.info`` for PostgreSQL's own name of the column's type, or a domain's base type.
 PG_TYPE = "pg_type"
+
+#: The key in ``Column.info`` for the declared type of a SQLite column SQLAlchemy has no type for.
+UNKNOWN_TYPE = "unknown_type"
 
 
 class Codec:
@@ -264,22 +266,6 @@ class TextCodec(Codec):
             ) from exc
 
 
-class SQLiteOtherCodec(Codec):
-    """A SQLite column of a type only its users know, carried as text."""
-
-    _NUMBER = re.compile(r"\s*[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?\s*", re.IGNORECASE | re.ASCII)
-
-    def _checked(self, value: Any) -> Any:
-        if isinstance(value, (bytes, memoryview)):
-            raise ValueError("may not be binary")
-        text = encode_value(value)
-        if self._NUMBER.fullmatch(text):
-            stored = encode_value(sqlite_number(Decimal(text.strip())))
-            if stored != text:
-                raise ValueError(f"is not stored as it is by SQLite: it would become {stored}")
-        return text
-
-
 class JsonCodec(Codec):
     """A JSON column, carried as the text of each document."""
 
@@ -349,13 +335,17 @@ _CODECS: tuple[tuple[tuple[type[TypeEngine[Any]], ...], type[Codec]], ...] = (
     ((LargeBinary,), BinaryCodec),
     ((Date, DateTime, Time), TimeCodec),
     ((Float, Numeric, SQLiteNumeric), NumberCodec),
-    ((SQLiteOther,), SQLiteOtherCodec),
     ((Boolean, Integer, String, Uuid), Codec),
 )
 
 
 def codec_for(column: Column[Any], dialect: str) -> Codec:
     """Return *column*'s codec; raise ValueError, naming it, if its type has none."""
+    if unknown := column.info.get(UNKNOWN_TYPE):
+        raise ValueError(
+            f"column {column.name!r} is declared {unknown}, which is not a type SQLite or SQLAlchemy knows, "
+            "and SQLite may store its text as a number; leave it out, or declare it with a known type such as TEXT"
+        )
     for kinds, codec in _CODECS:
         if isinstance(column.type, kinds):
             return codec(column, dialect)

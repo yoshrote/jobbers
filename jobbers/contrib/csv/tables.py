@@ -11,8 +11,8 @@ from sqlalchemy import Float, Integer, MetaData, Numeric, Table, inspect, text
 from sqlalchemy.dialects.postgresql import DOMAIN
 from sqlalchemy.exc import NoSuchTableError, SAWarning
 
-from jobbers.contrib.csv.codecs import PG_TYPE
-from jobbers.contrib.csv.values import SQLiteNumeric, SQLiteOther
+from jobbers.contrib.csv.codecs import PG_TYPE, UNKNOWN_TYPE
+from jobbers.contrib.csv.values import SQLiteNumeric
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -58,6 +58,7 @@ def _note_sqlite_types(conn: Connection, table: Table) -> None:
     Tell the decimal columns from those SQLAlchemy only calls so.
 
     SQLite takes any word for a type, such as UUID, and SQLAlchemy calls what it doesn't know NUMERIC.
+    ``codec_for`` refuses those, by the ``UNKNOWN_TYPE`` noted here.
     """
     declared = conn.execute(
         text("SELECT name, type FROM pragma_table_xinfo(:name, :schema)"),
@@ -67,8 +68,10 @@ def _note_sqlite_types(conn: Connection, table: Table) -> None:
         column = table.columns.get(name)
         if column is None or not isinstance(column.type, Numeric) or isinstance(column.type, Float):
             continue
-        decimal = re.search("NUM|DEC|MONEY|CURR|FIXED", kind.upper())
-        column.type = SQLiteNumeric(column.type.scale) if decimal else SQLiteOther()
+        if re.search("NUM|DEC|MONEY|CURR|FIXED", kind.upper()):
+            column.type = SQLiteNumeric(column.type.scale)
+        else:
+            column.info[UNKNOWN_TYPE] = kind
 
 
 def _note_postgres_types(conn: Connection, table: Table) -> None:

@@ -10,6 +10,7 @@ import errno
 import gc
 import io
 import os
+import re
 import socket
 import sqlite3
 import threading
@@ -1971,42 +1972,39 @@ async def test_a_lone_row_is_written_without_reading_its_key_back(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("kind", "value"),
-    [
-        ("UUID", "a1f2661e-77e0-4dba-905d-075e5982f42a"),
-        ("STRING", "a b"),
-        ("STRING", "12"),
-        ("TIMESTAMP WITH TIME ZONE", "2027-01-01 00:00:00+00:00"),
-        ("MONEY", "1.5"),
-        ("NUMBER(10, 2)", "1.5"),
-    ],
-)
-async def test_sqlite_types_sqlalchemy_does_not_know_survive_a_round_trip(
-    database, session_factory, make_table, kind, value
+@pytest.mark.parametrize("kind", ["UUID", "STRING", "BITARRAY(8)", "TIMESTAMP WITH TIME ZONE"])
+async def test_a_sqlite_column_of_an_unknown_type_is_refused_unless_left_out(
+    database, session_factory, make_table, kind
 ) -> None:
     if not _is_sqlite(session_factory):
         pytest.skip("only SQLite takes any word for a type")
-    await make_table("csv_t", f"id INTEGER PRIMARY KEY, v {kind}", f"INSERT INTO csv_t VALUES (1, '{value}')")
-    sql = "SELECT v, typeof(v) FROM csv_t"
-    before = await _query(session_factory, sql)
+    await make_table("csv_t", f"id INTEGER PRIMARY KEY, v {kind}", "INSERT INTO csv_t VALUES (1, 'x')")
     settings = _settings(database, **_for_table("csv_t"))
-    assert (await _run(settings, table="csv_t", filters={"v": value}))["rows"] == 1
-    result = await _run_import(database, settings=_for_table("csv_t"), table="csv_t", mode="replace")
-    assert result["rows_written"] == 1
-    assert await _query(session_factory, sql) == before
+    refusal = re.escape(f"column 'v' is declared {kind}")
+    with pytest.raises(ValueError, match=refusal):
+        await _run(settings, table="csv_t")
+    with pytest.raises(ValueError, match=refusal):
+        await _import_into(database, "csv_t", "id,v\n2,y\n")
+    assert await _query(session_factory, "SELECT count(*) FROM csv_t") == [(1,)]
+    assert (await _run(settings, table="csv_t", columns=["id"]))["rows"] == 1
+    assert (await _import_into(database, "csv_t", "id\n2\n"))["rows_written"] == 1
 
 
 @pytest.mark.asyncio
-async def test_text_sqlite_would_turn_into_another_number_is_rejected(
-    database, session_factory, make_table
+@pytest.mark.parametrize("kind", ["MONEY", "NUMBER(10, 2)"])
+async def test_sqlite_names_for_a_decimal_survive_a_round_trip(
+    database, session_factory, make_table, kind
 ) -> None:
     if not _is_sqlite(session_factory):
         pytest.skip("only SQLite takes any word for a type")
-    await make_table("csv_t", "id INTEGER PRIMARY KEY, code STRING, price MONEY")
-    result = await _import_into(database, "csv_t", "id,code,price\n1,007,1\n2,7,1.50\n3,nan,1\n")
-    assert (result["rows_written"], result["rows_rejected"]) == (2, 1)
-    assert await _query(session_factory, "SELECT id, code FROM csv_t ORDER BY id") == [(2, 7), (3, "nan")]
+    await make_table("csv_t", f"id INTEGER PRIMARY KEY, v {kind}", "INSERT INTO csv_t VALUES (1, '1.5')")
+    sql = "SELECT v, typeof(v) FROM csv_t"
+    before = await _query(session_factory, sql)
+    settings = _settings(database, **_for_table("csv_t"))
+    assert (await _run(settings, table="csv_t", filters={"v": "1.5"}))["rows"] == 1
+    result = await _run_import(database, settings=_for_table("csv_t"), table="csv_t", mode="replace")
+    assert result["rows_written"] == 1
+    assert await _query(session_factory, sql) == before
 
 
 @pytest.mark.asyncio
