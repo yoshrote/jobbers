@@ -221,8 +221,12 @@ class RowParser:
         except ArithmeticError as exc:  # pydantic lets a validator's through: a date past 9999, say
             raise ValueError(f"{self._model.__qualname__}: {exc}") from exc
         # Only the file's own columns: a default the model filled in must not overwrite a row.
-        # Read from the model, not from model_dump, which its aliases and serializers change.
-        return {c.name: self._from_model(c, getattr(row, c.name)) for _, c in self._columns}
+        # Read from the model, not from model_dump, whose serializers are for other readers.
+        made = {name: getattr(row, name) for name in self.names}
+        if serialized := {name for name, codec in self.codecs.items() if codec.serialized}:
+            # round_trip: a Json field gives the text of its document, not the document.
+            made |= row.model_dump(include=serialized, by_alias=False, round_trip=True)
+        return {c.name: self._from_model(c, made[c.name]) for _, c in self._columns}
 
     def _from_model(self, column: Column[Any], value: Any) -> Any:
         if value is None:

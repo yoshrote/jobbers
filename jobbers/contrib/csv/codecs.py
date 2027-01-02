@@ -15,7 +15,6 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import enum
-import json
 import math
 import re
 from decimal import Decimal
@@ -23,7 +22,6 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import AllowInfNan, ConfigDict, TypeAdapter, ValidationError
-from pydantic_core import to_jsonable_python
 from sqlalchemy import (
     JSON,
     Boolean,
@@ -39,7 +37,6 @@ from sqlalchemy import (
     Time,
     Uuid,
     bindparam,
-    case,
     cast,
     func,
     literal,
@@ -54,11 +51,10 @@ from jobbers.contrib.csv.values import (
     exact_sqlite_number,
     postgres_text,
     same_sqlite_time,
+    sqlite_text,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from sqlalchemy import Column, ColumnElement
     from sqlalchemy.types import TypeEngine
 
@@ -73,6 +69,9 @@ UNKNOWN_TYPE = "unknown_type"
 
 class Codec:
     """A column of a basic type, whose values are checked by pydantic."""
+
+    #: Whether a model's value for the column is what the model serializes its field to.
+    serialized = False
 
     def __init__(self, column: Column[Any], dialect: str) -> None:
         self.column = column
@@ -267,73 +266,33 @@ class TextCodec(Codec):
 
 
 class JsonCodec(Codec):
-    """A JSON column, carried as the text of each document."""
+    """
+    A JSON column, carried as text, which the app does not look into.
+
+    What the documents hold is up to a ``CsvMapping`` model, which may declare the field ``Json``.
+    """
+
+    serialized = True
 
     def __init__(self, column: Column[Any], dialect: str) -> None:
         super().__init__(column, dialect)
         self._bound_type = Text()
 
     def selected(self) -> ColumnElement[Any]:
-        # JSON is stored as text outside PostgreSQL; read as such, JSON's null is not SQL's NULL.
-        text = cast(self.column, Text) if self._pg_type else type_coerce(self.column, Text)
-        return text.label(self.column.name)
-
-    def convert(self, value: Any) -> Any:
-        # A string is a document's own text, as an export writes it.
-        return self._checked(value if isinstance(value, str) else _dump_json(value))
-
-    def for_model(self, cell: str) -> Any:
-        return _load_json(self._checked(cell))
-
-    def from_model(self, value: Any) -> Any:
-        return self._checked(_dump_json(value))  # here a string is a document, not the text of one
-
-    def _checked(self, value: Any) -> Any:
-        self._sqlite_number(value)
-        return value
-
-    def _sqlite_number(self, text: str) -> int | float | None:
-        """Return what SQLite makes of *text*, a document, if it is a number: a JSON column is NUMERIC to it."""
-        document = _load_json(text, parse_float=Decimal)
-        if not self._sqlite or isinstance(document, bool) or not isinstance(document, (int, Decimal)):
-            return None
-        return exact_sqlite_number(Decimal(document))
+        return self._text().label(self.column.name)
 
     def equals(self, value: Any) -> ColumnElement[bool]:
-        text = self.convert(value)
-        if self._pg_type:  # json has no equality of its own
-            jsonb = PostgresType("jsonb")
-            return cast(self.column, jsonb) == cast(literal(text, Text), jsonb)
-        if not self._sqlite:
-            return super().equals(value)
-        if (number := self._sqlite_number(text)) is not None:
-            return type_coerce(self.column, NullType()) == literal(number)
-        # json() evens out spacing, but not whether é is written as \u00e9.
-        document = json.loads(text)
-        forms = {text, json.dumps(document), json.dumps(document, ensure_ascii=False)}
-        stored = type_coerce(self.column, Text)
-        even: ColumnElement[Any] = case((func.json_valid(stored) == 1, func.json(stored)))
-        return even.in_([func.json(literal(form, Text)) for form in sorted(forms)])
+        return self._text() == literal(self.convert(value), Text)
 
+    def _text(self) -> ColumnElement[Any]:
+        return cast(self.column, Text) if self._pg_type else type_coerce(self.column, Text)
 
-def _load_json(text: str, parse_float: Callable[[str], Any] = float) -> Any:
-    try:
-        return json.loads(text, parse_float=parse_float, parse_constant=_refuse_constant)
-    except RecursionError as exc:
-        raise ValueError("is nested too deeply") from exc
-    except ArithmeticError as exc:
-        raise ValueError("has a number out of range") from exc
-
-
-def _refuse_constant(name: str) -> None:
-    raise ValueError(f"may not hold {name}, which JSON does not have")
-
-
-def _dump_json(document: Any) -> str:
-    try:
-        return json.dumps(to_jsonable_python(document, by_alias=False), allow_nan=False)
-    except RecursionError as exc:
-        raise ValueError("is nested too deeply") from exc
+    def _checked(self, value: Any) -> Any:
+        if not isinstance(value, str):
+            raise ValueError(f"needs the text of a JSON document, not a {type(value).__name__}")
+        if self._sqlite and (stored := sqlite_text(value)) != value:
+            raise ValueError(f"is a number SQLite would not keep as it is: it would become {stored}")
+        return value
 
 
 def _is_number(value: Any) -> bool:

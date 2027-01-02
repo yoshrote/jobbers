@@ -70,7 +70,7 @@ change anything its owner allows.
 | `table` | `str` | The table, written as it is in `allowed_tables`. |
 | `path` | `str` | Where to write, relative to `storage_url`, such as `2027/widgets.csv`. An existing file is replaced. |
 | `columns` | `list[str]` | Columns to write, in order. Defaults to all of them. |
-| `filters` | `dict` | Keep only rows whose columns equal these values; `null` matches NULL. Write a value as the export writes it: dates as ISO strings, binary values as base64. A JSON column takes the document, or its text as in a cell, so a JSON string needs its own quotes: `'"abc"'`. Only an exactly equal value matches: `1.239` doesn't match 1.24 in a `NUMERIC(10, 2)` column. A time must have a UTC offset (`+00:00`) if the column has a time zone, and may not have one if it doesn't. |
+| `filters` | `dict` | Keep only rows whose columns equal these values; `null` matches NULL. Write a value as the export writes it: dates as ISO strings, binary values as base64. A JSON column takes the text of its document and matches only that text, so a JSON string needs its own quotes: `"\"abc\""`. |
 | `order_by` | `list[str]` | Columns to sort by, ascending. Without it, the order is whatever the database gives. |
 | `null_value` | `str` | What to write for NULL. Defaults to an empty cell. |
 
@@ -84,8 +84,9 @@ any of `: \ * ? [ ] " < > |` are refused, as is a local path that follows a link
 
 UTF-8 with a header row. NULL is an empty cell, and so is an empty string; set
 `null_value` (to `\N`, say) to tell them apart. Booleans are `true` and `false`, dates and times
-ISO 8601, binary values base64, and JSON columns JSON: a JSON string keeps its quotes, and JSON's
-own null is `null`.
+ISO 8601, binary values base64, and JSON columns
+the text of their documents: a JSON string keeps its quotes, and JSON's own null is `null`. The app
+doesn't look into that text. PostgreSQL rejects what isn't JSON, but SQLite stores it.
 
 Every other PostgreSQL type (arrays, intervals, ranges, `inet`, `bit`, `point` and so on) is written
 as PostgreSQL's own text for it, such as `{1,2}` or `1 mon 2 days`, and an import reads that text
@@ -131,8 +132,8 @@ The file is UTF-8 with a header row, and its values are written as an export wri
 needs a UTC offset if its column has a time zone, and may not have one if it doesn't. A bare
 number, such as `20270101`, is not a date or time, and nor are `tomorrow` and `01/02/2027`. A number with more decimal places than a
 PostgreSQL column keeps is rounded by PostgreSQL. SQLite can't store `NaN`, or more than about 15
-digits of a decimal, so a value that would change there is refused, as is a JSON cell that is such a
-number. `NaN` and `Infinity` are not JSON. Every
+digits of a decimal, so a value that would change there is refused, as is a JSON cell
+that is only a number SQLite would write another way, such as `1.0`. Every
 header must be a column or be in `column_map`, or the import fails before it changes anything.
 Columns the file leaves out get their default, or in an `upsert` keep their value. With the
 default `null_value`, an empty cell is NULL, or an empty string in a text column that can't be
@@ -214,14 +215,16 @@ async def make_orders_importable() -> None:
   one if not. SQLite has no time zones, so there a time in UTC is fine too.
 - For a PostgreSQL array, interval or network address the model may return a list, a `timedelta` or
   an `ipaddress` object. For other types without a Python equivalent, return PostgreSQL's text.
-- Each cell arrives as text, or `None` for NULL, and pydantic converts it. Binary cells arrive decoded
-  and JSON cells parsed, so declare those fields as `bytes` and as the document's own type
-  (`dict[str, int]`, a nested model, `Any`), not as `Base64Bytes` or `Json`. JSON's own null arrives as
-  `None` too, and is stored as NULL. An empty cell reaches the model even if the column can't be
+- Each cell arrives as text, or `None` for NULL, and pydantic converts it. Binary cells arrive decoded,
+  so declare those fields as `bytes`, not as `Base64Bytes`. An empty cell reaches the model even if the column can't be
   NULL, so a validator can fill it in. A row the model refuses is rejected with its message.
+- A JSON cell is text, and the model must give text back. A `str` field keeps the document to the
+  letter. To check what is in it, declare the field as pydantic's `Json`, as in `details: Json[Details]`:
+  the document is parsed for the model and written back from it, so numbers, spacing and JSON's null
+  become what the model makes of them. A `field_serializer` that returns a string works too.
 - A bare number in a date or time column, or one too big for a float column, is rejected before the
   model sees it.
-- What the fields hold is stored, whatever `model_dump` would give, and is checked against the
+- What the other fields hold is stored, whatever `model_dump` would give, and is checked against the
   column just as a cell is without a model. A key column may not become `None`.
 - Only the columns in the file are written. A model's default for a column the file lacks is not.
 - The mapping applies however the deployment spells the table, `orders` or `public.orders`.

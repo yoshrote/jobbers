@@ -6,7 +6,7 @@ import base64
 import datetime as dt
 import decimal
 import enum
-import json
+import re
 import uuid
 from decimal import Decimal
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
@@ -28,6 +28,7 @@ __all__ = [
     "exact_sqlite_number",
     "postgres_text",
     "same_sqlite_time",
+    "sqlite_text",
 ]
 
 
@@ -65,8 +66,6 @@ def postgres_text(value: Any) -> str:
             return f"{value.days} days {value.seconds} seconds {value.microseconds} microseconds"
         case bytes() | memoryview():
             return "\\x" + value.hex()
-        case dict():
-            return json.dumps(value, default=str)
         case list() | tuple():
             return "{" + ",".join(map(_array_element, value)) + "}"
         case (
@@ -99,6 +98,19 @@ def exact_sqlite_number(value: Decimal) -> int | float:
     if Decimal(repr(stored)) != value:
         raise ValueError(f"has more digits than SQLite can store: it would become {stored}")
     return stored
+
+
+_NUMBER = re.compile(r"\s*[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?\s*", re.IGNORECASE | re.ASCII)
+
+
+def sqlite_text(text: str) -> str:
+    """Return what *text* reads back as from a SQLite column it has given a number's affinity, such as JSON."""
+    if not _NUMBER.fullmatch(text):
+        return text
+    try:
+        return str(_sqlite_number(Decimal(text.strip())))
+    except ArithmeticError:  # an exponent not even Decimal can hold
+        return str(float(text))
 
 
 def same_sqlite_time(column: Column[Any], value: dt.datetime | dt.time) -> ColumnElement[bool]:

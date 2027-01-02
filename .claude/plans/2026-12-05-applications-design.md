@@ -802,6 +802,12 @@ No change in behaviour. `exporting.py` holds the export as `importing.py` does t
 came out of `tables.py` and `writing.py` out of `importing.py`. `RowWriter` has one way to write rows, in
 groups, and is told which constraints to leave unchecked instead of working it out from two flags.
 
+### 13.5.8 JSON as text
+
+The app no longer parses JSON: reviews kept finding values that a parser changed on the way (digits, null,
+strings of objects). A JSON column is carried as its text in exports, imports and filters. A `CsvMapping` model
+that wants the document declares the field `Json`, or brings its own serializer.
+
 ### 13.6 The `csv` example, `CsvMapping` and the two-app DAG (B4, B5)
 
 Phase B is complete.

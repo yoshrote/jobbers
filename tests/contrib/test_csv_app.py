@@ -29,7 +29,7 @@ from aiosmtpd.controller import Controller
 from fsspec.implementations.memory import MemoryFileSystem
 from fsspec.registry import _registry
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, Json, field_serializer, field_validator
 from sqlalchemy import (
     JSON,
     Boolean,
@@ -1456,7 +1456,7 @@ class _Documents(BaseModel):
 
     id: int
     data: bytes | None = Field(alias="Data")
-    doc: Any
+    doc: str = Field(alias="Doc")
 
 
 @pytest.mark.asyncio
@@ -1477,17 +1477,72 @@ async def test_a_model_sees_and_returns_what_a_column_holds(database, session_fa
     assert await _query(session_factory, sql) == before
 
 
-class _TextDocument(BaseModel):
+class _OnlyText(BaseModel):
     id: int
     doc: str
 
 
+class _Size(BaseModel):
+    width: Decimal
+    note: str = "none"
+
+
+class _Parsed(BaseModel):
+    id: int
+    doc: Json[_Size] | None = Field(alias="Doc")
+
+
+class _Unserialized(BaseModel):
+    id: int
+    doc: Any
+
+    @field_validator("doc")
+    @classmethod
+    def _parse(cls, value: str) -> Any:
+        return json.loads(value)
+
+
+class _Serialized(_Unserialized):
+    @field_serializer("doc")
+    def _dump(self, value: Any) -> str:
+        return json.dumps(value, sort_keys=True)
+
+
 @pytest.mark.asyncio
-async def test_a_json_object_is_not_stored_as_a_string_of_one(database, make_table) -> None:
+@pytest.mark.parametrize(
+    ("model", "stored"),
+    [
+        (_Parsed, [(1, {"width": "1.50", "note": "none"}), (3, None)]),
+        (_Serialized, [(1, {"width": "1.50"}), (2, {"height": 2})]),
+        (_Unserialized, None),
+    ],
+)
+async def test_a_model_may_parse_and_serialize_a_json_column(
+    database, session_factory, make_table, model, stored
+) -> None:
     await make_table("csv_t", "id INTEGER PRIMARY KEY, doc JSON")
-    csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=_TextDocument))
-    result = await _import_into(database, "csv_t", 'id,doc\n1,"{""a"": 1}"\n2,"""text"""\n')
-    assert (result["rows_written"], result["rows_rejected"]) == (1, 1)
+    csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=model))
+    content = 'id,doc\n1,"{""width"": ""1.50""}"\n2,"{""height"": 2}"\n'
+    if stored is None:
+        with pytest.raises(ValueError, match="all 2 rows were rejected"):
+            await _import_into(database, "csv_t", content)
+        return
+    await _import_into(database, "csv_t", content + ("3,\n" if model is _Parsed else ""))
+    rows = await _query(session_factory, "SELECT id, CAST(doc AS TEXT) FROM csv_t ORDER BY id")
+    assert [(i, doc and json.loads(doc)) for i, doc in rows] == stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [None, _OnlyText])
+async def test_a_json_cell_is_stored_to_the_letter(database, session_factory, make_table, model) -> None:
+    doc = '{"x":0.12345678901234567890123,  "x": [1.0, 1e400]}'
+    await make_table("csv_t", "id INTEGER PRIMARY KEY, doc JSON")
+    out = io.StringIO()
+    csv.writer(out).writerows([["id", "doc"], [1, doc]])
+    if model:
+        csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=model))
+    await _import_into(database, "csv_t", out.getvalue())
+    assert await _query(session_factory, "SELECT CAST(doc AS TEXT) FROM csv_t") == [(doc,)]
 
 
 @pytest.mark.asyncio
@@ -1693,11 +1748,10 @@ async def test_json_filters(database, session_factory, make_table) -> None:
 
     for doc in docs:
         assert (doc, await _count(doc)) == (doc, 1)
-    assert await _count({"a": 1, "b": "\u00e9"}) == 1
-    assert await _count(5) == 1
-    assert await _count({"a": 2}) == 0
-    with pytest.raises(ValueError, match="does not fit the column"):
-        await _count("text")  # not JSON: the document is "text", quotes included
+    assert await _count('{"a": 1, "b": "\u00e9"}') == 0  # another text, if the same document
+    for value in (5, {"a": 1}):
+        with pytest.raises(ValueError, match="needs the text of a JSON document"):
+            await _count(value)
 
 
 @pytest.mark.asyncio
@@ -1863,17 +1917,11 @@ async def test_a_number_outside_a_floats_range_is_rejected(types_table, session_
     assert await _query(session_factory, "SELECT id FROM csv_types ORDER BY id") == [(3,), (4,), (5,)]
 
 
-class _AnyDocument(BaseModel):
-    id: int
-    doc: Any
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", [None, _AnyDocument])
-async def test_a_document_nested_too_deeply_costs_only_its_row(database, make_table, model) -> None:
+async def test_a_document_postgres_finds_nested_too_deeply_costs_only_its_row(
+    postgres_only, database, make_table
+) -> None:
     await make_table("csv_t", "id INTEGER PRIMARY KEY, doc JSON")
-    if model:
-        csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=model))
     result = await _import_into(database, "csv_t", f"id,doc\n1,{'[' * 50_000}{']' * 50_000}\n2,[]\n")
     assert (result["rows_written"], result["rows_rejected"]) == (1, 1)
 
@@ -2046,31 +2094,22 @@ async def test_arguments_of_a_sqlite_type_change_nothing(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", [False, True])
-async def test_a_json_number_is_stored_as_it_is_or_rejected(
-    database, session_factory, make_table, model
+async def test_a_number_sqlite_would_rewrite_in_a_json_column_is_rejected(
+    database, session_factory, make_table
 ) -> None:
-    from jobbers.contrib.csv.mapping import CsvMapping, add_mapping
-
-    class _Row(BaseModel):
-        id: int
-        j: Any
-
-    if model:
-        add_mapping(CsvMapping(table="csv_t", model=_Row))
     await make_table("csv_t", "id INTEGER PRIMARY KEY, j JSON")
     good = ["7", "1.5", "1e+20", '"12345678901234567890"']
-    bad = ["NaN", "-Infinity", "[NaN]"]
-    if _is_sqlite(session_factory):
-        bad += ["12345678901234567890", "0.12345678901234567891", "1e400", "1e99999999999999999999"]
+    bad = ["1.0", "12345678901234567890", "0.12345678901234567891", "1e400", "1e99999999999999999999"]
+    if not _is_sqlite(session_factory):
+        good, bad = good + bad, ["NaN"]
     out = io.StringIO()
     csv.writer(out).writerows([["id", "j"], *enumerate([*good, *bad])])
     result = await _import_into(database, "csv_t", out.getvalue())
     assert (result["rows_written"], result["rows_rejected"]) == (len(good), len(bad))
     settings = _settings(database, **_for_table("csv_t"))
-    await _run(settings, table="csv_t", path="out.csv")
+    await _run(settings, table="csv_t", path="out.csv", order_by=["id"])
     cells = [row[1] for row in _rows(MemoryFileSystem.store["/exports/out.csv"].getvalue())[1:]]
-    assert [json.loads(c) for c in cells] == [json.loads(c) for c in good]
+    assert cells == good
     for cell in cells:
         assert (await _run(settings, table="csv_t", filters={"j": cell}))["rows"] == 1
 
