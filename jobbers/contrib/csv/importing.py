@@ -27,6 +27,7 @@ from jobbers.contrib.csv.codecs import codec_for
 from jobbers.contrib.csv.errors import InterruptedImportError, is_row_fault, reason
 from jobbers.contrib.csv.files import check_key
 from jobbers.contrib.csv.mapping import mapping_for
+from jobbers.contrib.csv.references import in_order
 from jobbers.contrib.csv.tables import (
     check_keys,
     check_no_side_effects,
@@ -277,6 +278,7 @@ class RowWriter:
         if request.mode == "upsert":
             statement = self._upsert(table, list(codecs), request.key_columns, dialect)
         self._deferrable = deferrable
+        self._key_columns = request.key_columns
         # In one transaction a row may refer to one in a later batch, so the commit checks that.
         self._check_itself = bool(deferrable.to_itself) and not request.one_transaction
         # Parameters by position, since a column's name may not be one SQL can use for them; and
@@ -337,16 +339,13 @@ class RowWriter:
             if await self._try(conn, []) is None:
                 return refused
             await together.rollback()
-        # Some row refers to none there is, and the database doesn't say which. So try each, and
-        # those refused again once others are in, until that helps no more. Each pass goes the
-        # other way, or a long chain of rows would take as many passes.
-        refused = [(row, "") for row in rows]
-        while refused:
-            again = await self._one_by_one(conn, [row for row, _ in refused])
-            settled = len(again) in (0, len(refused))
-            refused = again[::-1]
-            if settled:
-                break
+        # Some row refers to none there is, and the database doesn't say which. So write each after
+        # the rows it refers to, and rows that refer to each other together.
+        refused = []
+        for group in in_order([row.values for row in rows], self._deferrable.references, self._key_columns):
+            members = [rows[i] for i in group]
+            if len(members) == 1 or await self._try(conn, members) is not None:
+                refused += await self._one_by_one(conn, members)  # for a reason of each row's own
         return sorted(refused, key=lambda item: item[0].raw.line)
 
     async def _try(

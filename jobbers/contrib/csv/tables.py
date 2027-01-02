@@ -7,7 +7,7 @@ import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from sqlalchemy import Float, Integer, MetaData, Numeric, Table, inspect, text
+from sqlalchemy import DateTime, Float, Integer, MetaData, Numeric, Table, Time, inspect, text
 from sqlalchemy.dialects.postgresql import DOMAIN
 from sqlalchemy.exc import NoSuchTableError, SAWarning
 
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
     from sqlalchemy import Column, Connection
+
+    from jobbers.contrib.csv.references import Reference
 
 __all__ = [
     "Deferrable",
@@ -55,10 +57,11 @@ def reflect(conn: Connection, name: str) -> Table:
 
 def _note_sqlite_types(conn: Connection, table: Table) -> None:
     """
-    Tell the decimal columns from those SQLAlchemy only calls so.
+    Put right what SQLAlchemy makes of the types *table* was declared with.
 
-    SQLite takes any word for a type, such as UUID, and SQLAlchemy calls what it doesn't know NUMERIC.
-    ``codec_for`` refuses those, by the ``UNKNOWN_TYPE`` noted here.
+    SQLite takes any word for a type, and ignores the numbers after it. SQLAlchemy calls a word it
+    doesn't know NUMERIC (``codec_for`` refuses those, by the ``UNKNOWN_TYPE`` noted here), and passes
+    the numbers on, whatever they mean to its own type: DATETIME(6) gets a time zone.
     """
     declared = conn.execute(
         text("SELECT name, type FROM pragma_table_xinfo(:name, :schema)"),
@@ -66,12 +69,19 @@ def _note_sqlite_types(conn: Connection, table: Table) -> None:
     )
     for name, kind in declared:
         column = table.columns.get(name)
-        if column is None or not isinstance(column.type, Numeric) or isinstance(column.type, Float):
+        if column is None:
             continue
-        if re.search("NUM|DEC|MONEY|CURR|FIXED", kind.upper()):
-            column.type = SQLiteNumeric(column.type.scale)
-        else:
-            column.info[UNKNOWN_TYPE] = kind
+        match column.type:
+            case Float():
+                column.type = Float()
+            case DateTime():
+                column.type = DateTime()
+            case Time():
+                column.type = Time()
+            case Numeric() if re.search("NUM|DEC|MONEY|CURR|FIXED", kind.upper()):
+                column.type = SQLiteNumeric(column.type.scale)
+            case Numeric():
+                column.info[UNKNOWN_TYPE] = kind
 
 
 def _note_postgres_types(conn: Connection, table: Table) -> None:
@@ -112,6 +122,8 @@ class Deferrable:
     #: Foreign keys from the table to itself, whose rows may refer to later ones.
     to_itself: tuple[str, ...] = ()
     others: tuple[str, ...] = ()
+    #: The columns of those in ``to_itself``.
+    references: frozenset[Reference] = frozenset()
 
 
 def deferrable_constraints(conn: Connection, table: Table) -> Deferrable:
@@ -120,15 +132,27 @@ def deferrable_constraints(conn: Connection, table: Table) -> Deferrable:
         return Deferrable()
     found = conn.execute(
         text(
-            "SELECT format('%I.%I', nspname, conname), conrelid = confrelid FROM pg_constraint "
-            "JOIN pg_namespace ON pg_namespace.oid = connamespace "
-            "WHERE condeferrable AND conrelid = CAST(CAST(:name AS text) AS regclass) ORDER BY 1"
+            "WITH target AS (SELECT CAST(CAST(:name AS text) AS regclass) AS id) "
+            "SELECT format('%I.%I', nspname, conname), "
+            # A partitioned table and its partitions are one table to a foreign key.
+            "confrelid = conrelid OR confrelid IN (SELECT relid FROM pg_partition_tree(pg_partition_root(id))), "
+            "ARRAY(SELECT CAST(attname AS text) FROM unnest(conkey) WITH ORDINALITY AS k (num, place) "
+            "JOIN pg_attribute ON attrelid = conrelid AND attnum = num ORDER BY place), "
+            "ARRAY(SELECT CAST(attname AS text) FROM unnest(confkey) WITH ORDINALITY AS k (num, place) "
+            "JOIN pg_attribute ON attrelid = confrelid AND attnum = num ORDER BY place) "
+            "FROM target JOIN pg_constraint ON conrelid = id "
+            "JOIN pg_namespace ON pg_namespace.oid = connamespace WHERE condeferrable ORDER BY 1"
         ),
         {"name": _quoted(conn, table)},
     ).all()
     return Deferrable(
-        to_itself=tuple(name for name, to_itself in found if to_itself),
-        others=tuple(name for name, to_itself in found if not to_itself),
+        to_itself=tuple(name for name, to_itself, _, _ in found if to_itself),
+        others=tuple(name for name, to_itself, _, _ in found if not to_itself),
+        references=frozenset(
+            tuple(zip(columns, referred, strict=True))
+            for _, to_itself, columns, referred in found
+            if to_itself
+        ),
     )
 
 
@@ -243,7 +267,9 @@ def _followers(conn: Connection, table: Table, event: Literal["delete", "update"
                     "SELECT CAST(CAST(conrelid AS regclass) AS text), attname FROM pg_constraint "
                     "JOIN pg_attribute ON attrelid = confrelid AND attnum = ANY (confkey) "
                     f"WHERE contype = 'f' AND {action} IN ('c', 'n', 'd') AND conrelid <> confrelid "
-                    "AND confrelid = CAST(CAST(:name AS text) AS regclass)"
+                    "AND confrelid = CAST(CAST(:name AS text) AS regclass) "
+                    # A foreign key of a partitioned table is recorded for each partition too.
+                    "AND conrelid NOT IN (SELECT relid FROM pg_partition_tree(confrelid))"
                 ),
                 {"name": _quoted(conn, table)},
             )

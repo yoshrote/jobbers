@@ -51,12 +51,14 @@ from jobbers.contrib.csv.values import (
     PostgresType,
     SQLiteNumeric,
     encode_value,
+    exact_sqlite_number,
     postgres_text,
     same_sqlite_time,
-    sqlite_number,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlalchemy import Column, ColumnElement
     from sqlalchemy.types import TypeEngine
 
@@ -164,9 +166,7 @@ class NumberCodec(Codec):
         if isinstance(number, float):
             self._check_range(value, number)
         elif isinstance(self.column.type, SQLiteNumeric):
-            stored = sqlite_number(number)
-            if Decimal(repr(stored)) != number:
-                raise ValueError(f"has more digits than SQLite can store: it would become {stored}")
+            exact_sqlite_number(number)
         return number
 
 
@@ -279,16 +279,25 @@ class JsonCodec(Codec):
         return text.label(self.column.name)
 
     def convert(self, value: Any) -> Any:
-        if not isinstance(value, str):
-            return _dump_json(value)
-        _load_json(value)
-        return value  # a document's own text, as an export writes it
+        # A string is a document's own text, as an export writes it.
+        return self._checked(value if isinstance(value, str) else _dump_json(value))
 
     def for_model(self, cell: str) -> Any:
-        return _load_json(cell)
+        return _load_json(self._checked(cell))
 
     def from_model(self, value: Any) -> Any:
-        return _dump_json(value)  # here a string is a document, not the text of one
+        return self._checked(_dump_json(value))  # here a string is a document, not the text of one
+
+    def _checked(self, value: Any) -> Any:
+        self._sqlite_number(value)
+        return value
+
+    def _sqlite_number(self, text: str) -> int | float | None:
+        """Return what SQLite makes of *text*, a document, if it is a number: a JSON column is NUMERIC to it."""
+        document = _load_json(text, parse_float=Decimal)
+        if not self._sqlite or isinstance(document, bool) or not isinstance(document, (int, Decimal)):
+            return None
+        return exact_sqlite_number(Decimal(document))
 
     def equals(self, value: Any) -> ColumnElement[bool]:
         text = self.convert(value)
@@ -297,6 +306,8 @@ class JsonCodec(Codec):
             return cast(self.column, jsonb) == cast(literal(text, Text), jsonb)
         if not self._sqlite:
             return super().equals(value)
+        if (number := self._sqlite_number(text)) is not None:
+            return type_coerce(self.column, NullType()) == literal(number)
         # json() evens out spacing, but not whether é is written as \u00e9.
         document = json.loads(text)
         forms = {text, json.dumps(document), json.dumps(document, ensure_ascii=False)}
@@ -305,16 +316,22 @@ class JsonCodec(Codec):
         return even.in_([func.json(literal(form, Text)) for form in sorted(forms)])
 
 
-def _load_json(text: str) -> Any:
+def _load_json(text: str, parse_float: Callable[[str], Any] = float) -> Any:
     try:
-        return json.loads(text)
+        return json.loads(text, parse_float=parse_float, parse_constant=_refuse_constant)
     except RecursionError as exc:
         raise ValueError("is nested too deeply") from exc
+    except ArithmeticError as exc:
+        raise ValueError("has a number out of range") from exc
+
+
+def _refuse_constant(name: str) -> None:
+    raise ValueError(f"may not hold {name}, which JSON does not have")
 
 
 def _dump_json(document: Any) -> str:
     try:
-        return json.dumps(to_jsonable_python(document, by_alias=False))
+        return json.dumps(to_jsonable_python(document, by_alias=False), allow_nan=False)
     except RecursionError as exc:
         raise ValueError("is nested too deeply") from exc
 
@@ -328,6 +345,9 @@ def _is_number(value: Any) -> bool:
         return True
     return isinstance(value, (int, float, Decimal))
 
+
+#: PostgreSQL's types whose casts cut a text that is too long, whether or not they are given a length.
+_CUTTING = ('"char"', "name")
 
 #: The codec for each kind of column; the first that matches is used.
 _CODECS: tuple[tuple[tuple[type[TypeEngine[Any]], ...], type[Codec]], ...] = (
@@ -345,6 +365,11 @@ def codec_for(column: Column[Any], dialect: str) -> Codec:
         raise ValueError(
             f"column {column.name!r} is declared {unknown}, which is not a type SQLite or SQLAlchemy knows, "
             "and SQLite may store its text as a number; leave it out, or declare it with a known type such as TEXT"
+        )
+    if column.info.get(PG_TYPE, "").removesuffix("[]") in _CUTTING:
+        raise ValueError(
+            f"column {column.name!r} has PostgreSQL's internal type {column.info[PG_TYPE]}, which cuts a text "
+            "that is too long; leave it out, or declare it text"
         )
     for kinds, codec in _CODECS:
         if isinstance(column.type, kinds):

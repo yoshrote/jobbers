@@ -25,9 +25,9 @@ __all__ = [
     "PostgresType",
     "SQLiteNumeric",
     "encode_value",
+    "exact_sqlite_number",
     "postgres_text",
     "same_sqlite_time",
-    "sqlite_number",
 ]
 
 
@@ -87,10 +87,18 @@ def _array_element(value: Any) -> str:
     return f'"{escaped}"'
 
 
-def sqlite_number(value: Decimal) -> int | float:
+def _sqlite_number(value: Decimal) -> int | float:
     """Return the number SQLite stores for *value*, which may not equal it."""
     whole = value.is_finite() and value == value.to_integral_value() and abs(value) < 2**63
     return int(value) if whole else float(value)  # only a 64-bit integer survives as one
+
+
+def exact_sqlite_number(value: Decimal) -> int | float:
+    """Return the number SQLite stores for *value*; raise ValueError if it is another."""
+    stored = _sqlite_number(value)
+    if Decimal(repr(stored)) != value:
+        raise ValueError(f"has more digits than SQLite can store: it would become {stored}")
+    return stored
 
 
 def same_sqlite_time(column: Column[Any], value: dt.datetime | dt.time) -> ColumnElement[bool]:
@@ -131,7 +139,7 @@ class SQLiteNumeric(UserDefinedType[Decimal]):
         def _bind(value: Any) -> Any:
             if not isinstance(value, Decimal):
                 return value
-            return sqlite_number(value)
+            return _sqlite_number(value)
 
         return _bind
 

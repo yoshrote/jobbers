@@ -782,6 +782,20 @@ are rejected; and a mapping is found whether or not its table is written with th
   as text: SQLite gives them numeric affinity, so it can change the text in them. A table that needs such a
   type on both databases declares it per dialect (`with_variant`), with a text type on SQLite.
 
+### 13.5.6 A seventh review
+
+- **What SQLAlchemy reads into a SQLite type.** It passes the numbers after a type on to its own, so
+  `DATETIME(6)` got a time zone and `FLOAT(10,2)` rounded its values. `_note_sqlite_types` now settles every
+  such type in one place. SQLite also gives a `JSON` column numeric affinity, so a document that is a number is
+  checked like a decimal (`exact_sqlite_number`).
+- **Order among rows of one batch.** Trying refused rows again in passes could write an older row over
+  a newer one with its key, and refused rows that refer to each other. `references.py` now works the order
+  out from the rows: each after those it needs, those that need each other together, and rows with one
+  key in file order. This replaces the passes of 13.5.5. Values are compared as they are bound, so `1`
+  and `1.0` in a `numeric` key count as different there.
+- **PostgreSQL's own ways**: a cast to `"char"` or `name` cuts its text, so both are refused, and a foreign
+  key from a partitioned table to itself is recorded for each partition, which are not other tables.
+
 ### 13.6 The `csv` example, `CsvMapping` and the two-app DAG (B4, B5)
 
 Phase B is complete.

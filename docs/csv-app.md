@@ -89,7 +89,8 @@ own null is `null`.
 
 Every other PostgreSQL type (arrays, intervals, ranges, `inet`, `bit`, `point` and so on) is written
 as PostgreSQL's own text for it, such as `{1,2}` or `1 mon 2 days`, and an import reads that text
-back.
+back. Its internal types `"char"` and `name` are refused, because PostgreSQL cuts a text that is too long
+for one without an error.
 
 A column the app can't carry fails the task by name; leave it out with `columns`, or from the file
 you import. On SQLite that is a column:
@@ -130,7 +131,8 @@ The file is UTF-8 with a header row, and its values are written as an export wri
 needs a UTC offset if its column has a time zone, and may not have one if it doesn't. A bare
 number, such as `20270101`, is not a date or time, and nor are `tomorrow` and `01/02/2027`. A number with more decimal places than a
 PostgreSQL column keeps is rounded by PostgreSQL. SQLite can't store `NaN`, or more than about 15
-digits of a decimal, so a value that would change there is refused. Every
+digits of a decimal, so a value that would change there is refused, as is a JSON cell that is such a
+number. `NaN` and `Infinity` are not JSON. Every
 header must be a column or be in `column_map`, or the import fails before it changes anything.
 Columns the file leaves out get their default, or in an `upsert` keep their value. With the
 default `null_value`, an empty cell is NULL, or an empty string in a text column that can't be
@@ -155,7 +157,7 @@ timeout, a deadlock, a full disk or no permission, stops the import. So does a r
 constraint checked only at the commit, where the database doesn't say which row it was: a deferred
 foreign key on SQLite, or on PostgreSQL a deferrable one from the table to itself in an `atomic` or
 `replace` import, whose rows may refer to any later one. In other imports they may refer to later
-rows of the same batch.
+rows of the same batch, which are then written first.
 
 The task completes even so: check `rows_rejected`, in a router for example, if that matters. It
 fails only if every row was rejected, and then `replace` leaves the table as it was. An import

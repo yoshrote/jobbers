@@ -9,7 +9,9 @@ import datetime as dt
 import errno
 import gc
 import io
+import json
 import os
+import random
 import re
 import socket
 import sqlite3
@@ -2005,6 +2007,152 @@ async def test_sqlite_names_for_a_decimal_survive_a_round_trip(
     result = await _run_import(database, settings=_for_table("csv_t"), table="csv_t", mode="replace")
     assert result["rows_written"] == 1
     assert await _query(session_factory, sql) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [
+        ("FLOAT(10,2)", 1.234e-12),
+        ("DOUBLE(10,2)", 1.23456789012345),
+        ("REAL(10,2)", 1.23456789012345),
+        ("DATETIME(6)", "2027-01-01 10:00:00.500000"),
+        ("TIMESTAMP(3)", "2027-01-01 10:00:00.500000"),
+        ("TIME(6)", "10:00:00.500000"),
+    ],
+)
+async def test_arguments_of_a_sqlite_type_change_nothing(
+    database, session_factory, make_table, kind, value
+) -> None:
+    if not _is_sqlite(session_factory):
+        pytest.skip("SQLite ignores the arguments, and SQLAlchemy misreads them")
+    await make_table("csv_t", f"id INTEGER PRIMARY KEY, v {kind}", f"INSERT INTO csv_t VALUES (1, {value!r})")
+    settings = _settings(database, **_for_table("csv_t"))
+    await _run(settings, table="csv_t")
+    cell = _rows(MemoryFileSystem.store["/exports/w.csv"].getvalue())[1][1]
+    assert (await _run(settings, table="csv_t", filters={"v": cell}))["rows"] == 1
+    result = await _run_import(database, settings=_for_table("csv_t"), table="csv_t", mode="replace")
+    assert result["rows_written"] == 1
+    assert await _query(session_factory, "SELECT v FROM csv_t") == [(value,)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [False, True])
+async def test_a_json_number_is_stored_as_it_is_or_rejected(
+    database, session_factory, make_table, model
+) -> None:
+    from jobbers.contrib.csv.mapping import CsvMapping, add_mapping
+
+    class _Row(BaseModel):
+        id: int
+        j: Any
+
+    if model:
+        add_mapping(CsvMapping(table="csv_t", model=_Row))
+    await make_table("csv_t", "id INTEGER PRIMARY KEY, j JSON")
+    good = ["7", "1.5", "1e+20", '"12345678901234567890"']
+    bad = ["NaN", "-Infinity", "[NaN]"]
+    if _is_sqlite(session_factory):
+        bad += ["12345678901234567890", "0.12345678901234567891", "1e400", "1e99999999999999999999"]
+    out = io.StringIO()
+    csv.writer(out).writerows([["id", "j"], *enumerate([*good, *bad])])
+    result = await _import_into(database, "csv_t", out.getvalue())
+    assert (result["rows_written"], result["rows_rejected"]) == (len(good), len(bad))
+    settings = _settings(database, **_for_table("csv_t"))
+    await _run(settings, table="csv_t", path="out.csv")
+    cells = [row[1] for row in _rows(MemoryFileSystem.store["/exports/out.csv"].getvalue())[1:]]
+    assert [json.loads(c) for c in cells] == [json.loads(c) for c in good]
+    for cell in cells:
+        assert (await _run(settings, table="csv_t", filters={"j": cell}))["rows"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["insert", "upsert"])
+@pytest.mark.parametrize(
+    ("lines", "stored", "rejected"),
+    [
+        # The newer line for a key is the one an upsert keeps, whatever the older one waits for.
+        ("1,3,old 1,,new 3,,x 4,99,y", {"upsert": [(1, None, "new"), (3, None, "x")]}, 1),
+        ("1,2,a 2,1,b 3,99,c", [(1, 2, "a"), (2, 1, "b")], 1),
+        ("1,2,a 2,3,b 3,1,c 4,3,d 5,6,e 6,7,f 7,5,g 8,98,h 9,8,i", 7, 2),
+        # Rows that need a refused one go with it; the one it needs does not.
+        ("5,4,a 4,99,b 6,5,c 7,,d 8,7,e", [(7, None, "d"), (8, 7, "e")], 3),
+        ("1,1,a 2,99,b", [(1, 1, "a")], 1),
+    ],
+)
+async def test_only_rows_whose_reference_is_missing_are_rejected(
+    postgres_only, database, session_factory, make_table, mode, lines, stored, rejected
+) -> None:
+    await make_table("csv_t", _SELF.format("IMMEDIATE") + ", v TEXT")
+    if isinstance(stored, dict):
+        if mode not in stored:
+            pytest.skip("about rows an upsert updates")
+        stored = stored[mode]
+    how = {"mode": mode, **({"key_columns": ["id"]} if mode == "upsert" else {})}
+    result = await _import_into(database, "csv_t", "id,p,v\n" + lines.replace(" ", "\n") + "\n", **how)
+    rows = await _query(session_factory, "SELECT id, p, v FROM csv_t ORDER BY id")
+    assert (len(rows) if isinstance(stored, int) else rows) == stored
+    assert result["rows_rejected"] == rejected
+
+
+def test_rows_are_grouped_only_with_those_that_need_each_other() -> None:
+    from jobbers.contrib.csv.references import in_order
+
+    chance = random.Random(1)
+    for _ in range(300):
+        size = chance.randint(1, 9)
+        rows = [{"id": i, "p": chance.choice([None, *range(size + 1)])} for i in range(size)]
+        reach = {i: {rows[i]["p"]} & set(range(size)) for i in range(size)}
+        for _ in range(size):
+            reach = {i: to.union(*(reach[j] for j in to)) for i, to in reach.items()}
+        groups = in_order(rows, [(("p", "id"),)])
+        place = {i: n for n, group in enumerate(groups) for i in group}
+        assert sorted(place) == list(range(size)) == sorted(i for group in groups for i in group)
+        for i in range(size):
+            assert all(place[j] <= place[i] for j in reach[i])
+            assert all(
+                (place[i] == place[j]) == (j in reach[i] and i in reach[j]) for j in range(size) if j != i
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ['"char"', "name", "name[]"])
+async def test_a_postgres_type_that_cuts_its_text_is_refused(
+    postgres_only, database, make_table, kind
+) -> None:
+    await make_table("csv_t", f"id INTEGER PRIMARY KEY, v {kind}")
+    with pytest.raises(ValueError, match="column 'v'.* cuts"):
+        await _import_into(database, "csv_t", "id,v\n1,abc\n")
+    settings = _settings(database, **_for_table("csv_t"))
+    with pytest.raises(ValueError, match="column 'v'.* cuts"):
+        await _run(settings, table="csv_t", filters={"v": "abc"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["csv_t", "csv_t_1"])
+async def test_a_partitioned_table_may_refer_to_itself(
+    postgres_only, database, session_factory, make_table, target
+) -> None:
+    async with session_factory.kw["bind"].begin() as conn:
+        await conn.exec_driver_sql("DROP TABLE IF EXISTS csv_t")
+        await conn.exec_driver_sql(
+            "CREATE TABLE csv_t (id INTEGER PRIMARY KEY, p INTEGER REFERENCES csv_t "
+            "ON DELETE CASCADE ON UPDATE CASCADE DEFERRABLE) PARTITION BY RANGE (id)"
+        )
+        await conn.exec_driver_sql("CREATE TABLE csv_t_1 PARTITION OF csv_t FOR VALUES FROM (0) TO (100)")
+    try:
+        how = {"mode": "upsert", "key_columns": ["id"]}
+        result = await _import_into(database, target, "id,p\n1,2\n2,\n3,99\n", **how)
+        assert (result["rows_written"], result["rows_rejected"]) == (2, 1)
+        if target == "csv_t":
+            await _import_into(database, target, "id,p\n4,5\n5,\n", mode="replace")
+            assert await _query(session_factory, "SELECT id FROM csv_t ORDER BY id") == [(4,), (5,)]
+        else:  # the other partitions' rows are not its own
+            with pytest.raises(ValueError, match="csv_t would delete or change"):
+                await _import_into(database, target, "id,p\n4,5\n5,\n", mode="replace")
+    finally:
+        async with session_factory.kw["bind"].begin() as conn:
+            await conn.exec_driver_sql("DROP TABLE csv_t")
 
 
 @pytest.mark.asyncio
