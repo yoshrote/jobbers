@@ -314,6 +314,9 @@ migrations = [
   database. An app whose `migration_engine` field is unset refuses to load: there is no
   fallback to the Jobbers database, which would put the ledger there and apply every
   migration again once the URL is set.
+- **Optional migrations.** `SQLMigration(1, "example table", up=..., when="install_example")` is
+  part of the app only where the `bool` setting `when` names is on. Elsewhere nothing expects it
+  or applies it. Turning the setting off later undoes nothing. `RedisMigration` takes it too.
 - **Edited migrations.** The ledger stores a checksum of each migration's id, name and
   what its `up` does: its source, plus the data it captures (strings, numbers, and tables
   as their `CREATE TABLE` DDL, so a column added to a `create_table(widgets)` migration
@@ -446,6 +449,7 @@ their dependencies in an extra of the same name:
 | App | Install | What it does |
 | --- | --- | --- |
 | `email` | `pip install "jobbers[email]"` | `email.send`: send email over SMTP, retrying deferrals. See [the email app](email-app.md). |
+| `csv` | `pip install "jobbers[csv]"` | `csv.export` and `csv.import`: write a database table to a CSV file on local disk or an object store, and load one into a table. See [the csv app](csv-app.md). |
 
 ## Inspecting loaded apps
 

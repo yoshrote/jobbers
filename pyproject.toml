@@ -65,12 +65,16 @@ test = [
     "typing_extensions>=4.6.0",
     "aiosmtplib>=3",
     "aiosmtpd",
+    "fsspec",
 ]
 postgres = [
     "asyncpg",
 ]
 email = [
     "aiosmtplib>=3",
+]
+csv = [
+    "fsspec",
 ]
 uvloop = [
     "uvloop; sys_platform != 'win32'",
@@ -94,6 +98,7 @@ jobbers_migrate = 'jobbers.migrations.runner:main'
 # third-party dependencies are an extra: `pip install "jobbers[email]"`.
 [project.entry-points."jobbers.apps"]
 email = "jobbers.contrib.email:app"
+csv = "jobbers.contrib.csv:app"
 
 ## ruff settings ##
 [tool.ruff]
@@ -250,3 +255,7 @@ warn_return_any = true
 exclude = [
     'tests',
 ]
+
+[[tool.mypy.overrides]]
+module = ["fsspec.*"]
+ignore_missing_imports = true

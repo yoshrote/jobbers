@@ -225,9 +225,20 @@ class JobbersApp:
         from jobbers.apps.migrations import MigrationError, validate_migrations
 
         try:
-            self.migrations: list[Any] = validate_migrations(name, migrations)
+            self._migrations: list[Any] = validate_migrations(name, migrations)
         except MigrationError as exc:
             raise AppDefinitionError(str(exc)) from exc
+        for m in self._migrations:
+            when = getattr(m, "when", None)
+            if when is not None and (
+                settings is None
+                or when not in settings.model_fields
+                or settings.model_fields[when].annotation is not bool
+            ):
+                raise AppDefinitionError(
+                    f"App {name!r}: migration {m.id} has when={when!r}, which must name a bool field of its "
+                    "settings model"
+                )
         if migration_engine is not None and (
             settings is None or migration_engine not in settings.model_fields
         ):
@@ -244,6 +255,20 @@ class JobbersApp:
 
     def __repr__(self) -> str:
         return f"JobbersApp(name={self.name!r}, version={self.version!r})"
+
+    @property
+    def migrations(self) -> list[Any]:
+        """
+        This deployment's migrations, by id: all but those whose ``when`` setting is off.
+
+        One with a ``when`` counts as off until the app's settings are loaded.
+        """
+        values = self._resolved_settings.values if self._resolved_settings is not None else None
+        return [
+            m
+            for m in self._migrations
+            if (when := getattr(m, "when", None)) is None or bool(getattr(values, when, False))
+        ]
 
     @property
     def schema_version(self) -> int:

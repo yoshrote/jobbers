@@ -180,13 +180,17 @@ class SQLMigration:
     ``up`` is either a sync callable taking a SQLAlchemy ``Connection`` (run through
     ``run_sync``, convenient for ``MetaData``/``Table`` DDL) or an ``async`` callable taking
     an ``AsyncConnection``. The ledger row is written in the same transaction.
+
+    ``when`` names a boolean field of the app's settings: the migration is part of the app
+    only in a deployment that turns it on (``JobbersApp.migrations``).
     """
 
     target = MigrationTarget.SQL.value
 
-    def __init__(self, id: int, name: str, up: SQLUp) -> None:
+    def __init__(self, id: int, name: str, up: SQLUp, *, when: str | None = None) -> None:
         self.id = id
         self.name = name
+        self.when = when
         self._up = up
 
     def __repr__(self) -> str:
@@ -204,13 +208,20 @@ class SQLMigration:
 
 
 class RedisMigration:
-    """Run ``async up(client)`` against the Jobbers Redis client (e.g. to create an index)."""
+    """
+    Run ``async up(client)`` against the Jobbers Redis client (e.g. to create an index).
+
+    ``when`` is as for :class:`SQLMigration`.
+    """
 
     target = MigrationTarget.REDIS.value
 
-    def __init__(self, id: int, name: str, up: Callable[[redis.Redis], Awaitable[Any]]) -> None:
+    def __init__(
+        self, id: int, name: str, up: Callable[[redis.Redis], Awaitable[Any]], *, when: str | None = None
+    ) -> None:
         self.id = id
         self.name = name
+        self.when = when
         self._up = up
 
     def __repr__(self) -> str:

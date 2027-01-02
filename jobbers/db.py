@@ -26,7 +26,7 @@ from jobbers.adapters.redis_json import RedisJSONRoutingBackend
 from jobbers.adapters.sql import SQLRoutingBackend
 from jobbers.adapters.static import StaticCronDAGScheduler, StaticRoutingBackend
 from jobbers.migrations.runner import run_migrations
-from jobbers.utils.sql_engine import create_sql_engine
+from jobbers.utils.sql_engine import create_sql_engine, jobbers_sql_path
 
 if TYPE_CHECKING:
     from jobbers.protocols import (
@@ -173,7 +173,7 @@ async def _get_or_create_sql(features: set[str]) -> async_sessionmaker[AsyncSess
         await run_migrations(_engine, features=features)
         return _session_factory
 
-    db_path = os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
+    db_path = jobbers_sql_path()
     _engine = build_sql_engine(db_path)
     await run_migrations(_engine, features=features)
     _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
@@ -187,7 +187,7 @@ def build_sql_engine(db_path: str | None = None) -> AsyncEngine:
     The one engine setup for Jobbers' own database and an app's migration engine: pool
     params parsed off the URL, then ``jobbers.utils.sql_engine.create_sql_engine``.
     """
-    db_path = db_path or os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
+    db_path = db_path or jobbers_sql_path()
     # SQLAlchemy's async engine pool (AsyncAdaptedQueuePool) defaults to pool_size=5,
     # max_overflow=10 -- a ceiling of 15 connections per process, far tighter than
     # redis-py's 100-connection default. Unlike redis-py, SQLAlchemy doesn't natively
@@ -257,7 +257,7 @@ async def init_state_manager() -> StateManager:
         from jobbers.adapters.sql import SQLTaskState, SQLTaskSubmit
 
         sf = await _get_or_create_sql(sql_features)
-        dsn = os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
+        dsn = jobbers_sql_path()
         _task_adapter = SQLTaskState(sf, dsn=dsn)
         task_submit = SQLTaskSubmit(sf, dsn=dsn)
     else:
@@ -269,7 +269,7 @@ async def init_state_manager() -> StateManager:
         from jobbers.adapters.sql import SQLDeadQueue
 
         sf = await _get_or_create_sql(sql_features)
-        dsn = os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
+        dsn = jobbers_sql_path()
         dead_queue: DeadQueueProtocol = SQLDeadQueue(sf, dsn=dsn)
     else:
         dead_queue = create_dead_queue(client, _task_adapter)
@@ -279,7 +279,7 @@ async def init_state_manager() -> StateManager:
         from jobbers.adapters.sql import SQLTaskScheduler
 
         sf = await _get_or_create_sql(sql_features)
-        dsn = os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
+        dsn = jobbers_sql_path()
         task_scheduler: RedisTaskScheduler | SQLTaskScheduler = SQLTaskScheduler(
             sf, routing_backend.get_all_queues, dsn=dsn
         )
@@ -290,7 +290,7 @@ async def init_state_manager() -> StateManager:
         from jobbers.adapters.sql import SQLCronDAGScheduler
 
         sf = await _get_or_create_sql(sql_features)
-        dsn = os.environ.get("SQL_PATH", "sqlite+aiosqlite:///jobbers.db")
+        dsn = jobbers_sql_path()
         cron_dag_scheduler: RedisCronDAGScheduler | SQLCronDAGScheduler | StaticCronDAGScheduler = (
             SQLCronDAGScheduler(sf, dsn=dsn)
         )

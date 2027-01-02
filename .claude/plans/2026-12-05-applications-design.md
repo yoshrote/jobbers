@@ -641,3 +641,189 @@ on, not config the app writes: the rule that apps define no queues stands.
   out on the Apps page.
 - **Not built:** filling in task parameters (`to='ops@example.com'`). They need types and
   validation; the user edits them in Submit DAG.
+
+### 13.4 The `csv` app: `FileStore` and export (B2)
+
+As §8.2, in `jobbers/contrib/csv` (`files.py` holds `FileStore`), with these decisions. Import
+(B3), the example model and `CsvMapping` (B4) and the two-app demo (B5) are not built.
+
+- **`max_rows` fails the export** and writes no file. A truncated file would look complete.
+- **`allowed_tables` may not be empty**, and entries may be `schema.table`. Reflection uses
+  `resolve_fks=False`: by default SQLAlchemy also reflects every table a foreign key names.
+- **SQLite reads everything, then writes.** Jobbers' SQLite engine sends `BEGIN IMMEDIATE`, so
+  streaming inside the transaction locked out the task's own heartbeat (`database is locked`)
+  when the tables and the task state share a file, as the default `database_url` makes them.
+- **Aborting an upload never closes it:** fsspec publishes on close, and closes on garbage
+  collection. Only S3, GCS and Azure are written under their final name; every other protocol
+  uses a temporary file and a rename.
+- **The temporary name has a random part** after the task id, so an attempt the Cleaner gave up
+  on cannot write into the next attempt's file. A killed worker's leftover is not cleaned up.
+- **The sandbox also refuses** any `:`, backslash or glob character, names Windows would trim
+  (`'.. '`), and a local link that leads out of `storage_url`.
+- **For B3/B4:** NULL and an empty string are both an empty cell, so importing an export cannot
+  tell them apart without a convention. An app whose `migration_engine` is unset refuses to
+  load, so B4 needs `database_url` to resolve to `SQL_PATH` itself instead of staying `None`.
+
+### 13.4.1 Review fixes to the export (by cause)
+
+A review found eleven issues, most with four causes:
+
+- **Any fsspec protocol was accepted**, though replacing a file safely depends on the protocol: a
+  WebHDFS rename onto an existing file does nothing and reports no error, SMB's fails, SFTP hands out a cached
+  dead connection, and most lose the host from a file's URL. `storage_url` now takes `file`,
+  `memory`, S3, GCS and Azure only. `adlfs` before 2024.12.0 deleted the old blob when an upload
+  started, so it is refused too.
+- **Lost connections were recognised by class.** asyncpg's own errors can arrive unwrapped, so
+  `is_transient` also goes by SQLSTATE.
+- **Heartbeats were tied to batches**, so a slow sort, read or upload looked stalled. They are on a
+  timer now.
+- **Column values were left to the driver.** SQLAlchemy reads a SQLite `NUMERIC` through a float;
+  SQLite drops a UTC offset; asyncpg reads a time without one in the worker's own zone.
+
+Also: the export held SQLite's write lock while it opened the file, and `storage_options` showed in
+the settings' repr.
+
+The import had the same problems, so it got the same fixes in the merge: one `_running` for both tasks,
+offsets checked in cells too, and on SQLite no storage read or written inside a transaction.
+
+### 13.5 The `csv` app: import (B3)
+
+As §8.2 (`importing.py`), with these decisions:
+
+- **`writable_tables`**, empty by default and a subset of `allowed_tables`. One list would have
+  made every table a deployment lets tasks export open to being overwritten.
+- **`null_value` on both tasks** settles NULL against an empty string: by default both are an empty
+  cell, and a marker such as `\N` makes a round trip exact.
+- **`replace` is always one transaction**, so a failure cannot leave the table emptied.
+- **The insert guard** is not `max_retries=0`: a connection lost before anything was written is
+  still retried. After that, `insert` fails (`InterruptedImportError`). `on_shutdown` is `STOP`, since
+  the policy is per task and `RESUBMIT` would rerun an insert. A person may still resume one.
+- **Rejected rows never stop an import**, `atomic` included, unless every row is rejected. A batch the
+  database refuses is written again row by row, each in a savepoint, to find the bad ones.
+- **Upsert keys** must be a primary key or unique constraint, checked first: SQLite reports a
+  wrong one as an `OperationalError`, which would look like a lost connection and be retried.
+
+### 13.5.1 Review fixes to the import (by cause)
+
+A second review found eleven more issues, with four causes:
+
+- **Errors were sorted in three places, by class.** Any database error that wasn't a lost connection
+  counted against the row, so a statement timeout or deadlock dropped good rows. `errors.py` now
+  decides for both tasks: a row is rejected only for an error that blames the data.
+- **Cells were converted by Python type, separately in each direction.** JSON strings lost their
+  quotes, `20270101` was read as a Unix time, and arrays, `bit` and `point` came out as Python
+  reprs. `codecs.py` has one codec per column for export, import and filters. Types that aren't basic are
+  PostgreSQL's own text, cast by the server, rather than a Python form for each.
+- **An import that stopped part-way** could be retried (the worker retries `TimeoutError` whatever
+  `expected_exceptions` says) and lost its rejects file. Any error in an `insert` that may have
+  written rows is now an `InterruptedImportError`, and the rejects are published.
+- **Effects of the SQL outside the rows named**: a `replace` could cascade into a table not in
+  `writable_tables`, and is refused. An `upsert` lacking a required column rejected every row; it
+  now fails first, naming the column. Updating by key instead was passed over, since a file mixing
+  new and existing rows would still need the column.
+
+### 13.5.2 A third review: one way into a column
+
+Eleven more, seven of them one cause: a cell, a filter and a `CsvMapping` model's value each reached
+the column by a path of its own, with different conversions and checks. All three now go through
+`Codec.convert`, so a cell copied from an export works as a filter, and a model's value gets the
+same checks. Decisions:
+
+- A model is given binary cells decoded and JSON cells parsed, and its fields are read directly, not
+  through `model_dump`, whose aliases and serializers changed them.
+- A filter compares with the type's bare name on PostgreSQL (the column's own rounded the value) and by
+  the parts of the time on SQLite, where what wrote a time chose its text.
+- SQLite refuses a decimal it would change.
+- An import ignores generated columns, so a table's own export imports. An `ALWAYS` identity is
+  refused instead, since ignoring ids would lose what other tables refer to.
+
+Separately: a row refused with an empty message was counted as written; `_running` leaked its
+heartbeat if the engine could not be built; permanent SQLite errors were retried, as `sqlite3` calls
+nearly everything an `OperationalError` (its error code decides now); and `check_keys` missed some
+SQLite constraints.
+
+### 13.5.3 A fourth review: text all the way to PostgreSQL
+
+Ten more. Half were values changed between `Codec.convert` and the table, or on the way back: asyncpg
+swaps `infinity` and 9999-12-31, a cast to a domain cuts to its length, a SQLite column may hold
+another type than it declares, and JSON and `tsvector` text has rules of its own. Basic types no longer go
+through asyncpg's types. The server reads text as the column's base type and the column checks the
+length, and dates come back as `to_json` text.
+
+Separately: `replace` is refused on a table others inherit from; `PendingFile` remembers a failed commit,
+since fsspec reports such a file as closed; a model sees empty cells of NOT NULL columns; parameter
+names avoid the table's columns; and an arithmetic error in a model's validator rejects the row.
+
+### 13.5.4 A fifth review, and the app's complexity
+
+`import_` had grown to a complexity of 20 with seven levels of nesting, and most methods of the codecs branched
+on both the database and the type. Most findings of the last reviews were in those two places, so they
+were taken apart: `ImportRun`, `Rejects` and `ImportRequest` in `importing.py`, and one codec class per
+kind of column, with the database's part (`_as_column`) in one place. `values.py` has the types and text
+functions below them.
+
+The six findings: PostgreSQL reads the text of a time itself once it is plainly ISO 8601, since it knows
+times Python doesn't; a failed write to a rejects file can no longer be followed by a commit; deferred
+constraints are checked per savepoint on PostgreSQL (foreign keys from a table to itself are left to the commit in a
+one-transaction import, and SQLite cannot do it); a float out of range and a document nested too deeply
+are rejected; and a mapping is found whether or not its table is written with the schema.
+
+### 13.5.5 A sixth review
+
+- **What a write touches or depends on.** An `upsert` could change another table through `ON UPDATE`, as a
+  `replace` could through `ON DELETE`; one check, `check_no_side_effects`, now covers both. Foreign keys
+  from a table to itself are their own kind (`Deferrable.to_itself`): a batch the database refuses is written
+  row by row with them deferred and checked together, and only if that fails is each row tried alone,
+  in passes. A group of rows that refer to each other is then refused along with a broken one in the same batch.
+- **A model hid what its cell was**: a bare number became a 1970 date, and `1e400` infinity. `for_model`
+  refuses those before the model runs.
+- **SQLAlchemy's additions**: a `RETURNING` on single-row inserts, and `NUMERIC` for any SQLite type it
+  doesn't know, such as UUID. Those columns are refused up front (`UNKNOWN_TYPE`) rather than carried
+  as text: SQLite gives them numeric affinity, so it can change the text in them. A table that needs such a
+  type on both databases declares it per dialect (`with_variant`), with a text type on SQLite.
+
+### 13.5.6 A seventh review
+
+- **What SQLAlchemy reads into a SQLite type.** It passes the numbers after a type on to its own, so
+  `DATETIME(6)` got a time zone and `FLOAT(10,2)` rounded its values. `_note_sqlite_types` now settles every
+  such type in one place. SQLite also gives a `JSON` column numeric affinity, so a document that is a number is
+  checked like a decimal (`exact_sqlite_number`).
+- **Order among rows of one batch.** Trying refused rows again in passes could write an older row over
+  a newer one with its key, and refused rows that refer to each other. `references.py` now works the order
+  out from the rows: each after those it needs, those that need each other together, and rows with one
+  key in file order. This replaces the passes of 13.5.5. Values are compared as they are bound, so `1`
+  and `1.0` in a `numeric` key count as different there.
+- **PostgreSQL's own ways**: a cast to `"char"` or `name` cuts its text, so both are refused, and a foreign
+  key from a partitioned table to itself is recorded for each partition, which are not other tables.
+
+### 13.5.7 Simplified
+
+No change in behaviour. `exporting.py` holds the export as `importing.py` does the import; `constraints.py`
+came out of `tables.py` and `writing.py` out of `importing.py`. `RowWriter` has one way to write rows, in
+groups, and is told which constraints to leave unchecked instead of working it out from two flags.
+
+### 13.5.8 JSON as text
+
+The app no longer parses JSON: reviews kept finding values that a parser changed on the way (digits, null,
+strings of objects). A JSON column is carried as its text in exports, imports and filters. A `CsvMapping` model
+that wants the document declares the field `Json`, or brings its own serializer.
+
+The same (eighth) review found two more ways a value changed unseen. On SQLite, SQLAlchemy read `'f'` in a
+BOOLEAN column as true and cut a time's seventh decimal, so those columns are now read as stored
+(`Codec._as_stored`) and checked. The words for a boolean that an import takes are taken from a SQLite column
+and in a filter too (`BooleanCodec.WORDS`). Foreign keys refer to a view's table and not to the view, so the check for
+side effects found none: `upsert` and `replace` now need a table.
+
+### 13.6 The `csv` example, `CsvMapping` and the two-app DAG (B4, B5)
+
+Phase B is complete.
+
+- **Optional migrations** (`when=`, naming a bool setting) are new in the framework. An
+  unconditional `example_widgets` migration would have made every `csv` deployment run
+  `jobbers_migrate`; one that did nothing when opted out would still be recorded as applied, so
+  opting in later would never create the table.
+- **`database_url` defaults to `SQL_PATH` itself** rather than to `None`, because it is now the app's
+  `migration_engine`, which may not be unset.
+- **`CsvMapping`** is added with `add_mapping`, from a startup hook: importing an app's package must
+  have no side effects, and `requires_apps` orders the hooks. It applies to imports only.
+- **The two-app DAG** is in `docs/csv-app.md`, and its test runs the diagram from there.
