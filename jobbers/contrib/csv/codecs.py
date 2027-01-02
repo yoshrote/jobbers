@@ -19,7 +19,7 @@ import math
 import re
 from decimal import Decimal
 from functools import cached_property
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar
 
 from pydantic import AllowInfNan, ConfigDict, TypeAdapter, ValidationError
 from sqlalchemy import (
@@ -190,15 +190,32 @@ class BinaryCodec(Codec):
 
 
 class BooleanCodec(Codec):
-    """A column of booleans, which SQLite keeps as 0 and 1 and SQLAlchemy reads any other value as true."""
+    """
+    A column of booleans, which may be given as any of the words pydantic reads as one.
+
+    They are stored as booleans, but SQLite lets others store the words themselves. SQLAlchemy reads
+    each of those as true, so an export and a filter go by what is stored.
+    """
+
+    #: The words for each, in lower case; those pydantic takes.
+    WORDS: ClassVar[dict[bool, tuple[str, ...]]] = {
+        False: ("0", "f", "false", "n", "no", "off"),
+        True: ("1", "t", "true", "y", "yes", "on"),
+    }
 
     def selected(self) -> ColumnElement[Any]:
         return self._as_stored() if self._sqlite else self.column
 
     def encode(self, value: Any) -> str:
-        if value not in (0, 1):
-            raise self._unreadable(value, "the column is a boolean, which is 0 or 1")
-        return encode_value(bool(value))
+        try:
+            return encode_value(self._checked(value))
+        except ValueError as exc:
+            raise self._unreadable(value, str(exc)) from exc
+
+    def equals(self, value: Any) -> ColumnElement[bool]:
+        if not self._sqlite:
+            return super().equals(value)
+        return func.lower(type_coerce(self.column, Text)).in_(self.WORDS[self.convert(value)])
 
 
 class TimeCodec(Codec):

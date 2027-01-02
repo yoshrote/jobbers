@@ -99,7 +99,7 @@ you import. On SQLite that is a column:
 - declared without a type, or with a name that has no meaning there, such as `UUID` or `STRING`.
   SQLite may store such a column's text as a number, so declare it `TEXT` or `CHAR(32)` instead.
 - that holds binary values among others, as an import couldn't tell them apart.
-- that holds something its type can't, such as `'f'` in a `BOOLEAN` column (SQLAlchemy reads it as true).
+- that holds something its type can't, such as `2` in a `BOOLEAN` column.
   Nor can a time with more than six decimals of a second be written.
 
 PostgreSQL's infinite dates are `infinity` and `-infinity`. Its times with a time zone have the
@@ -133,7 +133,9 @@ row was rejected.
 The file is UTF-8 with a header row, and its values are written as an export writes them. A time
 needs a UTC offset if its column has a time zone, and may not have one if it doesn't. A bare
 number, such as `20270101`, is not a date or time, and nor are `tomorrow` and `01/02/2027`. One finer than a
-microsecond is refused. A number with more decimal places than a
+microsecond is refused. A boolean may be `true`, `t`, `yes`, `y`, `on` or `1`, or `false`, `f`, `no`, `n`,
+`off` or `0`, in any case, here and in an export's `filters`, and is stored as a boolean. An export writes
+`true` or `false` even for a SQLite column that holds one of those words as text. A number with more decimal places than a
 PostgreSQL column keeps is rounded by PostgreSQL. SQLite can't store `NaN`, or more than about 15
 digits of a decimal, so a value that would change there is refused, as is a JSON cell
 that is only a number SQLite would write another way, such as `1.0`. Every

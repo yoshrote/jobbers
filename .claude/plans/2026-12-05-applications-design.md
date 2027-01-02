@@ -810,7 +810,8 @@ that wants the document declares the field `Json`, or brings its own serializer.
 
 The same (eighth) review found two more ways a value changed unseen. On SQLite, SQLAlchemy read `'f'` in a
 BOOLEAN column as true and cut a time's seventh decimal, so those columns are now read as stored
-(`Codec._as_stored`) and checked. Foreign keys refer to a view's table and not to the view, so the check for
+(`Codec._as_stored`) and checked. The words for a boolean that an import takes are taken from a SQLite column
+and in a filter too (`BooleanCodec.WORDS`). Foreign keys refer to a view's table and not to the view, so the check for
 side effects found none: `upsert` and `replace` now need a table.
 
 ### 13.6 The `csv` example, `CsvMapping` and the two-app DAG (B4, B5)

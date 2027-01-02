@@ -2120,8 +2120,10 @@ async def test_a_number_sqlite_would_rewrite_in_a_json_column_is_rejected(
     [
         ("BOOLEAN", 0, "false"),
         ("BOOLEAN", 1, "true"),
-        ("BOOLEAN", "f", None),
-        ("BOOLEAN", "false", None),
+        ("BOOLEAN", "f", "false"),
+        ("BOOLEAN", "False", "false"),
+        ("BOOLEAN", "yes", "true"),
+        ("BOOLEAN", "maybe", None),
         ("BOOLEAN", 2, None),
         ("DATETIME", "2027-01-01 10:00:00.1234560", "2027-01-01T10:00:00.123456"),
         ("DATETIME", "2027-01-01 10:00:00.1234567", None),
@@ -2144,6 +2146,29 @@ async def test_a_sqlite_value_is_exported_as_it_is_or_refused(
         await _run(settings, table="csv_t")
         assert _exported(memory_store) == [["v"], [cell]]
         assert (await _run(settings, table="csv_t", filters={"v": cell}))["rows"] == 1
+
+
+@pytest.mark.asyncio
+async def test_the_words_for_a_boolean_are_stored_and_matched_as_booleans(
+    database, session_factory, make_table
+) -> None:
+    from jobbers.contrib.csv.codecs import BooleanCodec
+
+    words = [(w, truth) for truth, known in BooleanCodec.WORDS.items() for w in (*known, known[2].upper())]
+    await make_table("csv_t", "id INTEGER PRIMARY KEY, b BOOLEAN")
+    content = "id,b\n" + "".join(f"{i},{word}\n" for i, (word, _) in enumerate(words)) + "98,2\n99,maybe\n"
+    result = await _import_into(database, "csv_t", content)
+    assert (result["rows_written"], result["rows_rejected"]) == (len(words), 2)
+    stored = await _query(session_factory, "SELECT b FROM csv_t ORDER BY id")
+    assert stored == [(truth,) for _, truth in words]
+    if _is_sqlite(session_factory):  # where others may have stored the words themselves
+        async with session_factory.kw["bind"].begin() as conn:
+            for i, (word, _) in enumerate(words):
+                await conn.execute(text("UPDATE csv_t SET b = :word WHERE id = :i"), {"word": word, "i": i})
+    settings = _settings(database, **_for_table("csv_t"))
+    for asked in (False, True, 0, 1, "F", "yes"):
+        rows = (await _run(settings, table="csv_t", filters={"b": asked}))["rows"]
+        assert (asked, rows) == (asked, len(words) // 2)
 
 
 class _At(BaseModel):
