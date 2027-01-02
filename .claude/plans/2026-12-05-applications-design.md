@@ -796,6 +796,12 @@ are rejected; and a mapping is found whether or not its table is written with th
 - **PostgreSQL's own ways**: a cast to `"char"` or `name` cuts its text, so both are refused, and a foreign
   key from a partitioned table to itself is recorded for each partition, which are not other tables.
 
+### 13.5.7 Simplified
+
+No change in behaviour. `exporting.py` holds the export as `importing.py` does the import; `constraints.py`
+came out of `tables.py` and `writing.py` out of `importing.py`. `RowWriter` has one way to write rows, in
+groups, and is told which constraints to leave unchecked instead of working it out from two flags.
+
 ### 13.6 The `csv` example, `CsvMapping` and the two-app DAG (B4, B5)
 
 Phase B is complete.

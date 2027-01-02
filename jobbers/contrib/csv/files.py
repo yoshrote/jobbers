@@ -9,14 +9,16 @@ Only some protocols are accepted, because that promise rests on behaviour fsspec
 define. Elsewhere a rename may fail, or quietly do nothing, when the target exists (SMB,
 WebHDFS), and a cached connection may be dead (SFTP).
 
-Everything here is synchronous, as fsspec's file API is: call it through ``asyncio.to_thread``.
+All but :func:`cleaning_up` is synchronous, as fsspec's file API is: call it through ``asyncio.to_thread``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import csv
 import io
+import logging
 import os
 import secrets
 import threading
@@ -32,9 +34,11 @@ except ImportError as exc:  # pragma: no cover - exercised only without the extr
     raise ImportError('The csv app needs fsspec: pip install "jobbers[csv]"') from exc
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import AsyncGenerator, Callable, Iterable, Iterator
 
-__all__ = ["FileStore", "InvalidPathError", "PendingFile", "check_key", "check_storage_url"]
+__all__ = ["FileStore", "InvalidPathError", "PendingFile", "check_key", "check_storage_url", "cleaning_up"]
+
+logger = logging.getLogger(__name__)
 
 #: Object stores whose upload becomes visible only when the file is closed, and leaves the
 #: existing object alone until then, so a file can be written under its final name.
@@ -220,3 +224,16 @@ class PendingFile:
                 # (also those of an upload whose close failed in commit).
                 self._file.closed = True
                 self._file.discard()
+
+
+@contextlib.asynccontextmanager
+async def cleaning_up(path: str, *steps: Callable[[], None]) -> AsyncGenerator[None, None]:
+    """Run each of *steps* after the body; one that fails must not replace the error that got us there."""
+    try:
+        yield
+    finally:
+        for step in steps:
+            try:
+                await asyncio.to_thread(step)
+            except Exception:
+                logger.warning("Could not clean up after %s", path, exc_info=True)

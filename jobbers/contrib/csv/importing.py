@@ -2,8 +2,8 @@
 How ``csv.import`` reads a file and writes its rows.
 
 :class:`ImportRun` carries out an :class:`ImportRequest`. :class:`Source` reads the file,
-:class:`RowParser` turns cells into column values, :class:`RowWriter` writes them, and
-:class:`Rejects` keeps the rows either of those could not use.
+:class:`RowParser` turns cells into column values, :class:`~jobbers.contrib.csv.writing.RowWriter`
+writes them, and :class:`Rejects` keeps the rows either of those could not use.
 """
 
 from __future__ import annotations
@@ -13,29 +13,26 @@ import csv
 import io
 import logging
 import threading
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing
 from dataclasses import dataclass
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
-from sqlalchemy import String, delete, insert
-from sqlalchemy.dialects import postgresql, sqlite
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import String, delete
 
 from jobbers.contrib.csv.codecs import codec_for
-from jobbers.contrib.csv.errors import InterruptedImportError, is_row_fault, reason
-from jobbers.contrib.csv.files import check_key
-from jobbers.contrib.csv.mapping import mapping_for
-from jobbers.contrib.csv.references import in_order
-from jobbers.contrib.csv.tables import (
+from jobbers.contrib.csv.constraints import (
     check_keys,
     check_no_side_effects,
     check_upsertable,
-    column_named,
     deferrable_constraints,
-    reflect,
 )
+from jobbers.contrib.csv.errors import InterruptedImportError
+from jobbers.contrib.csv.files import check_key
+from jobbers.contrib.csv.mapping import mapping_for
+from jobbers.contrib.csv.tables import column_named, reflect
+from jobbers.contrib.csv.writing import RowWriter
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
@@ -44,11 +41,9 @@ if TYPE_CHECKING:
     from sqlalchemy import Column, Table
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-    from jobbers.contrib.csv.codecs import Codec
     from jobbers.contrib.csv.files import FileStore, PendingFile
-    from jobbers.contrib.csv.tables import Deferrable
 
-__all__ = ["REASON_COLUMN", "ImportRequest", "ImportRun", "Mode", "RowWriter", "Source", "open_import"]
+__all__ = ["REASON_COLUMN", "ImportRequest", "ImportRun", "Mode", "Rejects", "Source"]
 
 logger = logging.getLogger(__name__)
 
@@ -262,117 +257,6 @@ class RowParser:
             raise ValueError(f"{column.name}: may not be NULL")
 
 
-class RowWriter:
-    """Writes parsed rows to a table."""
-
-    def __init__(
-        self,
-        table: Table,
-        codecs: Mapping[str, Codec],
-        request: ImportRequest,
-        *,
-        dialect: str,
-        deferrable: Deferrable,
-    ) -> None:
-        statement: Any = insert(table)
-        if request.mode == "upsert":
-            statement = self._upsert(table, list(codecs), request.key_columns, dialect)
-        self._deferrable = deferrable
-        self._key_columns = request.key_columns
-        # In one transaction a row may refer to one in a later batch, so the commit checks that.
-        self._check_itself = bool(deferrable.to_itself) and not request.one_transaction
-        # Parameters by position, since a column's name may not be one SQL can use for them; and
-        # not like any column's, which SQLAlchemy would take for a value of that column.
-        prefix = "v"
-        while any(name.startswith(prefix) for name in table.columns.keys()):
-            prefix += "_"
-        self._parameters = {name: f"{prefix}{i}" for i, name in enumerate(codecs)}
-        self._statement = statement.values(
-            {name: codec.parameter(self._parameters[name]) for name, codec in codecs.items()}
-        ).inline()  # or SQLAlchemy reads back the key of a row written alone, which may not be readable
-
-    @staticmethod
-    def _upsert(table: Table, names: Sequence[str], key_columns: Sequence[str], dialect: str) -> Any:
-        statement: Any
-        if dialect == "postgresql":
-            statement = postgresql.insert(table)
-        elif dialect == "sqlite":
-            statement = sqlite.insert(table)
-        else:
-            raise ValueError(f"mode 'upsert' works on PostgreSQL and SQLite, not {dialect}")
-        updated = {n: statement.excluded[n] for n in names if n not in key_columns}
-        if not updated:
-            return statement.on_conflict_do_nothing(index_elements=list(key_columns))
-        return statement.on_conflict_do_update(index_elements=list(key_columns), set_=updated)
-
-    async def write(self, conn: AsyncConnection, rows: list[ParsedRow]) -> list[Rejected]:
-        """
-        Write *rows* inside *conn*'s transaction; return those the database refused.
-
-        They go as one batch. If the database refuses it, they go again one at a time, so a
-        duplicate or a broken constraint costs only its own row.
-        """
-        if not rows or await self._try(conn, rows) is None:
-            return []
-        if not self._check_itself:
-            refused = await self._one_by_one(conn, rows)
-        else:
-            refused = await self._with_later_rows(conn, rows)
-        return [Rejected(row.raw, why) for row, why in refused]
-
-    async def _one_by_one(
-        self, conn: AsyncConnection, rows: list[ParsedRow], *, check_itself: bool = True
-    ) -> list[tuple[ParsedRow, str]]:
-        """Write each of *rows* by itself; return those refused, and why."""
-        refused = []
-        for row in rows:
-            if (why := await self._try(conn, [row], check_itself=check_itself)) is not None:
-                refused.append((row, why))
-        return refused
-
-    async def _with_later_rows(
-        self, conn: AsyncConnection, rows: list[ParsedRow]
-    ) -> list[tuple[ParsedRow, str]]:
-        """Write *rows* one by one where each may refer to a later one; return those refused, and why."""
-        async with conn.begin_nested() as together:
-            refused = await self._one_by_one(conn, rows, check_itself=False)
-            if await self._try(conn, []) is None:
-                return refused
-            await together.rollback()
-        # Some row refers to none there is, and the database doesn't say which. So write each after
-        # the rows it refers to, and rows that refer to each other together.
-        refused = []
-        for group in in_order([row.values for row in rows], self._deferrable.references, self._key_columns):
-            members = [rows[i] for i in group]
-            if len(members) == 1 or await self._try(conn, members) is not None:
-                refused += await self._one_by_one(conn, members)  # for a reason of each row's own
-        return sorted(refused, key=lambda item: item[0].raw.line)
-
-    async def _try(
-        self, conn: AsyncConnection, rows: list[ParsedRow], *, check_itself: bool = True
-    ) -> str | None:
-        """Write *rows* in a savepoint; return why the database refused them, or None."""
-        parameters = [{self._parameters[name]: v for name, v in row.values.items()} for row in rows]
-        late, now = self._deferrable.to_itself, self._deferrable.others
-        if check_itself and self._check_itself:
-            late, now = (), (*late, *now)
-        try:
-            async with conn.begin_nested():
-                if parameters:
-                    await self._set_constraints(conn, (*late, *now), "DEFERRED")
-                    await conn.execute(self._statement, parameters)
-                await self._set_constraints(conn, now, "IMMEDIATE")  # not at the commit, which blames no row
-        except (DBAPIError, OverflowError) as exc:
-            if not is_row_fault(exc):
-                raise  # no row is to blame: a lost connection, a deadlock, a full disk, no permission
-            return reason(exc)
-        return None
-
-    async def _set_constraints(self, conn: AsyncConnection, names: Sequence[str], when: str) -> None:
-        if names:
-            await conn.exec_driver_sql(f"SET CONSTRAINTS {', '.join(names)} {when}")
-
-
 class Rejects:
     """The rejects file of one import, and the rows waiting to be written to it."""
 
@@ -423,23 +307,6 @@ class Rejects:
                 logger.warning("Could not publish the rows rejected by an import", exc_info=True)
                 self._salvaged = f"the {count} rejected so far could not be saved"
         return self._salvaged
-
-
-@asynccontextmanager
-async def open_import(
-    store: FileStore, request: ImportRequest, *, tag: str
-) -> AsyncGenerator[tuple[Source, Rejects], None]:
-    """Open *request*'s file and its rejects file; close the one, and discard the other if not published."""
-    file = await asyncio.to_thread(store.open_write, request.rejects_path, tag=tag)
-    source = await asyncio.to_thread(Source, store, request.path)
-    try:
-        yield source, Rejects(file, source.header)
-    finally:
-        for clean_up in (source.close, file.abort):  # after a commit, abort does nothing
-            try:
-                await asyncio.to_thread(clean_up)
-            except Exception:
-                logger.warning("Could not clean up after importing %s", request.path, exc_info=True)
 
 
 class ImportRun:
@@ -503,11 +370,15 @@ class ImportRun:
         await conn.run_sync(check_no_side_effects, target, replace=request.mode == "replace", updated=updated)
         deferrable = await conn.run_sync(deferrable_constraints, target)
         await conn.rollback()
-        return (
+        writer = RowWriter(
             target,
-            parser,
-            RowWriter(target, parser.codecs, request, dialect=dialect, deferrable=deferrable),
+            parser.codecs,
+            request.key_columns,
+            dialect=dialect,
+            deferrable=deferrable,
+            one_transaction=request.one_transaction,
         )
+        return target, parser, writer
 
     # On SQLite a transaction locks out every other writer, so no storage is read or written
     # inside one: rejected rows wait until it ends.
@@ -538,8 +409,8 @@ class ImportRun:
             await self._rejects.flush()
 
     async def _write(self, conn: AsyncConnection, writer: RowWriter, batch: list[ParsedRow]) -> int:
-        refused = await writer.write(conn, batch)
-        self._rejects.note(refused)
+        refused = await writer.write(conn, [row.values for row in batch])
+        self._rejects.note([Rejected(batch[i].raw, why) for i, why in sorted(refused.items())])
         return len(batch) - len(refused)
 
     async def _batches(self, parser: RowParser) -> AsyncGenerator[list[ParsedRow], None]:

@@ -57,14 +57,23 @@ from jobbers.apps.loader import load_apps
 from jobbers.apps.migrations import LEDGER_TABLE_NAME, AppMigrator
 from jobbers.context import _current_task
 from jobbers.contrib import csv as csv_app
-from jobbers.contrib.csv import CsvSettings, InterruptedImportError, TransientCsvError, app, files, importing
+from jobbers.contrib.csv import (
+    CsvSettings,
+    InterruptedImportError,
+    TransientCsvError,
+    app,
+    exporting,
+    files,
+    importing,
+)
 from jobbers.contrib.csv import export as _export
 from jobbers.contrib.csv import import_ as _import
 from jobbers.contrib.csv import mapping as mapping_module
+from jobbers.contrib.csv.constraints import check_keys
 from jobbers.contrib.csv.errors import is_row_fault, is_transient
 from jobbers.contrib.csv.example import example_widgets
 from jobbers.contrib.csv.files import FileStore, InvalidPathError, PendingFile
-from jobbers.contrib.csv.tables import check_keys, reflect
+from jobbers.contrib.csv.tables import reflect
 from jobbers.contrib.csv.values import encode_value
 from jobbers.models.dag import DagRunStatus
 from jobbers.models.queue_config import QueueConfig
@@ -319,7 +328,7 @@ async def test_a_lost_database_is_retried(database, memory_store, monkeypatch) -
     def _fail(*args: Any) -> None:
         raise OperationalError("SELECT", {}, Exception("server closed the connection"))
 
-    monkeypatch.setattr(csv_app, "reflect", _fail)
+    monkeypatch.setattr(exporting, "reflect", _fail)
     with pytest.raises(TransientCsvError, match="server closed"):
         await _run(_settings(database))
 

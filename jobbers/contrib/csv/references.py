@@ -24,21 +24,27 @@ def in_order(
     Values are compared as they are bound.
     """
     needs: list[set[int]] = [set() for _ in rows]
-    targets = {tuple(to for _, to in reference) for reference in references}
-    for columns in {*targets, *([tuple(keys)] if keys else [])}:
-        latest: dict[tuple[Any, ...], int] = {}
+    by_target: dict[tuple[str, ...], list[list[str]]] = {tuple(keys): []} if keys else {}
+    for reference in references:
+        by_target.setdefault(tuple(to for _, to in reference), []).append([name for name, _ in reference])
+    for target, sources in by_target.items():
+        latest: dict[Any, int] = {}  # the last row with each value, which needs the one before it
         for i, row in enumerate(rows):
-            if (value := _values(row, columns)) is not None:
-                if value in latest:
-                    needs[i].add(latest[value])
-                latest[value] = i
-        for reference in references:
-            if tuple(to for _, to in reference) == columns:
-                for i, row in enumerate(rows):
-                    wanted = _values(row, [name for name, _ in reference])
-                    if wanted is not None and wanted in latest:
-                        needs[i].add(latest[wanted])
+            _need(needs[i], latest, row, target)
+            latest[_values(row, target)] = i
+        for source in sources:
+            for i, row in enumerate(rows):
+                _need(needs[i], latest, row, source)
     return _components(needs)
+
+
+def _need(
+    needed: set[int], latest: Mapping[Any, int], row: Mapping[str, Any], columns: Sequence[str]
+) -> None:
+    """Add to *needed* the row that *row*'s values of *columns* are found under, if any."""
+    value = _values(row, columns)
+    if value is not None and value in latest:
+        needed.add(latest[value])
 
 
 def _values(row: Mapping[str, Any], columns: Sequence[str]) -> tuple[Any, ...] | None:

@@ -22,27 +22,26 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import Field, field_validator, model_validator
-from sqlalchemy import select
 
 from jobbers.apps import AppSettings, JobbersApp, SampleDag, SampleQueue, SecretStr, setting
 from jobbers.apps.migrations import SQLMigration, create_table
 from jobbers.context import get_current_task
-from jobbers.contrib.csv.codecs import codec_for
 from jobbers.contrib.csv.errors import InterruptedImportError, TransientCsvError, is_transient
 from jobbers.contrib.csv.example import EXAMPLE_MAPPING, example_widgets
-from jobbers.contrib.csv.files import FileStore, InvalidPathError, check_key, check_storage_url
+from jobbers.contrib.csv.exporting import ExportRequest, write_table
+from jobbers.contrib.csv.files import FileStore, InvalidPathError, check_key, check_storage_url, cleaning_up
 from jobbers.contrib.csv.importing import (
     ImportRequest,
     ImportRun,
     Mode,
-    open_import,
+    Rejects,
+    Source,
 )
 from jobbers.contrib.csv.mapping import CsvMapping, add_mapping
-from jobbers.contrib.csv.tables import column_named, reflect
 from jobbers.db import build_sql_engine
 from jobbers.models.task_config import BackoffStrategy, DeadLetterPolicy
 from jobbers.models.task_shutdown_policy import TaskShutdownPolicy
@@ -50,13 +49,9 @@ from jobbers.utils.di import Depends
 from jobbers.utils.sql_engine import jobbers_sql_path
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterable, Sequence
+    from collections.abc import AsyncGenerator
 
-    from sqlalchemy import Select, Table
-    from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
-
-    from jobbers.contrib.csv.codecs import Codec
-    from jobbers.contrib.csv.files import PendingFile
+    from sqlalchemy.ext.asyncio import AsyncEngine
 
 logger = logging.getLogger(__name__)
 
@@ -172,56 +167,6 @@ async def _map_example_table() -> None:
 app.on_startup(_map_example_table, processes={"worker"})
 
 
-# ── Tables ────────────────────────────────────────────────────────────────────
-
-
-def _build_query(
-    codecs: Sequence[Codec],
-    table: Table,
-    filters: dict[str, Any] | None,
-    order_by: list[str] | None,
-    dialect: str,
-) -> Select[Any]:
-    """Build the export's ``SELECT`` of *codecs*' columns; every name must be a column of *table*."""
-    query = select(*(codec.selected() for codec in codecs))
-    for name, value in (filters or {}).items():
-        column = column_named(table, name)
-        try:
-            query = query.where(
-                column.is_(None) if value is None else codec_for(column, dialect).equals(value)
-            )
-        except ValueError as exc:
-            raise ValueError(f"filter on {name!r}: {value!r} does not fit the column: {exc}") from exc
-    return query.order_by(*[column_named(table, c) for c in order_by or []])
-
-
-async def _read_batches(
-    conn: AsyncConnection, query: Select[Any], batch_size: int
-) -> AsyncGenerator[Sequence[Any], None]:
-    """Yield *query*'s rows, *batch_size* at a time, all from one snapshot."""
-    if conn.dialect.name == "sqlite":
-        # An open read blocks every other writer to a SQLite file, and by default that file
-        # is Jobbers' own. So read it all, let go of it, and only then hand out rows.
-        rows = (await conn.execute(query)).all()
-        await conn.rollback()
-        for start in range(0, len(rows), batch_size):
-            yield rows[start : start + batch_size]
-        return
-    async with conn.stream(query, execution_options={"yield_per": batch_size}) as result:
-        async for batch in result.partitions():
-            yield batch
-
-
-def _write_values(
-    pending: PendingFile, rows: Iterable[Iterable[Any]], codecs: Sequence[Codec], null_value: str
-) -> None:
-    """Write *rows* of selected values, each through its column's codec."""
-    pending.write_rows(
-        [null_value if v is None else codec.encode(v) for codec, v in zip(codecs, row, strict=True)]
-        for row in rows
-    )
-
-
 # ── Running ───────────────────────────────────────────────────────────────────
 
 
@@ -293,40 +238,16 @@ async def export(
     if table not in settings.allowed_tables:
         raise ValueError(f"table {table!r} is not in the csv app's allowed_tables")
     check_key(path)
+    request = ExportRequest(table, columns, filters, order_by, null_value)
     async with _running(settings) as engine:
         store = await asyncio.to_thread(FileStore, settings.storage_url, settings.storage_options)
         pending = await asyncio.to_thread(store.open_write, path, tag=str(get_current_task().id))
-        row_count = 0
-        try:
-            async with engine.connect() as conn:
-                source = await conn.run_sync(reflect, table)
-                # On SQLite a transaction locks out every other writer, so none may be open
-                # while this waits for the storage.
-                await conn.rollback()
-                header = columns if columns is not None else source.columns.keys()
-                if not header or len(set(header)) != len(header):
-                    raise ValueError("columns must name at least one column, each once")
-                codecs = [codec_for(column_named(source, c), conn.dialect.name) for c in header]
-                query = _build_query(codecs, source, filters, order_by, conn.dialect.name)
-                if settings.max_rows is not None:
-                    query = query.limit(settings.max_rows + 1)
-                await asyncio.to_thread(pending.write_rows, [header])
-                async with aclosing(_read_batches(conn, query, settings.batch_size)) as batches:
-                    async for batch in batches:
-                        row_count += len(batch)
-                        if settings.max_rows is not None and row_count > settings.max_rows:
-                            raise ValueError(
-                                f"table {table!r} has more than max_rows={settings.max_rows} rows"
-                            )
-                        await asyncio.to_thread(_write_values, pending, batch, codecs, null_value)
+        async with cleaning_up(path, pending.abort):  # which does nothing after a commit
+            header, rows = await write_table(
+                engine, pending, request, batch_size=settings.batch_size, max_rows=settings.max_rows
+            )
             await asyncio.to_thread(pending.commit)
-        finally:
-            # After a commit this does nothing. It must not replace the error that got us here.
-            try:
-                await asyncio.to_thread(pending.abort)
-            except Exception:
-                logger.warning("Could not remove the unfinished export of %s", path, exc_info=True)
-        return {"url": await asyncio.to_thread(store.url, path), "rows": row_count, "columns": header}
+        return {"url": await asyncio.to_thread(store.url, path), "rows": rows, "columns": header}
 
 
 @app.task(
@@ -372,5 +293,9 @@ async def import_(
     request = ImportRequest(table, path, mode, key_columns or [], column_map, atomic, null_value)
     async with _running(settings) as engine:
         store = await asyncio.to_thread(FileStore, settings.storage_url, settings.storage_options)
-        async with open_import(store, request, tag=str(get_current_task().id)) as (source, rejects):
+        tag = str(get_current_task().id)
+        file = await asyncio.to_thread(store.open_write, request.rejects_path, tag=tag)
+        source = await asyncio.to_thread(Source, store, path)
+        async with cleaning_up(path, source.close, file.abort):  # which does nothing after a commit
+            rejects = Rejects(file, source.header)
             return await ImportRun(request, source, rejects, settings.batch_size).run(engine)
