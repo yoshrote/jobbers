@@ -95,6 +95,13 @@ class Codec:
             )
         return encode_value(value)
 
+    def _as_stored(self) -> ColumnElement[Any]:
+        """Return the column without its type, whose reading of a value SQLite let in may hide what it is."""
+        return type_coerce(self.column, NullType()).label(self.column.name)
+
+    def _unreadable(self, value: Any, why: str) -> ValueError:
+        return ValueError(f"column {self.column.name!r}: cannot write {value!r} to a cell: {why}")
+
     # Into it
 
     def convert(self, value: Any) -> Any:
@@ -173,13 +180,25 @@ class BinaryCodec(Codec):
     """A binary column, whose cells are base64."""
 
     def selected(self) -> ColumnElement[Any]:
-        return type_coerce(self.column, NullType()).label(self.column.name)  # as it is, binary or not
+        return self._as_stored()
 
     def for_model(self, cell: str) -> Any:
         return self._checked(cell)
 
     def _checked(self, value: Any) -> Any:
         return base64.b64decode(value, validate=True) if isinstance(value, str) else super()._checked(value)
+
+
+class BooleanCodec(Codec):
+    """A column of booleans, which SQLite keeps as 0 and 1 and SQLAlchemy reads any other value as true."""
+
+    def selected(self) -> ColumnElement[Any]:
+        return self._as_stored() if self._sqlite else self.column
+
+    def encode(self, value: Any) -> str:
+        if value not in (0, 1):
+            raise self._unreadable(value, "the column is a boolean, which is 0 or 1")
+        return encode_value(bool(value))
 
 
 class TimeCodec(Codec):
@@ -197,6 +216,8 @@ class TimeCodec(Codec):
         self._iso = re.compile(self._CLOCK if self._clock_only else f"{text}( BC)?")
 
     def selected(self) -> ColumnElement[Any]:
+        if self._sqlite:
+            return self._as_stored()
         if not self._pg_type:
             return self.column
         # Not through asyncpg, which gives infinity as Python's last date. to_json writes ISO 8601,
@@ -206,8 +227,18 @@ class TimeCodec(Codec):
             text = func.regexp_replace(text, r"([+-]\d\d)$", r"\1:00")
         return text.label(self.column.name)
 
+    def encode(self, value: Any) -> str:
+        if not self._sqlite:
+            return super().encode(value)
+        try:
+            self._refuse_finer(value)
+            return super().encode(self.column.type.python_type.fromisoformat(value))
+        except (TypeError, ValueError) as exc:
+            raise self._unreadable(value, str(exc)) from exc
+
     def for_model(self, cell: str) -> Any:
-        self._refuse_number(cell)  # the model would make a time of it, and nothing would show that
+        if not self._is_infinite(cell):
+            self._refuse_misread(cell)  # the model would make a time of it, and nothing would show that
         return cell
 
     def from_model(self, value: Any) -> Any:
@@ -225,21 +256,32 @@ class TimeCodec(Codec):
         if self._pg_type and isinstance(value, str):
             # PostgreSQL knows times Python does not, such as 24:00 and the year 10000. It also
             # takes "tomorrow" and 01/02/2027, so only what is plainly ISO 8601 is left to it.
-            if value in ("infinity", "-infinity") and not self._clock_only:
+            if self._is_infinite(value):
                 return value
+            self._refuse_finer(value)
             if match := self._iso.fullmatch(value):
                 self._check_offset(bool(match.groupdict().get("offset")))
                 return value
-        self._refuse_number(value)
+        self._refuse_misread(value)
         time = super()._checked(value)
         self._check_offset(getattr(time, "tzinfo", None) is not None)
         return time
 
-    @staticmethod
-    def _refuse_number(value: Any) -> None:
+    def _is_infinite(self, value: Any) -> bool:
+        return bool(self._pg_type) and not self._clock_only and value in ("infinity", "-infinity")
+
+    def _refuse_misread(self, value: Any) -> None:
+        """Raise ValueError if pydantic would read *value* as another time."""
+        self._refuse_finer(value)
         if _is_number(value):
             # Pydantic reads it as a Unix timestamp: 20270101 is a day in 1970.
             raise ValueError("must be in ISO 8601 form, such as 2027-01-31 or 12:30:00, not a number")
+
+    @staticmethod
+    def _refuse_finer(value: Any) -> None:
+        # Python cuts the rest off, and PostgreSQL rounds it.
+        if isinstance(value, str) and re.search(r"[.,]\d{6}\d*[1-9]", value, re.ASCII):
+            raise ValueError("is finer than a microsecond, the most a time can keep")
 
     def _check_offset(self, given: bool) -> None:
         # Left alone, SQLite drops an offset, and PostgreSQL takes a time without one to be in
@@ -314,7 +356,8 @@ _CODECS: tuple[tuple[tuple[type[TypeEngine[Any]], ...], type[Codec]], ...] = (
     ((LargeBinary,), BinaryCodec),
     ((Date, DateTime, Time), TimeCodec),
     ((Float, Numeric, SQLiteNumeric), NumberCodec),
-    ((Boolean, Integer, String, Uuid), Codec),
+    ((Boolean,), BooleanCodec),
+    ((Integer, String, Uuid), Codec),
 )
 
 

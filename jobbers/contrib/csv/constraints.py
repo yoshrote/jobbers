@@ -117,6 +117,11 @@ def check_no_side_effects(conn: Connection, table: Table, *, replace: bool, upda
 
     *replace* says that it deletes *table*'s rows first; *updated* names the columns it updates.
     """
+    if (replace or updated) and not _is_table(conn, table):
+        raise ValueError(
+            f"{table.fullname!r} is not a table, so what replacing or updating its rows would change in "
+            "others is unknown; import into the table under it, or use mode 'insert'"
+        )
     if replace:
         if heirs := ", ".join(sorted(_heirs(conn, table))):
             raise ValueError(
@@ -138,6 +143,17 @@ def check_no_side_effects(conn: Connection, table: Table, *, replace: bool, upda
                 f"keys of {', '.join(sorted({name for name, _ in hit}))} would change theirs with it; leave "
                 "it out with column_map, or make it the key"
             )
+
+
+def _is_table(conn: Connection, table: Table) -> bool:
+    """Whether *table* is one, partitioned or not, and no view or foreign table."""
+    if conn.dialect.name == "postgresql":
+        return bool(
+            postgres_catalog(
+                conn, table, "SELECT 1 FROM pg_class WHERE oid = :this AND relkind IN ('r', 'p')"
+            )
+        )
+    return table.name.lower() not in map(str.lower, inspect(conn).get_view_names(schema=table.schema))
 
 
 def _heirs(conn: Connection, table: Table) -> list[str]:

@@ -2115,6 +2115,107 @@ async def test_a_number_sqlite_would_rewrite_in_a_json_column_is_rejected(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "value", "cell"),
+    [
+        ("BOOLEAN", 0, "false"),
+        ("BOOLEAN", 1, "true"),
+        ("BOOLEAN", "f", None),
+        ("BOOLEAN", "false", None),
+        ("BOOLEAN", 2, None),
+        ("DATETIME", "2027-01-01 10:00:00.1234560", "2027-01-01T10:00:00.123456"),
+        ("DATETIME", "2027-01-01 10:00:00.1234567", None),
+        ("DATETIME", 5, None),
+        ("TIME", "10:00:00.1234567", None),
+        ("DATE", "2027-01-01 10:00:00", None),
+    ],
+)
+async def test_a_sqlite_value_is_exported_as_it_is_or_refused(
+    database, session_factory, make_table, memory_store, kind, value, cell
+) -> None:
+    if not _is_sqlite(session_factory):
+        pytest.skip("only SQLite lets a column hold another type")
+    await make_table("csv_t", f"v {kind}", f"INSERT INTO csv_t VALUES ({value!r})")
+    settings = _settings(database, **_for_table("csv_t"))
+    if cell is None:
+        with pytest.raises(ValueError, match="column 'v'"):
+            await _run(settings, table="csv_t")
+    else:
+        await _run(settings, table="csv_t")
+        assert _exported(memory_store) == [["v"], [cell]]
+        assert (await _run(settings, table="csv_t", filters={"v": cell}))["rows"] == 1
+
+
+class _At(BaseModel):
+    at: dt.datetime | str
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [None, _At])
+async def test_a_time_finer_than_a_microsecond_is_refused(
+    database, session_factory, make_table, model
+) -> None:
+    await make_table("csv_t", "at TIMESTAMP")
+    if model:
+        csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=model))
+    content = "at\n2027-01-01T10:00:00.1234569\n2027-01-01T10:00:00.1234560\n"
+    result = await _import_into(database, "csv_t", content)
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 1)
+    settings = _settings(database, **_for_table("csv_t"))
+    with pytest.raises(ValueError, match="microsecond"):
+        await _run(settings, table="csv_t", filters={"at": "2027-01-01T10:00:00.1234561"})
+
+
+@pytest.mark.asyncio
+async def test_a_model_may_take_an_infinite_time(
+    postgres_only, database, session_factory, make_table
+) -> None:
+    await make_table("csv_t", "at TIMESTAMP")
+    csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=_At))
+    await _import_into(database, "csv_t", "at\ninfinity\n-infinity\n")
+    stored = await _query(session_factory, "SELECT CAST(at AS TEXT) FROM csv_t ORDER BY at")
+    assert stored == [("-infinity",), ("infinity",)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [False, True])
+async def test_an_empty_text_key_is_a_key(database, session_factory, make_table, model) -> None:
+    class _Row(BaseModel):
+        a: str
+        b: str
+
+    await make_table(
+        "csv_t", "a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY (a, b)", "INSERT INTO csv_t VALUES ('x', '')"
+    )
+    if model:
+        csv_app.add_mapping(csv_app.CsvMapping(table="csv_t", model=_Row))
+    await _run(_settings(database, **_for_table("csv_t")), table="csv_t")
+    how = {"mode": "upsert", "key_columns": ["a", "b"]}
+    result = await _run_import(database, settings=_for_table("csv_t"), table="csv_t", **how)
+    assert (result["rows_written"], result["rows_rejected"]) == (1, 0)
+    assert await _query(session_factory, "SELECT a, b FROM csv_t") == [("x", "")]
+
+
+@pytest.mark.asyncio
+async def test_a_view_may_be_exported_but_not_replaced(database, session_factory, make_table) -> None:
+    await make_table("csv_b", "id INTEGER PRIMARY KEY", "INSERT INTO csv_b VALUES (1)")
+    await make_table(
+        "csv_k", "b INTEGER REFERENCES csv_b (id) ON DELETE CASCADE", "INSERT INTO csv_k VALUES (1)"
+    )
+    engine = session_factory.kw["bind"]
+    async with engine.begin() as conn:
+        await conn.exec_driver_sql("CREATE VIEW csv_v AS SELECT * FROM csv_b")
+    try:
+        assert (await _run(_settings(database, **_for_table("csv_v")), table="csv_v"))["rows"] == 1
+        with pytest.raises(ValueError, match="is not a table"):
+            await _run_import(database, settings=_for_table("csv_v"), table="csv_v", mode="replace")
+        assert await _query(session_factory, "SELECT count(*) FROM csv_k") == [(1,)]
+    finally:
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("DROP VIEW csv_v")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["insert", "upsert"])
 @pytest.mark.parametrize(
     ("lines", "stored", "rejected"),

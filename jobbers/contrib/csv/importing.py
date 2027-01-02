@@ -244,8 +244,7 @@ class RowParser:
 
     def _value(self, column: Column[Any], cell: str) -> Any:
         if cell == self._null_value:
-            text = isinstance(column.type, String)
-            if text and not cell and not column.nullable and column.name not in self._keys:
+            if not cell and not column.nullable and isinstance(column.type, String):
                 return ""
             if self._model is None:  # else what the model makes of it is checked
                 self._check_nullable(column)

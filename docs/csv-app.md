@@ -99,6 +99,8 @@ you import. On SQLite that is a column:
 - declared without a type, or with a name that has no meaning there, such as `UUID` or `STRING`.
   SQLite may store such a column's text as a number, so declare it `TEXT` or `CHAR(32)` instead.
 - that holds binary values among others, as an import couldn't tell them apart.
+- that holds something its type can't, such as `'f'` in a `BOOLEAN` column (SQLAlchemy reads it as true).
+  Nor can a time with more than six decimals of a second be written.
 
 PostgreSQL's infinite dates are `infinity` and `-infinity`. Its times with a time zone have the
 offset of the server's `TimeZone` setting. An export of a PostgreSQL table that others inherit from
@@ -119,7 +121,7 @@ lifecycle rule for incomplete multipart uploads.
 | --- | --- | --- |
 | `table` | `str` | The table, written as it is in `writable_tables`. |
 | `path` | `str` | The file, relative to `storage_url`, with the same rules as for an export. |
-| `mode` | `str` | `insert` (the default) adds rows. `upsert` updates the rows whose `key_columns` match and adds the rest; it is refused if it would update a column that another table follows with a foreign key (`ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`). `replace` deletes the table's rows first; it is refused if another table's foreign key would delete or change that table's rows too (`ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`), or if other tables inherit from it. |
+| `mode` | `str` | `insert` (the default) adds rows. `upsert` updates the rows whose `key_columns` match and adds the rest; it is refused if it would update a column that another table follows with a foreign key (`ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`). `replace` deletes the table's rows first; it is refused if another table's foreign key would delete or change that table's rows too (`ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`), or if other tables inherit from it. Neither `upsert` nor `replace` works on a view, whose own table others may refer to. |
 | `key_columns` | `list[str]` | For `upsert` only, and required there: the primary key, or the columns of a unique constraint. |
 | `column_map` | `dict` | The column for each header that isn't named after one, as in `{"SKU code": "sku"}`. `null` ignores that header. |
 | `atomic` | `bool` | Import in one transaction. By default each batch of `batch_size` rows is committed on its own. `replace` is always one transaction. |
@@ -130,7 +132,8 @@ row was rejected.
 
 The file is UTF-8 with a header row, and its values are written as an export writes them. A time
 needs a UTC offset if its column has a time zone, and may not have one if it doesn't. A bare
-number, such as `20270101`, is not a date or time, and nor are `tomorrow` and `01/02/2027`. A number with more decimal places than a
+number, such as `20270101`, is not a date or time, and nor are `tomorrow` and `01/02/2027`. One finer than a
+microsecond is refused. A number with more decimal places than a
 PostgreSQL column keeps is rounded by PostgreSQL. SQLite can't store `NaN`, or more than about 15
 digits of a decimal, so a value that would change there is refused, as is a JSON cell
 that is only a number SQLite would write another way, such as `1.0`. Every
